@@ -88,7 +88,7 @@ pub struct LineageTaintV1 {
     pub cap_bits: u8,
 }
 
-/// Alias matching the exact identifier used in `wire_contracts_v1.md` §3.2.
+/// Alias matching the canonical `LineageTaint/v1` SipHash-2-4 helper name.
 pub type LineageTaint = LineageTaintV1;
 
 impl LineageTaintV1 {
@@ -269,25 +269,38 @@ impl LineageTaintV1 {
     }
 
     /// Extract and verify `caplock-lineage=<32-hex>` from a W3C `baggage` header value.
+    ///
+    /// Rejects conflicting duplicate `caplock-lineage` members to prevent header smuggling.
     pub fn parse_from_baggage(
         baggage: &str,
         session_key: &[u8; 16],
     ) -> Result<Option<(Self, u16)>, LineageError> {
+        let mut found: Option<(Self, u16)> = None;
         for member in baggage.split(',') {
             let trimmed = member.trim();
             // W3C baggage permits optional `;prop=val` suffixes after the primary k=v pair.
             let kv = trimmed.split(';').next().unwrap_or("");
             if let Some((key, value)) = kv.split_once('=') {
                 if key.trim() == LINEAGE_BAGGAGE_KEY {
-                    return Self::decode_and_verify_hex(value.trim(), session_key).map(Some);
+                    let parsed = Self::decode_and_verify_hex(value.trim(), session_key)?;
+                    if let Some(prev) = found {
+                        if prev != parsed {
+                            return Err(LineageError::InvalidMac);
+                        }
+                    } else {
+                        found = Some(parsed);
+                    }
                 }
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// Extract and verify lineage from HTTP headers (case-insensitive `X-Caplock-Lineage`,
     /// falling back to W3C `baggage: caplock-lineage=<32-hex>`).
+    ///
+    /// Inspects all `X-Caplock-Lineage` and `baggage` headers so multiple `baggage` headers
+    /// cannot erase an earlier lineage tag and conflicting duplicate headers are rejected.
     pub fn parse_from_http_headers<'a, I>(
         headers: I,
         session_key: &[u8; 16],
@@ -295,18 +308,206 @@ impl LineageTaintV1 {
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
-        let mut baggage_fallback: Option<&'a str> = None;
+        let mut direct_lineage: Option<(Self, u16)> = None;
+        let mut baggage_headers: Vec<&'a str> = Vec::new();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case(LINEAGE_HEADER_NAME) {
-                return Self::decode_and_verify_hex(value, session_key).map(Some);
-            }
-            if name.eq_ignore_ascii_case("baggage") {
-                baggage_fallback = Some(value);
+                let parsed = Self::decode_and_verify_hex(value, session_key)?;
+                if let Some(prev) = direct_lineage {
+                    if prev != parsed {
+                        return Err(LineageError::InvalidMac);
+                    }
+                } else {
+                    direct_lineage = Some(parsed);
+                }
+            } else if name.eq_ignore_ascii_case("baggage") {
+                baggage_headers.push(value);
             }
         }
-        if let Some(baggage) = baggage_fallback {
-            return Self::parse_from_baggage(baggage, session_key);
+        if let Some(lineage) = direct_lineage {
+            return Ok(Some(lineage));
         }
-        Ok(None)
+        let mut baggage_lineage: Option<(Self, u16)> = None;
+        for baggage in baggage_headers {
+            if let Some(parsed) = Self::parse_from_baggage(baggage, session_key)? {
+                if let Some(prev) = baggage_lineage {
+                    if prev != parsed {
+                        return Err(LineageError::InvalidMac);
+                    }
+                } else {
+                    baggage_lineage = Some(parsed);
+                }
+            }
+        }
+        Ok(baggage_lineage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_key() -> [u8; 16] {
+        [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ]
+    }
+
+    #[test]
+    fn lineage_bit_flips_truncated_oversize_and_key_mismatch() {
+        let key = test_key();
+        let lin = LineageTaintV1::new(
+            0x0194_b8f2_7c41_7e20,
+            TAINT_C_PII | TAINT_C_IAM_CREDS,
+            TAINT_I_ROOT | TAINT_I_UNTRUSTED,
+            FLAG_OOB_SEAL | FLAG_EBDP_OK,
+        );
+        let raw = lin.encode_bytes(&key);
+        assert_eq!(raw.len(), LINEAGE_HEADER_SIZE_BYTES);
+
+        // Truncated and oversize raw byte slices
+        for bad_len in [0usize, 1, 15, 17, 32] {
+            let buf = vec![0u8; bad_len];
+            assert_eq!(
+                LineageTaintV1::decode_and_verify_bytes(&buf, &key),
+                Err(LineageError::InvalidLength(bad_len))
+            );
+        }
+
+        // Flip every bit of the 12-bit MAC (bits 4..16 of bytes 14..16): MUST ALWAYS fail
+        for mac_bit in 0..12u16 {
+            let mut flipped = raw;
+            let flags = u16::from_be_bytes([flipped[14], flipped[15]]) ^ (1u16 << (mac_bit + 4));
+            flipped[14..16].copy_from_slice(&flags.to_be_bytes());
+            assert_eq!(
+                LineageTaintV1::decode_and_verify_bytes(&flipped, &key),
+                Err(LineageError::InvalidMac)
+            );
+        }
+
+        // Flip 1 bit in each payload byte (bytes 0..14 and cap_bits nibble) on our golden vector
+        for byte_idx in 0..15 {
+            let mut flipped = raw;
+            flipped[byte_idx] ^= 0x01;
+            assert_eq!(
+                LineageTaintV1::decode_and_verify_bytes(&flipped, &key),
+                Err(LineageError::InvalidMac),
+                "byte {byte_idx} flip should fail MAC"
+            );
+        }
+
+        // Single-bit flip in session key fails verification
+        let mut bad_key = key;
+        bad_key[0] ^= 0x01;
+        assert_eq!(
+            LineageTaintV1::decode_and_verify_bytes(&raw, &bad_key),
+            Err(LineageError::InvalidMac)
+        );
+    }
+
+    #[test]
+    fn lineage_hex_edge_cases_and_cap_bits_masking() {
+        let key = test_key();
+        // Invalid hex formats: empty, odd lengths, wrong lengths, uppercase, whitespace, non-ASCII
+        let bad_hexes = [
+            "",
+            "0",
+            "0194b8f27c417e200000000b0009b74",    // 31 chars (odd)
+            "0194b8f27c417e200000000b0009b74bb",  // 33 chars (odd)
+            "0194b8f27c417e200000000b0009b7",     // 30 chars
+            "0194b8f27c417e200000000b0009b74b00", // 34 chars
+            "0194B8F27C417E200000000B0009B74B",   // uppercase
+            " 0194b8f27c417e200000000b0009b74b",  // leading space
+            "0194b8f27c417e200000000b0009b74b ",  // trailing space
+            "0194b8f27c417e200000000b0009b74g",   // non-hex 'g'
+            "éééééééééééééééé",                   // 32 UTF-8 bytes, non-ASCII!
+        ];
+        for bad in bad_hexes {
+            assert_eq!(
+                LineageTaintV1::decode_and_verify_hex(bad, &key),
+                Err(LineageError::InvalidHexFormat),
+                "expected InvalidHexFormat for `{bad}`"
+            );
+        }
+
+        // High bits in cap_bits are masked consistently even on manual struct literal
+        let unmasked = LineageTaintV1 {
+            epoch_prefix: u64::MAX,
+            taint_c: u32::MAX,
+            taint_i: u16::MAX,
+            cap_bits: 0xFA,
+        };
+        let encoded = unmasked.encode_hex(&key);
+        let (decoded, _) =
+            LineageTaintV1::decode_and_verify_hex(&encoded, &key).expect("roundtrip");
+        assert_eq!(decoded.cap_bits, 0x0A);
+        assert_eq!(decoded.epoch_prefix, u64::MAX);
+        assert_eq!(decoded.epoch_prefix_hex(), "ffffffffffffffff");
+        assert_eq!(decoded.tenant_epoch_low16(), 0xFFFF);
+        assert_eq!(decoded.mandate_hash32(), 0xFFFF_FFFF);
+        assert_eq!(decoded.branch_prefix16(), 0xFFFF);
+    }
+
+    #[test]
+    fn lineage_multi_baggage_headers_and_smuggling_rejection() {
+        let key = test_key();
+        let lin_a = LineageTaintV1::new(0x1111_2222_3333_4444, TAINT_C_PII, TAINT_I_UNTRUSTED, 1);
+        let lin_b = LineageTaintV1::new(0x5555_6666_7777_8888, 0, TAINT_I_ROOT, 2);
+        let hex_a = lin_a.encode_hex(&key);
+        let hex_b = lin_b.encode_hex(&key);
+
+        // Multiple `baggage` headers: trailing non-lineage baggage MUST NOT erase earlier lineage!
+        let bag_a = format!("caplock-lineage={hex_a};v=1");
+        let headers = [
+            ("baggage", bag_a.as_str()),
+            ("baggage", "tenant=acme,env=prod"),
+        ];
+        let (parsed, _) = LineageTaintV1::parse_from_http_headers(headers, &key)
+            .expect("valid multi-baggage")
+            .expect("lineage preserved");
+        assert_eq!(parsed, lin_a);
+
+        // Conflicting duplicate `X-Caplock-Lineage` headers rejected (header smuggling defense)
+        let dup_conflict = [
+            ("X-Caplock-Lineage", hex_a.as_str()),
+            ("x-caplock-lineage", hex_b.as_str()),
+        ];
+        assert_eq!(
+            LineageTaintV1::parse_from_http_headers(dup_conflict, &key),
+            Err(LineageError::InvalidMac)
+        );
+
+        // Identical duplicate `X-Caplock-Lineage` headers accepted
+        let dup_same = [
+            ("X-Caplock-Lineage", hex_a.as_str()),
+            ("x-caplock-lineage", hex_a.as_str()),
+        ];
+        let (same_parsed, _) = LineageTaintV1::parse_from_http_headers(dup_same, &key)
+            .expect("identical duplicate ok")
+            .expect("present");
+        assert_eq!(same_parsed, lin_a);
+
+        // Conflicting duplicate `caplock-lineage` within a single baggage header rejected
+        let smuggled_baggage = format!("caplock-lineage={hex_a}, caplock-lineage={hex_b}");
+        assert_eq!(
+            LineageTaintV1::parse_from_baggage(&smuggled_baggage, &key),
+            Err(LineageError::InvalidMac)
+        );
+
+        // Conflicting `caplock-lineage` across multiple baggage headers rejected
+        let bag_b = format!("caplock-lineage={hex_b}");
+        let multi_conflict = [("baggage", bag_a.as_str()), ("baggage", bag_b.as_str())];
+        assert_eq!(
+            LineageTaintV1::parse_from_http_headers(multi_conflict, &key),
+            Err(LineageError::InvalidMac)
+        );
+
+        // Missing headers return Ok(None)
+        let empty: [(&str, &str); 0] = [];
+        assert_eq!(
+            LineageTaintV1::parse_from_http_headers(empty, &key),
+            Ok(None)
+        );
     }
 }

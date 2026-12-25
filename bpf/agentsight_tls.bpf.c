@@ -112,7 +112,7 @@ static __noinline int agentsight_match_hdr(const __u8 *buf, __u32 off)
 	return 1;
 }
 
-/* Strict lowercase ASCII hex nibble decoder per wire_contracts_v1.md §3.3
+/* Strict lowercase ASCII hex nibble decoder per BULKHEAD LineageTaint/v1
  * (rejects uppercase A-F, whitespace, 0x prefix). Returns -1 on invalid byte. */
 static __always_inline int agentsight_hex_nibble(__u8 c)
 {
@@ -238,7 +238,7 @@ static __noinline int agentsight_scan_tls_buf(const void *user_buf, __u32 buf_le
 	if (agentsight_decode_hex16(scratch->buf, val_off, raw) < 0)
 		return 0;
 
-	/* Decode exact big-endian 16-byte X-Caplock-Lineage layout (wire_contracts_v1.md §3.1) */
+	/* Decode exact big-endian 16-byte X-Caplock-Lineage layout (LineageTaint/v1) */
 	epoch_prefix = ((__u64)raw[0] << 56) |
 		       ((__u64)raw[1] << 48) |
 		       ((__u64)raw[2] << 40) |

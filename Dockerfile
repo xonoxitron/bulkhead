@@ -28,16 +28,19 @@ RUN set -eux; \
         aarch64) BPF_ARCH="arm64"; INC_DIR="/usr/include/aarch64-linux-gnu" ;; \
         *)       echo "Unsupported arch: ${ARCH}" && exit 1 ;; \
     esac; \
-    shopt -s nullglob; \
+    built=0; \
     for src in bpf/*.bpf.c; do \
+        [ -f "${src}" ] || continue; \
         base="$(basename "${src}" .c)"; \
         clang -target bpf -O2 -g -Wall -Werror \
             -D__TARGET_ARCH_"${BPF_ARCH}" \
             -I"${INC_DIR}" -Ibpf \
             -c "${src}" -o "/out/bpf/${base}.o"; \
-        llvm-readelf -h "/out/bpf/${base}.o" | grep -q "Linux BPF"; \
+        llvm-readelf -h "/out/bpf/${base}.o" | grep -qE "Linux BPF|EM_BPF"; \
         llvm-readelf -S "/out/bpf/${base}.o" | grep -q "\.BTF"; \
-    done
+        built=$((built + 1)); \
+    done; \
+    [ "${built}" -gt 0 ] || { echo "No bpf/*.bpf.c objects compiled"; exit 1; }
 
 # -----------------------------------------------------------------------------
 # Stage 2: Rust Workspace Builder (bulkheadd + bulkhead CLI)

@@ -201,10 +201,30 @@ impl ShadowGateEvaluator {
                 "exploit corpus must contain at least 1 known CVE exploit sample".to_owned(),
             ));
         }
+        let policy_max_cpu = shield.manifest.shadow_gate_policy.max_cpu_overhead_pct;
+        if !policy_max_cpu.is_finite() || policy_max_cpu <= 0.0 {
+            return Err(KevError::ShadowGate(format!(
+                "invalid manifest max_cpu_overhead_pct: {policy_max_cpu}"
+            )));
+        }
+        let policy_max_div = shield.manifest.shadow_gate_policy.max_benign_divergence_pct;
+        if !policy_max_div.is_finite() || policy_max_div < 0.0 {
+            return Err(KevError::ShadowGate(format!(
+                "invalid manifest max_benign_divergence_pct: {policy_max_div}"
+            )));
+        }
 
         let mut rejection_reasons = Vec::new();
 
-        if !shield.evaluator.is_active() || now_unix_sec > shield.manifest.expires_at {
+        if !shield.evaluator.is_active()
+            || matches!(
+                shield.lifecycle,
+                BeeShieldLifecycle::Detached
+                    | BeeShieldLifecycle::Rejected
+                    | BeeShieldLifecycle::Expired
+            )
+            || now_unix_sec > shield.manifest.expires_at
+        {
             rejection_reasons.push(ShadowRejectionReason::ShieldInactiveOrExpired);
         }
 
@@ -226,7 +246,7 @@ impl ShadowGateEvaluator {
         }
 
         let exploit_total = exploits.len();
-        let exploit_block_rate_pct = (exploit_blocked as f64 / exploit_total as f64) * 100.0;
+        let exploit_block_rate_pct = (exploit_blocked as f64 * 100.0) / exploit_total as f64;
         if exploit_blocked != exploit_total {
             rejection_reasons.push(ShadowRejectionReason::ExploitBypass {
                 blocked: exploit_blocked,
@@ -242,6 +262,7 @@ impl ShadowGateEvaluator {
         let mut divergent_request_ids = Vec::new();
         let mut total_baseline_latency_us: u128 = 0;
         let mut total_overhead_ns: u128 = 0;
+        let mut total_explicit_overhead_us: u128 = 0;
 
         for sample in mirrored_traffic {
             // RT-6 Defense: strictly exclude unauthenticated internet traffic from benign baseline!
@@ -257,7 +278,11 @@ impl ShadowGateEvaluator {
             let t0 = Instant::now();
             let verdict = shield.evaluator.evaluate(&sample.input, now_unix_sec);
             let measured_ns = match sample.measured_shield_overhead_us {
-                Some(us) => u128::from(us).saturating_mul(1_000),
+                Some(us) => {
+                    total_explicit_overhead_us =
+                        total_explicit_overhead_us.saturating_add(u128::from(us));
+                    u128::from(us).saturating_mul(1_000)
+                }
                 None => t0.elapsed().as_nanos(),
             };
             total_overhead_ns = total_overhead_ns.saturating_add(measured_ns);
@@ -270,7 +295,8 @@ impl ShadowGateEvaluator {
             }
         }
 
-        let required_samples = shield.manifest.shadow_gate_policy.min_auth_cohort_samples as usize;
+        let required_samples =
+            (shield.manifest.shadow_gate_policy.min_auth_cohort_samples as usize).max(1);
         if auth_cohort_samples < required_samples {
             rejection_reasons.push(ShadowRejectionReason::InsufficientAuthCohortSamples {
                 observed: auth_cohort_samples,
@@ -281,7 +307,7 @@ impl ShadowGateEvaluator {
         let benign_divergence_pct = if auth_cohort_samples == 0 {
             0.0
         } else {
-            (benign_false_positives as f64 / auth_cohort_samples as f64) * 100.0
+            (benign_false_positives as f64 * 100.0) / auth_cohort_samples as f64
         };
         if benign_false_positives > 0 {
             rejection_reasons.push(ShadowRejectionReason::BenignCohortDivergence {
@@ -296,18 +322,18 @@ impl ShadowGateEvaluator {
             None => {
                 let baseline_ns = total_baseline_latency_us.saturating_mul(1_000);
                 if baseline_ns == 0 {
-                    0.0
+                    if total_explicit_overhead_us > 0 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    }
                 } else {
-                    (total_overhead_ns as f64 / baseline_ns as f64) * 100.0
+                    (total_overhead_ns as f64 * 100.0) / baseline_ns as f64
                 }
             }
         };
 
-        let max_allowed_pct = shield
-            .manifest
-            .shadow_gate_policy
-            .max_cpu_overhead_pct
-            .min(BEE_MAX_CPU_OVERHEAD_PCT);
+        let max_allowed_pct = policy_max_cpu.min(BEE_MAX_CPU_OVERHEAD_PCT);
 
         if !measured_overhead_pct.is_finite()
             || measured_overhead_pct < 0.0

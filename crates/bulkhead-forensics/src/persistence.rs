@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use bulkhead_protocol::{
@@ -459,8 +459,12 @@ impl PersistenceHunter {
                     ));
                     break;
                 }
-                let Ok(entry) = entry_res else {
-                    continue;
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        warnings.push(format!("walkdir error under upperdir: {err}"));
+                        continue;
+                    }
                 };
                 if entry.file_type().is_dir() {
                     continue;
@@ -508,6 +512,7 @@ impl PersistenceHunter {
         warnings: &mut Vec<String>,
     ) -> Vec<PersistenceArtifact> {
         let mut by_path: BTreeMap<String, PersistenceArtifact> = BTreeMap::new();
+        let canon_root = fs::canonicalize(&self.config.root).ok();
 
         // 1. Single-file persistence targets
         let single_files: &[(&str, PersistenceVectorKind)] = &[
@@ -540,6 +545,9 @@ impl PersistenceHunter {
                 break;
             }
             let full = self.config.root.join(rel);
+            if !parent_is_confined(canon_root.as_deref(), &full, rel, warnings) {
+                continue;
+            }
             if fs::symlink_metadata(&full).is_ok() {
                 let canonical_rel = format!("/{rel}");
                 if let Some(art) = self.inspect_single_path(
@@ -584,61 +592,81 @@ impl PersistenceHunter {
         ];
 
         for &(rel_dir, vector) in dir_trees {
-            self.scan_directory_tree(rel_dir, vector, captured_at_ms, &mut by_path, warnings);
+            self.scan_directory_tree(
+                rel_dir,
+                vector,
+                canon_root.as_deref(),
+                captured_at_ms,
+                &mut by_path,
+                warnings,
+            );
         }
 
         // 3. Per-user home directories (`/home/<user>/...`)
         let home_root = self.config.root.join("home");
-        if let Ok(read_dir) = fs::read_dir(&home_root) {
-            let mut user_dirs: Vec<String> = read_dir
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-                .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
-                .collect();
-            user_dirs.sort();
+        if fs::symlink_metadata(&home_root).is_ok()
+            && is_confined_dir(canon_root.as_deref(), &home_root, "/home", warnings)
+        {
+            match fs::read_dir(&home_root) {
+                Ok(read_dir) => {
+                    let mut user_dirs: Vec<String> = read_dir
+                        .filter_map(Result::ok)
+                        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                        .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+                        .collect();
+                    user_dirs.sort();
 
-            for user in user_dirs {
-                let user_files: &[(&str, PersistenceVectorKind)] = &[
-                    (".bashrc", PersistenceVectorKind::ShellProfile),
-                    (".profile", PersistenceVectorKind::ShellProfile),
-                    (".bash_profile", PersistenceVectorKind::ShellProfile),
-                    (".zshrc", PersistenceVectorKind::ShellProfile),
-                    (
-                        ".ssh/authorized_keys",
-                        PersistenceVectorKind::SshAuthorizedKeys,
-                    ),
-                    (
-                        ".ssh/authorized_keys2",
-                        PersistenceVectorKind::SshAuthorizedKeys,
-                    ),
-                ];
-                for &(sub, vector) in user_files {
-                    if by_path.len() >= self.config.max_files_scanned {
-                        break;
-                    }
-                    let rel = format!("home/{user}/{sub}");
-                    let full = self.config.root.join(&rel);
-                    if fs::symlink_metadata(&full).is_ok() {
-                        let canonical_rel = format!("/{rel}");
-                        if let Some(art) = self.inspect_single_path(
-                            &full,
-                            &canonical_rel,
-                            vector,
-                            captured_at_ms,
-                            warnings,
-                        ) {
-                            by_path.insert(canonical_rel, art);
+                    for user in user_dirs {
+                        let user_files: &[(&str, PersistenceVectorKind)] = &[
+                            (".bashrc", PersistenceVectorKind::ShellProfile),
+                            (".profile", PersistenceVectorKind::ShellProfile),
+                            (".bash_profile", PersistenceVectorKind::ShellProfile),
+                            (".zshrc", PersistenceVectorKind::ShellProfile),
+                            (
+                                ".ssh/authorized_keys",
+                                PersistenceVectorKind::SshAuthorizedKeys,
+                            ),
+                            (
+                                ".ssh/authorized_keys2",
+                                PersistenceVectorKind::SshAuthorizedKeys,
+                            ),
+                        ];
+                        for &(sub, vector) in user_files {
+                            if by_path.len() >= self.config.max_files_scanned {
+                                break;
+                            }
+                            let rel = format!("home/{user}/{sub}");
+                            let full = self.config.root.join(&rel);
+                            if !parent_is_confined(canon_root.as_deref(), &full, &rel, warnings) {
+                                continue;
+                            }
+                            if fs::symlink_metadata(&full).is_ok() {
+                                let canonical_rel = format!("/{rel}");
+                                if let Some(art) = self.inspect_single_path(
+                                    &full,
+                                    &canonical_rel,
+                                    vector,
+                                    captured_at_ms,
+                                    warnings,
+                                ) {
+                                    by_path.insert(canonical_rel, art);
+                                }
+                            }
                         }
+                        let user_systemd_rel = format!("home/{user}/.config/systemd/user");
+                        self.scan_directory_tree(
+                            &user_systemd_rel,
+                            PersistenceVectorKind::SystemdUnit,
+                            canon_root.as_deref(),
+                            captured_at_ms,
+                            &mut by_path,
+                            warnings,
+                        );
                     }
                 }
-                let user_systemd_rel = format!("home/{user}/.config/systemd/user");
-                self.scan_directory_tree(
-                    &user_systemd_rel,
-                    PersistenceVectorKind::SystemdUnit,
-                    captured_at_ms,
-                    &mut by_path,
-                    warnings,
-                );
+                Err(err) => {
+                    warnings.push(format!("read_dir `/home` failed: {err}"));
+                }
             }
         }
 
@@ -649,14 +677,50 @@ impl PersistenceHunter {
         &self,
         rel_dir: &str,
         vector: PersistenceVectorKind,
+        canon_root: Option<&Path>,
         captured_at_ms: u64,
         by_path: &mut BTreeMap<String, PersistenceArtifact>,
         warnings: &mut Vec<String>,
     ) {
         let full_dir = self.config.root.join(rel_dir);
-        if !full_dir.is_dir() {
+        let canonical_dir_label = format!("/{rel_dir}");
+        if !parent_is_confined(canon_root, &full_dir, rel_dir, warnings) {
             return;
         }
+        let meta = match fs::symlink_metadata(&full_dir) {
+            Ok(m) => m,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    warnings.push(format!("lstat `{canonical_dir_label}` failed: {err}"));
+                }
+                return;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            // Never traverse a symlinked persistence directory that escapes rootfs;
+            // record it safely as a symlink artifact instead of following it outside rootfs.
+            if !is_confined_dir(canon_root, &full_dir, &canonical_dir_label, warnings) {
+                if by_path.len() < self.config.max_files_scanned {
+                    if let Some(art) = self.inspect_single_path(
+                        &full_dir,
+                        &canonical_dir_label,
+                        vector,
+                        captured_at_ms,
+                        warnings,
+                    ) {
+                        by_path.insert(canonical_dir_label, art);
+                    }
+                }
+                return;
+            }
+        } else if !meta.file_type().is_dir() {
+            return;
+        }
+
+        if !is_confined_dir(canon_root, &full_dir, &canonical_dir_label, warnings) {
+            return;
+        }
+
         let walker = WalkDir::new(&full_dir)
             .follow_links(false)
             .max_depth(self.config.max_scan_depth);
@@ -742,9 +806,13 @@ impl PersistenceHunter {
 
         // Symlink handling: record symlink target safely without escaping rootfs.
         if file_type.is_symlink() {
-            let target = fs::read_link(full_path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let target = match fs::read_link(full_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(err) => {
+                    warnings.push(format!("read_link `{canonical_rel}` failed: {err}"));
+                    String::new()
+                }
+            };
             if target.starts_with("/tmp/")
                 || target.starts_with("/var/tmp/")
                 || target.starts_with("/dev/shm/")
@@ -753,6 +821,11 @@ impl PersistenceHunter {
                 indicators.push(SuspiciousIndicator {
                     kind: SuspiciousIndicatorKind::SuspiciousSymlinkTarget,
                     detail: format!("symlink points to volatile path `{target}`"),
+                });
+            } else if symlink_escapes_rootfs(canonical_rel, &target) {
+                indicators.push(SuspiciousIndicator {
+                    kind: SuspiciousIndicatorKind::SuspiciousSymlinkTarget,
+                    detail: format!("symlink target `{target}` escapes rootfs"),
                 });
             }
             let descriptor = format!("symlink:{canonical_rel}->{target}");
@@ -882,9 +955,98 @@ fn read_bounded_persistence_file(path: &Path, max_bytes: usize) -> Result<Vec<u8
     Ok(out)
 }
 
+fn parent_is_confined(
+    canon_root: Option<&Path>,
+    full_path: &Path,
+    rel_label: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(cr) = canon_root else {
+        return true;
+    };
+    let Some(parent) = full_path.parent() else {
+        return true;
+    };
+    match fs::canonicalize(parent) {
+        Ok(canon_parent) => {
+            if canon_parent.starts_with(cr) {
+                true
+            } else {
+                warnings.push(format!(
+                    "refusing to follow symlink escaping rootfs while resolving `/{rel_label}`"
+                ));
+                false
+            }
+        }
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                warnings.push(format!("parent lookup for `/{rel_label}` failed: {err}"));
+            }
+            false
+        }
+    }
+}
+
+fn is_confined_dir(
+    canon_root: Option<&Path>,
+    candidate_dir: &Path,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(cr) = canon_root else {
+        return candidate_dir.is_dir();
+    };
+    match fs::canonicalize(candidate_dir) {
+        Ok(canon_dir) => {
+            if !canon_dir.starts_with(cr) {
+                warnings.push(format!(
+                    "refusing to follow symlink directory escaping rootfs at `{label}`"
+                ));
+                return false;
+            }
+            canon_dir.is_dir()
+        }
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                warnings.push(format!("canonicalize `{label}` failed: {err}"));
+            }
+            false
+        }
+    }
+}
+
+fn symlink_escapes_rootfs(canonical_rel: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let parent_depth = Path::new(canonical_rel)
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    let mut depth = parent_depth;
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth = depth.saturating_add(1),
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    false
+}
+
 fn normalize_rel_path(rel: &Path) -> String {
     rel.components()
-        .filter_map(|c| c.as_os_str().to_str())
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/")
 }

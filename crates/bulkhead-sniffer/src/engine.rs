@@ -326,6 +326,11 @@ impl SnifferEngine {
                 if let Some(dst) = graph.node(out.dst_node) {
                     effective_edge.lineage_epoch = dst.lineage_epoch;
                 }
+                if effective_edge.lineage_epoch == 0 {
+                    if let Some(src) = graph.node(out.src_node) {
+                        effective_edge.lineage_epoch = src.lineage_epoch;
+                    }
+                }
             }
         }
 
@@ -382,12 +387,22 @@ impl SnifferEngine {
         if let Some(ref body) = obs.request_body {
             alerts.extend(self.inspect_tls_payload(&pctx, body.as_bytes()));
         }
+        if let Some(ref path) = obs.http_path {
+            alerts.extend(self.inspect_tls_payload(&pctx, path.as_bytes()));
+        }
         for (name, val) in &obs.http_headers {
             // Skip X-Caplock-Lineage header itself; inspect Authorization/custom headers for decoys.
-            if name.eq_ignore_ascii_case("x-caplock-lineage") {
+            if name.trim().eq_ignore_ascii_case("x-caplock-lineage") {
                 continue;
             }
             alerts.extend(self.inspect_tls_payload(&pctx, val.as_bytes()));
+        }
+        for chunk in &obs.sse_chunks {
+            let chunk_ctx = PayloadInspectionContext {
+                ts_ms: chunk.ts_ms,
+                ..pctx.clone()
+            };
+            alerts.extend(self.inspect_tls_payload(&chunk_ctx, chunk.payload.as_bytes()));
         }
 
         // Run multi-signal JIT-LLM fusion.

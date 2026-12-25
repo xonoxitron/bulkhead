@@ -350,6 +350,12 @@ impl ExpectedEdgeMatcher {
                 existing.last_seen_ms = existing.last_seen_ms.max(input.observed_at_ms);
                 existing.taint_c |= input.taint_c;
                 existing.taint_i |= input.taint_i;
+                if existing.source_elf_build_id.is_none() {
+                    existing.source_elf_build_id = input.source_elf_build_id.map(str::to_owned);
+                }
+                if existing.source_entry_hint.is_none() {
+                    existing.source_entry_hint = input.source_entry_hint.map(str::to_owned);
+                }
                 if existing.lineage_hex.is_none() {
                     existing.lineage_hex = input.lineage_hex.map(str::to_owned);
                 }
@@ -392,7 +398,7 @@ impl ExpectedEdgeMatcher {
             .collect()
     }
 
-    /// Export aggregated [`ObservedEdgeV1`] records as compact NDJSON (`wire_contracts_v1.md` §4.5).
+    /// Export aggregated [`ObservedEdgeV1`] records as compact NDJSON (`ObservedEdge/v1`).
     pub fn export_ndjson(&self, unexpected_only: bool) -> Result<String, GraphError> {
         let edges = self.export_observed_edges(unexpected_only);
         Ok(encode_observed_edges_ndjson(&edges)?)
@@ -421,12 +427,208 @@ impl ExpectedEdgeMatcher {
     }
 }
 
-fn sink_matches_pattern(sink_uri: &str, pattern: &str) -> bool {
+pub(crate) fn sink_matches_pattern(sink_uri: &str, pattern: &str) -> bool {
     if pattern == sink_uri {
         return true;
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
-        return sink_uri.starts_with(prefix);
+        if let Some(suffix) = sink_uri.strip_prefix(prefix) {
+            // Prevent directory traversal bypasses like `file:/etc/app/../../etc/shadow`
+            // from matching a prefix wildcard rule such as `file:/etc/app/*`.
+            return !suffix.split(['/', '\\']).any(|seg| seg == "..");
+        }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use bulkhead_protocol::{
+        verify_observed_edges_dsse, ExpectedServiceEdge, KevSymbolEntry, SharedDaemonProfile,
+        TAINT_C_PII, TAINT_I_SIGNED,
+    };
+
+    use super::*;
+
+    fn empty_handoff() -> BulkheadHandoff {
+        BulkheadHandoff {
+            elf_build_ids: vec![],
+            shared_daemon_profile: SharedDaemonProfile {
+                is_multitenant: false,
+                immutable_pools: vec![],
+            },
+            expected_service_edges: vec![],
+            kev_symbol_map: vec![],
+            symbol_digest_map_oci: None,
+        }
+    }
+
+    #[test]
+    fn matcher_empty_bundle_dedup_wildcards_traversal_and_tampered_edges() {
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let vk = sk.verifying_key();
+
+        // 1. Empty matcher & empty BuildTrustBundle handoff fail closed
+        let mut matcher = ExpectedEdgeMatcher::new("spiffe://node");
+        matcher.load_handoff(&empty_handoff());
+        assert!(!matcher.is_multitenant_host());
+        assert!(matcher.all_kev_symbols().is_empty());
+        assert!(matches!(
+            matcher.classify("/app/svc", None, "tls://db:5432", 0, TAINT_I_SIGNED, false),
+            EdgeClassification::UnexpectedAnomalous {
+                reason: AnomalyReason::UnregisteredProcess { .. }
+            }
+        ));
+        assert_eq!(matcher.export_ndjson(false).expect("empty ndjson"), "");
+        let empty_dsse = matcher.export_dsse(&sk, 0, false).expect("empty dsse");
+        let verified_empty = verify_observed_edges_dsse(&empty_dsse, &vk).expect("verify");
+        assert!(verified_empty.predicate.observed_edges.is_empty());
+
+        // 2. Load handoff twice (additive dedup of rules & KEV symbols + case-insensitive ELF ID)
+        let handoff = BulkheadHandoff {
+            elf_build_ids: vec!["ABCDEF0123456789".to_owned()],
+            shared_daemon_profile: SharedDaemonProfile {
+                is_multitenant: true,
+                immutable_pools: vec!["tcp://redis-*".to_owned()],
+            },
+            expected_service_edges: vec![
+                ExpectedServiceEdge {
+                    proc: "/app/svc".to_owned(),
+                    allow_sinks: vec!["tls://db:5432".to_owned(), "file:/etc/app/*".to_owned()],
+                },
+                ExpectedServiceEdge {
+                    proc: "/app/catchall".to_owned(),
+                    allow_sinks: vec!["*".to_owned()],
+                },
+            ],
+            kev_symbol_map: vec![KevSymbolEntry {
+                purl: "pkg:deb/openssl@3.0".to_owned(),
+                entry_symbols: vec!["SSL_do_handshake".to_owned()],
+            }],
+            symbol_digest_map_oci: None,
+        };
+        matcher.load_handoff(&handoff);
+        matcher.load_handoff(&handoff);
+        assert!(matcher.is_trusted_elf_build_id("abcdef0123456789"));
+        assert!(matcher.is_trusted_elf_build_id("ABCDEF0123456789"));
+        assert!(!matcher.is_trusted_elf_build_id(""));
+        assert_eq!(matcher.all_kev_symbols().len(), 1);
+        assert!(matcher.is_immutable_pool("tcp://redis-cluster:6379"));
+
+        // 3. Exact, wildcard, catch-all, sibling prefix rejection, and path traversal rejection!
+        assert!(matches!(
+            matcher.classify(
+                "/app/svc",
+                Some("abcdef0123456789"),
+                "tls://db:5432",
+                0,
+                0,
+                false
+            ),
+            EdgeClassification::ExpectedBaseline { .. }
+        ));
+        assert!(matches!(
+            matcher.classify("/app/svc", None, "file:/etc/app/v1..v2.yaml", 0, 0, false),
+            EdgeClassification::ExpectedBaseline { .. }
+        ));
+        assert!(matches!(
+            matcher.classify("/app/catchall", None, "https://any.example/v1", 0, 0, false),
+            EdgeClassification::ExpectedBaseline { .. }
+        ));
+        // Sibling prefix must NOT match `file:/etc/app/*`
+        assert!(matches!(
+            matcher.classify("/app/svc", None, "file:/etc/app2/cfg.yaml", 0, 0, false),
+            EdgeClassification::UnexpectedAnomalous {
+                reason: AnomalyReason::UnexpectedSink { .. }
+            }
+        ));
+        // Path traversal bypasses MUST NOT match `file:/etc/app/*`!
+        for trav in [
+            "file:/etc/app/../../etc/shadow",
+            "file:/etc/app/..",
+            "file:/etc/app/sub/..\\..\\etc\\shadow",
+        ] {
+            assert!(
+                matches!(
+                    matcher.classify("/app/svc", None, trav, 0, 0, false),
+                    EdgeClassification::UnexpectedAnomalous {
+                        reason: AnomalyReason::UnexpectedSink { .. }
+                    }
+                ),
+                "expected traversal `{trav}` to be rejected"
+            );
+        }
+
+        // 4. ObservedEdge deduplication merges counts, min/max timestamps, taint, and backfills
+        let (c1, _) = matcher.record_observation(&ObservationInput {
+            trace_id: "00000000000000000000000000000001",
+            observed_at_ms: 2_000,
+            source_proc: "/app/svc",
+            source_elf_build_id: None,
+            source_entry_hint: None,
+            sink_uri: "tls://db:5432",
+            sink_kind: ObservedSinkKind::NetworkTls,
+            lineage_hex: None,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            is_anon_exec: false,
+            reproducer_ref: None,
+        });
+        assert!(c1.matches_baseline());
+
+        let (c2, merged) = matcher.record_observation(&ObservationInput {
+            trace_id: "00000000000000000000000000000002",
+            observed_at_ms: 1_000, // out-of-order earlier timestamp
+            source_proc: "/app/svc",
+            source_elf_build_id: Some("abcdef0123456789"),
+            source_entry_hint: Some("POST /pay"),
+            sink_uri: "tls://db:5432",
+            sink_kind: ObservedSinkKind::NetworkTls,
+            lineage_hex: Some("0194b8f27c417e200000000b0009b74b"),
+            taint_c: TAINT_C_PII,
+            taint_i: TAINT_I_SIGNED,
+            is_anon_exec: false,
+            reproducer_ref: Some("cra://r1"),
+        });
+        assert!(c2.matches_baseline());
+        assert_eq!(merged.count, 2);
+        assert_eq!(merged.first_seen_ms, 1_000);
+        assert_eq!(merged.last_seen_ms, 2_000);
+        assert_eq!(merged.observed_at_ms, 2_000);
+        assert_eq!(merged.taint_c, TAINT_C_PII);
+        assert_eq!(
+            merged.source_elf_build_id.as_deref(),
+            Some("abcdef0123456789")
+        );
+        assert_eq!(merged.source_entry_hint.as_deref(), Some("POST /pay"));
+        assert_eq!(
+            merged.lineage_hex.as_deref(),
+            Some("0194b8f27c417e200000000b0009b74b")
+        );
+        assert_eq!(merged.reproducer_ref.as_deref(), Some("cra://r1"));
+
+        // Same (proc, sink, kind) with taint violation creates SEPARATE anomalous record
+        let (c3, _) = matcher.record_observation(&ObservationInput {
+            trace_id: "00000000000000000000000000000003",
+            observed_at_ms: 3_000,
+            source_proc: "/app/svc",
+            source_elf_build_id: Some("abcdef0123456789"),
+            source_entry_hint: None,
+            sink_uri: "tls://db:5432",
+            sink_kind: ObservedSinkKind::NetworkTls,
+            lineage_hex: None,
+            taint_c: TAINT_C_PII,
+            taint_i: TAINT_I_UNTRUSTED,
+            is_anon_exec: false,
+            reproducer_ref: None,
+        });
+        assert!(!c3.matches_baseline());
+        assert_eq!(matcher.export_observed_edges(false).len(), 2);
+        assert_eq!(matcher.export_observed_edges(true).len(), 1);
+
+        // clear_observations clears records while keeping loaded bundle rules intact
+        matcher.clear_observations();
+        assert!(matcher.export_observed_edges(false).is_empty());
+        assert!(matcher.is_trusted_elf_build_id("abcdef0123456789"));
+    }
 }

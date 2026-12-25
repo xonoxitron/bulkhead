@@ -55,6 +55,8 @@ pub const DEFAULT_MAX_ANCESTRY_DEPTH: usize = 8;
 pub const DEFAULT_MIN_WEIGHT_MMAP_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum HTTP request body bytes inspected for structural LLM JSON cues.
 const MAX_REQUEST_BODY_INSPECT_BYTES: usize = 65_536;
+/// Maximum total SSE bytes reassembled across split TCP chunks per inspection call.
+const MAX_STREAM_REASSEMBLY_BYTES: usize = 262_144;
 
 /// Known commercial / cloud LLM inference API hostnames (used as corroborating signal, never alone).
 pub const KNOWN_CLOUD_LLM_HOSTS: &[&str] = &[
@@ -356,7 +358,8 @@ impl EndpointFingerprint {
             && (self.matched_llm_host.is_some()
                 || self.matched_local_port.is_some()
                 || self.matched_llm_path.is_some()
-                || self.matched_llm_body_keys)
+                || self.matched_llm_body_keys
+                || self.raw_ip_without_sni)
         {
             return true;
         }
@@ -642,28 +645,28 @@ impl JitLlmSniffer {
     #[must_use]
     pub fn analyze_endpoint(&self, obs: &InferenceObservation) -> EndpointFingerprint {
         let mut fp = EndpointFingerprint::default();
-        let dst_lower = obs.dst_addr.trim().to_ascii_lowercase();
-        let sni_lower = obs
+        let dst_norm = normalize_host(&obs.dst_addr);
+        let sni_norm = obs
             .sni
             .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(normalize_host)
             .filter(|s| !s.is_empty());
 
-        // Check loopback & raw IP without SNI.
-        if dst_lower == "localhost" {
+        // Check loopback & raw IP without SNI (supports IPv4, bare/bracketed IPv6, port suffixes, trailing dots).
+        if dst_norm == "localhost" {
             fp.is_loopback = true;
-        } else if let Ok(ip) = IpAddr::from_str(&dst_lower) {
-            if ip.is_loopback() {
+        } else if let Ok(ip) = IpAddr::from_str(&dst_norm) {
+            if is_ip_loopback(ip) {
                 fp.is_loopback = true;
-            } else if sni_lower.is_none() {
+            } else if sni_norm.is_none() {
                 fp.raw_ip_without_sni = true;
             }
         }
 
         // Check cloud LLM hosts against dst_addr or SNI (corroborating only, never sole trigger).
-        if let Some(host) = self.match_cloud_llm_host(&dst_lower) {
+        if let Some(host) = self.match_cloud_llm_host(&dst_norm) {
             fp.matched_llm_host = Some(host);
-        } else if let Some(ref sni) = sni_lower {
+        } else if let Some(ref sni) = sni_norm {
             if let Some(host) = self.match_cloud_llm_host(sni) {
                 fp.matched_llm_host = Some(host);
             }
@@ -676,31 +679,34 @@ impl JitLlmSniffer {
 
         // Check HTTP path against LLM inference endpoints.
         if let Some(ref raw_path) = obs.http_path {
-            let path_no_query = raw_path
-                .split('?')
-                .next()
-                .unwrap_or(raw_path)
-                .trim()
-                .to_ascii_lowercase();
+            let path_norm = normalize_http_path(raw_path);
             for &known in KNOWN_LLM_API_PATHS {
-                if path_no_query.contains(known) {
+                if path_norm.contains(known) {
                     fp.matched_llm_path = Some(known.to_owned());
                     break;
                 }
             }
             if fp.matched_llm_path.is_none()
-                && (path_no_query == "/completion" || path_no_query.ends_with("/completion"))
+                && (path_norm == "/completion" || path_norm.ends_with("/completion"))
             {
                 fp.matched_llm_path = Some("/completion".to_owned());
             }
         }
 
-        // Check HTTP headers against LLM API conventions.
+        // Check HTTP headers against LLM API conventions (including case-insensitive `Host:`).
         let mut header_tags = BTreeSet::new();
         for (name, val) in &obs.http_headers {
             let n = name.trim().to_ascii_lowercase();
             let v = val.trim();
             match n.as_str() {
+                "host" => {
+                    if fp.matched_llm_host.is_none() {
+                        let host_norm = normalize_host(v);
+                        if let Some(host) = self.match_cloud_llm_host(&host_norm) {
+                            fp.matched_llm_host = Some(host);
+                        }
+                    }
+                }
                 "openai-version" | "openai-organization" | "openai-beta" => {
                     header_tags.insert("HEADER_OPENAI_VERSION".to_owned());
                 }
@@ -718,11 +724,12 @@ impl JitLlmSniffer {
                     }
                 }
                 "authorization" => {
-                    let v_lower = v.to_ascii_lowercase();
-                    if let Some(bearer) = v_lower.strip_prefix("bearer ") {
-                        let tok = bearer.trim();
-                        if tok.starts_with("sk-") || tok.starts_with("gsk_") {
-                            header_tags.insert("HEADER_AUTH_BEARER_SK".to_owned());
+                    if let Some((scheme, rest)) = v.split_once(char::is_whitespace) {
+                        if scheme.eq_ignore_ascii_case("bearer") {
+                            let tok = rest.trim().to_ascii_lowercase();
+                            if tok.starts_with("sk-") || tok.starts_with("gsk_") {
+                                header_tags.insert("HEADER_AUTH_BEARER_SK".to_owned());
+                            }
                         }
                     }
                 }
@@ -748,19 +755,77 @@ impl JitLlmSniffer {
         }
 
         let mut timestamps = Vec::with_capacity(chunks.len());
+        let mut per_chunk_hits = 0usize;
+        let mut reassembled = String::new();
+
         for chunk in chunks {
             timestamps.push(chunk.ts_ms);
             if let Some(fmt) = detect_sse_chunk_format(&chunk.payload) {
                 if fp.matched_format.is_none() {
                     fp.matched_format = Some(fmt);
                 }
-                fp.structured_chunk_hits = fp.structured_chunk_hits.saturating_add(1);
+                per_chunk_hits = per_chunk_hits.saturating_add(1);
             }
             if !fp.contains_jit_code_markers && contains_jit_code_marker(&chunk.payload) {
                 fp.contains_jit_code_markers = true;
             }
+            if reassembled.len() < MAX_STREAM_REASSEMBLY_BYTES && !chunk.payload.is_empty() {
+                let remaining = MAX_STREAM_REASSEMBLY_BYTES - reassembled.len();
+                let take = floor_char_boundary(&chunk.payload, remaining);
+                reassembled.push_str(&chunk.payload[..take]);
+            }
         }
 
+        // Reassemble raw TCP-split SSE frames (`\r\n\r\n` or `\n\n`, plus NDJSON lines) so
+        // `data:` prefixes or JSON keys split across adjacent TCP chunks cannot evade Signal 2.
+        let mut reassembled_hits = 0usize;
+        if !reassembled.is_empty() {
+            let normalized = reassembled.replace("\r\n", "\n");
+            if !fp.contains_jit_code_markers
+                && contains_jit_code_marker_bounded(&normalized, MAX_STREAM_REASSEMBLY_BYTES)
+            {
+                fp.contains_jit_code_markers = true;
+            }
+            for frame in normalized.split("\n\n") {
+                let trimmed = frame.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut frame_line_hits = 0usize;
+                for line in trimmed.lines() {
+                    let lt = line.trim();
+                    if lt.is_empty() {
+                        continue;
+                    }
+                    let json_candidate =
+                        if let Some(rest) = strip_ascii_prefix_ignore_case(lt, "data:") {
+                            let data_val = rest.trim();
+                            if data_val.eq_ignore_ascii_case("[done]") {
+                                continue;
+                            }
+                            data_val
+                        } else {
+                            lt
+                        };
+                    if let Some(fmt) = detect_sse_json_object(json_candidate) {
+                        if fp.matched_format.is_none() {
+                            fp.matched_format = Some(fmt);
+                        }
+                        frame_line_hits = frame_line_hits.saturating_add(1);
+                    }
+                }
+                if frame_line_hits > 0 {
+                    reassembled_hits = reassembled_hits.saturating_add(frame_line_hits);
+                } else if let Some(fmt) = detect_sse_chunk_format(trimmed) {
+                    if fp.matched_format.is_none() {
+                        fp.matched_format = Some(fmt);
+                    }
+                    reassembled_hits = reassembled_hits.saturating_add(1);
+                }
+            }
+        }
+
+        fp.structured_chunk_hits = per_chunk_hits.max(reassembled_hits);
         fp.cadence = self.analyze_cadence(&timestamps);
         fp
     }
@@ -769,7 +834,8 @@ impl JitLlmSniffer {
     /// (default 15–120 ms band, >=70% in-band, bounded jitter).
     #[must_use]
     pub fn analyze_cadence(&self, timestamps_ms: &[u64]) -> Option<CadenceStats> {
-        if timestamps_ms.len() < self.config.min_cadence_intervals.saturating_add(1) {
+        let min_intervals = self.config.min_cadence_intervals.max(1);
+        if timestamps_ms.len() < min_intervals.saturating_add(1) {
             return None;
         }
 
@@ -780,7 +846,7 @@ impl JitLlmSniffer {
             }
         }
 
-        if intervals.len() < self.config.min_cadence_intervals {
+        if intervals.len() < min_intervals {
             return None;
         }
 
@@ -877,6 +943,13 @@ impl JitLlmSniffer {
             return None;
         }
 
+        // Multi-signal alert gate: NEVER alert or seed Signal 3 on SNI-only or non-LLM
+        // cadence-only traffic without corroboration!
+        let should_alert = sig1_strong || sig2_standalone || (sig1_corr && sig2_active);
+        if !should_alert {
+            return None;
+        }
+
         let sink_uri = format_inference_sink_uri(obs);
         let (signals, evidence_digests) = build_inference_signals_and_evidence(obs, &ep, &stream);
 
@@ -899,12 +972,6 @@ impl JitLlmSniffer {
                     strong_inference: sig1_strong || sig2_standalone,
                 },
             );
-        }
-
-        // Multi-signal alert gate: NEVER alert on SNI-only without corroboration!
-        let should_alert = sig1_strong || sig2_standalone || (sig1_corr && sig2_active);
-        if !should_alert {
-            return None;
         }
 
         self.stats.beacons_detected = self.stats.beacons_detected.saturating_add(1);
@@ -969,7 +1036,8 @@ impl JitLlmSniffer {
 
         let (eval_obs, already_alerted) = {
             let state = self.streaming_flows.get_mut(&flow_key)?;
-            if state.chunks.len() >= self.config.max_chunks_per_flow {
+            let max_chunks = self.config.max_chunks_per_flow.max(1);
+            while state.chunks.len() >= max_chunks {
                 state.chunks.remove(0);
             }
             state.chunks.push(chunk);
@@ -1181,15 +1249,27 @@ impl JitLlmSniffer {
 
     fn evaluate_authorization(&self, obs: &InferenceObservation) -> AuthDecision {
         // 1. Check `X-Caplock-Lineage` / W3C `baggage` header cryptographically if key is configured.
-        let has_lineage_header = obs.http_headers.iter().any(|(k, v)| {
+        let normalized_headers: Vec<(String, String)> = obs
+            .http_headers
+            .iter()
+            .map(|(k, v)| {
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("baggage") {
+                    (key.to_owned(), normalize_baggage_caplock_key(v))
+                } else {
+                    (key.to_owned(), v.clone())
+                }
+            })
+            .collect();
+
+        let has_lineage_header = normalized_headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("x-caplock-lineage")
-                || (k.eq_ignore_ascii_case("baggage") && v.contains("caplock-lineage="))
+                || (k.eq_ignore_ascii_case("baggage") && baggage_has_caplock_lineage(v))
         });
 
         if has_lineage_header {
             if let Some(ref session_key) = self.config.lineage_session_key {
-                let hdr_iter = obs
-                    .http_headers
+                let hdr_iter = normalized_headers
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()));
                 match LineageTaintV1::parse_from_http_headers(hdr_iter, session_key) {
@@ -1205,8 +1285,7 @@ impl JitLlmSniffer {
                         // Valid signature, but Hard Context Split is violated -> NEVER exempt!
                         return AuthDecision::Unauthorized;
                     }
-                    Ok(None) => {}
-                    Err(_) => return AuthDecision::ForgedLineage,
+                    Ok(None) | Err(_) => return AuthDecision::ForgedLineage,
                 }
             }
         }
@@ -1240,27 +1319,25 @@ impl JitLlmSniffer {
     }
 
     fn match_cloud_llm_host(&self, candidate: &str) -> Option<String> {
-        let host = candidate.trim().trim_end_matches('.');
+        let host = normalize_host(candidate);
         if host.is_empty() {
             return None;
         }
         for &known in KNOWN_CLOUD_LLM_HOSTS {
             if host == known || host.ends_with(&format!(".{known}")) {
-                return Some(host.to_owned());
+                return Some(host);
             }
         }
         if host.ends_with(".openai.azure.com")
             || (host.starts_with("bedrock-runtime.") && host.ends_with(".amazonaws.com"))
         {
-            return Some(host.to_owned());
+            return Some(host);
         }
-        if self
-            .config
-            .extra_llm_hosts
-            .iter()
-            .any(|h| host == h.to_ascii_lowercase())
-        {
-            return Some(host.to_owned());
+        if self.config.extra_llm_hosts.iter().any(|h| {
+            let norm = normalize_host(h);
+            !norm.is_empty() && (host == norm || host.ends_with(&format!(".{norm}")))
+        }) {
+            return Some(host);
         }
         None
     }
@@ -1409,8 +1486,162 @@ fn inspect_llm_request_body(body: &str) -> bool {
             || lower.contains("\"contents\""))
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let inner = match after_open.find(']') {
+            Some(close_idx) => &after_open[..close_idx],
+            None => after_open,
+        };
+        return inner.trim().trim_end_matches('.').to_owned();
+    }
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    let without_port = if colon_count == 1 {
+        if let Some((h, p)) = trimmed.split_once(':') {
+            if p.is_empty() || p.bytes().all(|b| b.is_ascii_digit()) {
+                h
+            } else {
+                trimmed.as_str()
+            }
+        } else {
+            trimmed.as_str()
+        }
+    } else {
+        trimmed.as_str()
+    };
+    without_port.trim().trim_end_matches('.').to_owned()
+}
+
+fn is_ip_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn normalize_http_path(raw_path: &str) -> String {
+    let no_frag = raw_path.split('#').next().unwrap_or(raw_path);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag).trim();
+    let lower = no_query.to_ascii_lowercase();
+    let mut collapsed = String::with_capacity(lower.len());
+    let mut prev_slash = false;
+    for ch in lower.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    if collapsed.len() > 1 {
+        collapsed.trim_end_matches('/').to_owned()
+    } else {
+        collapsed
+    }
+}
+
+fn baggage_has_caplock_lineage(val: &str) -> bool {
+    val.split(',').any(|member| {
+        member
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("caplock-lineage"))
+    })
+}
+
+fn normalize_baggage_caplock_key(val: &str) -> String {
+    val.split(',')
+        .map(|member| {
+            if let Some((k, rest)) = member.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("caplock-lineage") {
+                    return format!("caplock-lineage={rest}");
+                }
+            }
+            member.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    if s.as_bytes()
+        .get(..prefix_bytes.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_bytes))
+    {
+        Some(&s[prefix_bytes.len()..])
+    } else {
+        None
+    }
+}
+
+fn detect_sse_json_object(json_candidate: &str) -> Option<SseFormat> {
+    let val = serde_json::from_str::<serde_json::Value>(json_candidate).ok()?;
+    let obj = val.as_object()?;
+    if obj
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.get("delta").is_some() || item.get("text").is_some())
+        })
+    {
+        return Some(SseFormat::OpenAiChatDelta);
+    }
+    if obj
+        .get("type")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t == "content_block_delta")
+    {
+        return Some(SseFormat::AnthropicContentBlockDelta);
+    }
+    if obj
+        .get("type")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t == "response.output_text.delta")
+    {
+        return Some(SseFormat::OpenAiResponsesDelta);
+    }
+    if obj
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .is_some_and(|arr| arr.iter().any(|item| item.get("content").is_some()))
+    {
+        return Some(SseFormat::GeminiCandidateStream);
+    }
+    if obj.contains_key("model")
+        && obj.get("done").and_then(|d| d.as_bool()).is_some()
+        && (obj.contains_key("response") || obj.contains_key("message"))
+    {
+        return Some(SseFormat::OllamaNdjson);
+    }
+    if obj.contains_key("content") && obj.get("stop").and_then(|s| s.as_bool()).is_some() {
+        return Some(SseFormat::LlamaCppSse);
+    }
+    None
+}
+
 fn detect_sse_chunk_format(payload: &str) -> Option<SseFormat> {
-    let lower = payload.to_ascii_lowercase();
+    let bounded = &payload[..floor_char_boundary(payload, MAX_REQUEST_BODY_INSPECT_BYTES)];
+    let lower = bounded.to_ascii_lowercase();
 
     if lower.contains("event: content_block_delta")
         || lower.contains("event:content_block_delta")
@@ -1423,58 +1654,51 @@ fn detect_sse_chunk_format(payload: &str) -> Option<SseFormat> {
     if lower.contains("event: response.output_text.delta")
         || lower.contains("event:response.output_text.delta")
         || lower.contains("\"type\":\"response.output_text.delta\"")
+        || lower.contains("\"type\": \"response.output_text.delta\"")
     {
         return Some(SseFormat::OpenAiResponsesDelta);
     }
 
-    for line in payload.lines() {
+    let mut joined_data = String::new();
+    for line in bounded.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "data: [DONE]" || trimmed == "data:[DONE]" {
+        if trimmed.is_empty() {
             continue;
         }
-        let json_candidate = trimmed
-            .strip_prefix("data:")
-            .map(str::trim)
-            .unwrap_or(trimmed);
-
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate) {
-            if let Some(obj) = val.as_object() {
-                if obj
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|item| item.get("delta").is_some() || item.get("text").is_some())
-                    })
-                {
-                    return Some(SseFormat::OpenAiChatDelta);
-                }
-                if obj
-                    .get("type")
-                    .and_then(|t| t.as_str())
-                    .is_some_and(|t| t == "content_block_delta")
-                {
-                    return Some(SseFormat::AnthropicContentBlockDelta);
-                }
-                if obj
-                    .get("candidates")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|arr| arr.iter().any(|item| item.get("content").is_some()))
-                {
-                    return Some(SseFormat::GeminiCandidateStream);
-                }
-                if obj.contains_key("model")
-                    && obj.get("done").and_then(|d| d.as_bool()).is_some()
-                    && (obj.contains_key("response") || obj.contains_key("message"))
-                {
-                    return Some(SseFormat::OllamaNdjson);
-                }
-                if obj.contains_key("content")
-                    && obj.get("stop").and_then(|s| s.as_bool()).is_some()
-                {
-                    return Some(SseFormat::LlamaCppSse);
-                }
+        if let Some(evt) = strip_ascii_prefix_ignore_case(trimmed, "event:") {
+            let evt_norm = evt.trim().to_ascii_lowercase();
+            if evt_norm == "content_block_delta" {
+                return Some(SseFormat::AnthropicContentBlockDelta);
             }
+            if evt_norm == "response.output_text.delta" {
+                return Some(SseFormat::OpenAiResponsesDelta);
+            }
+            continue;
+        }
+
+        let json_candidate = if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "data:") {
+            let data_val = rest.trim();
+            if data_val.eq_ignore_ascii_case("[done]") {
+                continue;
+            }
+            if !joined_data.is_empty() {
+                joined_data.push('\n');
+            }
+            joined_data.push_str(data_val);
+            data_val
+        } else {
+            trimmed
+        };
+
+        if let Some(fmt) = detect_sse_json_object(json_candidate) {
+            return Some(fmt);
+        }
+    }
+
+    // W3C SSE allows multi-line `data:` fields within a single event frame.
+    if !joined_data.is_empty() {
+        if let Some(fmt) = detect_sse_json_object(&joined_data) {
+            return Some(fmt);
         }
     }
 
@@ -1495,7 +1719,12 @@ fn detect_sse_chunk_format(payload: &str) -> Option<SseFormat> {
 }
 
 fn contains_jit_code_marker(payload: &str) -> bool {
-    let lower = payload.to_ascii_lowercase();
+    contains_jit_code_marker_bounded(payload, MAX_REQUEST_BODY_INSPECT_BYTES)
+}
+
+fn contains_jit_code_marker_bounded(payload: &str, max_bytes: usize) -> bool {
+    let bounded = &payload[..floor_char_boundary(payload, max_bytes)];
+    let lower = bounded.to_ascii_lowercase();
     JIT_CODE_SYNTHESIS_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
@@ -1551,13 +1780,21 @@ fn format_inference_sink_uri(obs: &InferenceObservation) -> String {
     } else {
         "http"
     };
-    let host = if obs.dst_addr.trim().is_empty() {
-        obs.sni.as_deref().unwrap_or("unknown")
+    let raw_host = if obs.dst_addr.trim().is_empty() {
+        obs.sni.as_deref().unwrap_or("unknown").trim()
     } else {
         obs.dst_addr.trim()
     };
     let path = obs.http_path.as_deref().unwrap_or("");
-    format!("{scheme}://{host}:{}{path}", obs.dst_port)
+    let norm = normalize_host(raw_host);
+    let display_host = if norm.is_empty() {
+        "unknown".to_owned()
+    } else if norm.contains(':') {
+        format!("[{norm}]")
+    } else {
+        norm
+    };
+    format!("{scheme}://{display_host}:{}{path}", obs.dst_port)
 }
 
 fn build_inference_signals_and_evidence(

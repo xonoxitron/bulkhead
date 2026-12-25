@@ -118,7 +118,7 @@ static __noinline int actplane_check_backpressure(__u64 cgroup_id,
 	fill_pct = bulkhead_ringbuf_fill_pct();
 
 	cfg = bpf_map_lookup_elem(&bulkhead_cgroup_bp, &cgroup_id);
-	watermark = (cfg && cfg->fill_watermark_pct > 0U && cfg->fill_watermark_pct < 100U)
+	watermark = (cfg && cfg->fill_watermark_pct > 0U && cfg->fill_watermark_pct <= 100U)
 			? cfg->fill_watermark_pct
 			: BULKHEAD_BACKPRESSURE_WATERMARK_PCT;
 

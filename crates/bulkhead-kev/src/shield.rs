@@ -24,7 +24,7 @@ use bulkhead_protocol::{
 };
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use tar::{Archive, Builder, Header};
+use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::KevError;
 
@@ -297,11 +297,17 @@ impl BeeAdmissionVerifier {
                 manifest.ttl_days
             )));
         }
-        if manifest.shadow_gate_policy.max_cpu_overhead_pct > BEE_MAX_CPU_OVERHEAD_PCT
-            || manifest.shadow_gate_policy.watchdog_detach_ms > BEE_MAX_WATCHDOG_DETACH_MS
+        let policy = &manifest.shadow_gate_policy;
+        if !policy.max_cpu_overhead_pct.is_finite()
+            || policy.max_cpu_overhead_pct <= 0.0
+            || policy.max_cpu_overhead_pct > BEE_MAX_CPU_OVERHEAD_PCT
+            || !policy.max_benign_divergence_pct.is_finite()
+            || policy.max_benign_divergence_pct != 0.0
+            || policy.watchdog_detach_ms == 0
+            || policy.watchdog_detach_ms > BEE_MAX_WATCHDOG_DETACH_MS
         {
             return Err(KevError::ShieldRejected(
-                "shadow gate policy exceeds <5% CPU or <=10ms watchdog ceiling".to_owned(),
+                "shadow gate policy violates 0% divergence, (0..=5%] CPU, or 1..=10ms watchdog bounds".to_owned(),
             ));
         }
         if self.config.require_kev_catalog_entry && !manifest.kev_catalog_entry {
@@ -370,21 +376,51 @@ impl BeeAdmissionVerifier {
             .entries()
             .map_err(|e| KevError::InvalidCapsule(format!("failed to read tar entries: {e}")))?;
 
+        const MAX_CAPSULE_ENTRIES: usize = 64;
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut total_unpacked = 0usize;
+        let mut entry_count = 0usize;
 
         for entry_res in entries {
+            entry_count = entry_count.saturating_add(1);
+            if entry_count > MAX_CAPSULE_ENTRIES {
+                return Err(KevError::InvalidCapsule(format!(
+                    "capsule exceeds maximum entry count ({MAX_CAPSULE_ENTRIES})"
+                )));
+            }
             let mut entry = entry_res
                 .map_err(|e| KevError::InvalidCapsule(format!("corrupt tar entry: {e}")))?;
-            if !entry.header().entry_type().is_file() {
+            let entry_type = entry.header().entry_type();
+            let raw_path_cow = entry
+                .path()
+                .map_err(|e| KevError::InvalidCapsule(format!("invalid tar entry path: {e}")))?;
+            let raw_path = raw_path_cow
+                .to_str()
+                .ok_or_else(|| {
+                    KevError::InvalidCapsule("non-UTF-8 tar entry path rejected".to_owned())
+                })?
+                .to_owned();
+
+            if entry_type == EntryType::Directory {
+                let dir_trimmed = raw_path.strip_suffix('/').unwrap_or(&raw_path);
+                let _ = sanitize_capsule_path(dir_trimmed)?;
                 continue;
             }
-            let raw_path = entry
-                .path()
-                .map_err(|e| KevError::InvalidCapsule(format!("invalid tar entry path: {e}")))?
-                .to_string_lossy()
-                .into_owned();
+            if entry_type != EntryType::Regular {
+                return Err(KevError::InvalidCapsule(format!(
+                    "disallowed tar entry type {entry_type:?} for `{raw_path}`"
+                )));
+            }
+
             let norm_path = sanitize_capsule_path(&raw_path)?;
+            let declared_size = entry.header().size().map_err(|e| {
+                KevError::InvalidCapsule(format!("invalid tar size header for `{norm_path}`: {e}"))
+            })?;
+            if declared_size > BEE_MAX_CAPSULE_BYTES as u64 {
+                return Err(KevError::InvalidCapsule(format!(
+                    "entry `{norm_path}` declared size {declared_size} exceeds {BEE_MAX_CAPSULE_BYTES} byte limit"
+                )));
+            }
 
             let mut buf = Vec::new();
             let limit = (BEE_MAX_CAPSULE_BYTES.saturating_sub(total_unpacked) + 1) as u64;
@@ -401,7 +437,11 @@ impl BeeAdmissionVerifier {
                     "unpacked capsule contents exceed {BEE_MAX_CAPSULE_BYTES} byte limit"
                 )));
             }
-            files.insert(norm_path, buf);
+            if files.insert(norm_path.clone(), buf).is_some() {
+                return Err(KevError::InvalidCapsule(format!(
+                    "duplicate entry `{norm_path}` in .bee capsule"
+                )));
+            }
         }
 
         let manifest_bytes = files.get("manifest.json").ok_or_else(|| {
@@ -412,11 +452,24 @@ impl BeeAdmissionVerifier {
         })?;
 
         let artifact_key = sanitize_capsule_path(&manifest.artifact_path)?;
+        if artifact_key == "manifest.json" {
+            return Err(KevError::InvalidCapsule(
+                "manifest artifact_path cannot equal `manifest.json`".to_owned(),
+            ));
+        }
         let artifact_bytes = files.get(&artifact_key).ok_or_else(|| {
             KevError::InvalidCapsule(format!(
                 "missing declared artifact `{artifact_key}` in .bee capsule"
             ))
         })?;
+
+        for path in files.keys() {
+            if path != "manifest.json" && path != &artifact_key {
+                return Err(KevError::InvalidCapsule(format!(
+                    "unexpected unmanifested entry `{path}` in .bee capsule"
+                )));
+            }
+        }
 
         self.verify_and_compile(&manifest, artifact_bytes, verifying_key, now_unix_sec)
     }
@@ -429,6 +482,11 @@ pub fn build_bee_capsule_tar(
     artifact_bytes: &[u8],
 ) -> Result<Vec<u8>, KevError> {
     let artifact_path = sanitize_capsule_path(&manifest.artifact_path)?;
+    if artifact_path == "manifest.json" {
+        return Err(KevError::InvalidCapsule(
+            "manifest artifact_path cannot equal `manifest.json`".to_owned(),
+        ));
+    }
     let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
 
     let mut out = Vec::new();
@@ -454,6 +512,12 @@ pub fn build_bee_capsule_tar(
         builder
             .finish()
             .map_err(|e| KevError::InvalidCapsule(format!("tar finish: {e}")))?;
+    }
+    if out.len() > BEE_MAX_CAPSULE_BYTES {
+        return Err(KevError::InvalidCapsule(format!(
+            "capsule size {} exceeds hard limit {BEE_MAX_CAPSULE_BYTES} bytes",
+            out.len()
+        )));
     }
     Ok(out)
 }
@@ -663,6 +727,11 @@ impl BeePredicateEvaluator {
                     if ipv4.is_none() && port.is_none() {
                         return Err(KevError::InvalidPredicate(
                             "ConnectPortIpv4 must specify at least ipv4 or port".to_owned(),
+                        ));
+                    }
+                    if *port == Some(0) {
+                        return Err(KevError::InvalidPredicate(
+                            "ConnectPortIpv4 port must be non-zero (1..=65535)".to_owned(),
                         ));
                     }
                     let (match_ipv4_be, match_ipv4_mask_be) = match ipv4 {
@@ -1051,7 +1120,7 @@ fn eval_kernel_slot(p: &BeeShieldParam, input: &BeeEvaluationInput) -> bool {
             if !family_is_ipv4 {
                 return false;
             }
-            let ip_ok = if p.match_ipv4_be == 0 {
+            let ip_ok = if p.match_ipv4_be == 0 && p.match_ipv4_mask_be == 0 {
                 true
             } else if let Some(ip) = input.dst_ipv4 {
                 let ipv4_be = u32::from_be_bytes(ip.octets()).to_be();
@@ -1152,9 +1221,15 @@ fn reject_dynamic_bytecode(bytes: &[u8]) -> Result<(), KevError> {
 }
 
 fn sanitize_capsule_path(raw: &str) -> Result<String, KevError> {
-    let trimmed = raw.trim().trim_start_matches("./");
+    if raw.contains('\0') || raw != raw.trim() {
+        return Err(KevError::InvalidCapsule(format!(
+            "unsafe or malformed capsule entry path `{raw}`"
+        )));
+    }
+    let trimmed = raw.trim_start_matches("./");
     if trimmed.is_empty()
         || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
         || trimmed.contains('\\')
         || trimmed
             .split('/')

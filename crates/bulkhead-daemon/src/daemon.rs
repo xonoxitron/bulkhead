@@ -441,7 +441,7 @@ impl BulkheadDaemon {
                     {
                         let trace_id = ctx
                             .and_then(|c| c.lineage_hex.as_deref())
-                            .filter(|h| h.len() == 32)
+                            .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
                             .map_or_else(
                                 || format!("{:016x}{:016x}", edge.lineage_epoch, edge.pid_tgid),
                                 str::to_owned,
@@ -736,11 +736,13 @@ impl BulkheadDaemon {
             match plan {
                 Ok(plan) => {
                     st.triggers_handled = st.triggers_handled.saturating_add(1);
-                    for &pid in &plan.soft_fenced_pids {
-                        st.record_soft_fenced_pid(pid);
-                    }
-                    for ep in &plan.soft_fence.fenced_lineage_epochs {
-                        st.record_fenced_epoch(ep.clone());
+                    if self.inner.config.mode == DaemonMode::Enforce {
+                        for &pid in &plan.soft_fenced_pids {
+                            st.record_soft_fenced_pid(pid);
+                        }
+                        for ep in &plan.soft_fence.fenced_lineage_epochs {
+                            st.record_fenced_epoch(ep.clone());
+                        }
                     }
                     let signals: Vec<KillSignalV1> =
                         plan.all_kill_signals().into_iter().cloned().collect();
@@ -755,11 +757,12 @@ impl BulkheadDaemon {
 
         match plan_result {
             Ok((plan, signals)) => {
-                let (delivered, acks) = if !signals.is_empty() {
-                    self.dispatch_kill_signals(&signals).await
-                } else {
-                    (0, Vec::new())
-                };
+                let (delivered, acks) =
+                    if self.inner.config.mode == DaemonMode::Enforce && !signals.is_empty() {
+                        self.dispatch_kill_signals(&signals).await
+                    } else {
+                        (0, Vec::new())
+                    };
                 let latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
                 info!(
                     causal_cut_id = %plan.causal_cut_id,
@@ -832,12 +835,27 @@ impl BulkheadDaemon {
             .await
             {
                 Ok(ack_opt) => {
-                    delivered += 1;
-                    if let Some(ack) = ack_opt {
-                        acks.push(ack);
+                    let accepted = match ack_opt {
+                        Some(ack) => {
+                            let ok = ack.status == "ok";
+                            if !ok {
+                                warn!(
+                                    caplock_sock = %self.inner.config.caplock_sock.display(),
+                                    epoch = %ks.epoch_prefix,
+                                    error_code = ?ack.error_code,
+                                    "CAPLOCK rejected KillSignalV1 with error ack"
+                                );
+                            }
+                            acks.push(ack);
+                            ok
+                        }
+                        None => true,
+                    };
+                    if accepted {
+                        delivered += 1;
+                        let mut st = self.inner.state.lock();
+                        st.kill_signals_delivered = st.kill_signals_delivered.saturating_add(1);
                     }
-                    let mut st = self.inner.state.lock();
-                    st.kill_signals_delivered = st.kill_signals_delivered.saturating_add(1);
                 }
                 Err(err) => {
                     debug!(

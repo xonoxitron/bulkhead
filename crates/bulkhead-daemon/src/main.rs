@@ -160,16 +160,18 @@ fn build_daemon_config(
     }
     if is_cli_arg(matches, "trigger_sock") {
         if let Some(ref p) = args.trigger_sock {
-            if !p.is_empty() {
-                cfg.trigger_sock = PathBuf::from(p);
+            if p.trim().is_empty() {
+                anyhow::bail!("--trigger-sock must not be empty");
             }
+            cfg.trigger_sock = PathBuf::from(p);
         }
     }
     if is_cli_arg(matches, "caplock_sock") {
         if let Some(ref p) = args.caplock_sock {
-            if !p.is_empty() {
-                cfg.caplock_sock = PathBuf::from(p);
+            if p.trim().is_empty() {
+                anyhow::bail!("--caplock-sock must not be empty");
             }
+            cfg.caplock_sock = PathBuf::from(p);
         }
     }
     if let Some(ref bundle) = args.bundle {
@@ -254,7 +256,24 @@ async fn main() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         let _ = shutdown_tx.send(true);
     });
 
@@ -347,5 +366,43 @@ siem_compression_enabled = true
             cfg2.trigger_sock,
             PathBuf::from("/tmp/helm-test-trigger.sock")
         );
+    }
+
+    #[test]
+    fn bulkheadd_config_rejects_malformed_toml_missing_file_bad_keys_and_empty_socks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bad_toml = tmp.path().join("malformed.toml");
+        fs::write(&bad_toml, "[daemon\nmode = invalid\n").expect("write");
+
+        let parse_and_build = |argv: &[&str]| -> anyhow::Result<DaemonConfig> {
+            let matches = DaemonArgs::command().try_get_matches_from(argv)?;
+            let args = DaemonArgs::from_arg_matches(&matches)?;
+            build_daemon_config(&args, &matches)
+        };
+
+        // 1. Malformed TOML
+        assert!(
+            parse_and_build(&["bulkheadd", "--config", bad_toml.to_str().expect("utf8")]).is_err()
+        );
+
+        // 2. Missing config file
+        assert!(parse_and_build(&["bulkheadd", "--config", "/nonexistent/bulkhead.toml"]).is_err());
+
+        // 3. Invalid mode
+        assert!(parse_and_build(&["bulkheadd", "--mode", "panic_mode"]).is_err());
+
+        // 4. Invalid hex keys
+        assert!(parse_and_build(&["bulkheadd", "--node-key", "not-valid-hex"]).is_err());
+        assert!(parse_and_build(&["bulkheadd", "--caplock-pubkey", "abcd"]).is_err());
+        assert!(parse_and_build(&["bulkheadd", "--lineage-key", "1234"]).is_err());
+
+        // 5. Empty explicit socket flags
+        assert!(parse_and_build(&["bulkheadd", "--trigger-sock", ""]).is_err());
+        assert!(parse_and_build(&["bulkheadd", "--caplock-sock", "   "]).is_err());
+
+        // 6. Invalid max_collateral / max_blast_pct
+        assert!(parse_and_build(&["bulkheadd", "--max-collateral", "1.5"]).is_err());
+        assert!(parse_and_build(&["bulkheadd", "--max-collateral", "NaN"]).is_err());
+        assert!(parse_and_build(&["bulkheadd", "--max-blast-pct", "150.0"]).is_err());
     }
 }

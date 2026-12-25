@@ -46,7 +46,7 @@ impl AlertKind {
     }
 }
 
-/// Canonical uppercase wire string for [`KillTriggerReason`] matching `wire_contracts_v1.md`.
+/// Canonical uppercase wire string for [`KillTriggerReason`] matching `KillSignal/v1`.
 #[must_use]
 pub const fn kill_trigger_reason_str(reason: KillTriggerReason) -> &'static str {
     match reason {
@@ -140,6 +140,7 @@ pub fn derive_trace_id(
             && hex_str
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && hex_str.bytes().any(|b| b != b'0')
         {
             return hex_str.to_owned();
         }

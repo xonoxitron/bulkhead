@@ -441,9 +441,12 @@ impl ProcInspector {
             let Ok(entry) = entry_res else {
                 continue;
             };
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
-                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                if !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(pid) = s.parse::<u32>() {
                         pids.push(pid);
                     }
@@ -451,6 +454,7 @@ impl ProcInspector {
             }
         }
         pids.sort_unstable();
+        pids.dedup();
         Ok(pids)
     }
 
@@ -472,7 +476,7 @@ impl ProcInspector {
     /// Capture an atomic, bounded forensic snapshot of `/proc/<pid>`.
     pub fn inspect_pid(&self, pid: u32) -> Result<ProcessForensicSnapshot, ForensicsError> {
         let pid_dir = self.config.proc_root.join(pid.to_string());
-        if !pid_dir.is_dir() {
+        if !fs::symlink_metadata(&pid_dir).is_ok_and(|m| m.file_type().is_dir()) {
             return Err(ForensicsError::ProcessNotFound {
                 pid,
                 proc_root: self.config.proc_root.display().to_string(),
@@ -665,12 +669,18 @@ impl ProcInspector {
             };
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
-                if let Ok(fd_num) = s.parse::<u32>() {
-                    fd_nums.push(fd_num);
+                if !s.is_empty()
+                    && (s == "0" || !s.starts_with('0'))
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(fd_num) = s.parse::<u32>() {
+                        fd_nums.push(fd_num);
+                    }
                 }
             }
         }
         fd_nums.sort_unstable();
+        fd_nums.dedup();
         if fd_nums.len() > self.config.max_fds {
             warnings.push(format!(
                 "truncated fd enumeration from {} to {}",
@@ -1102,7 +1112,11 @@ pub fn parse_proc_status(content: &str) -> ProcessStatus {
                 }
             }
             "NoNewPrivs" => {
-                status.no_new_privs = Some(val == "1");
+                status.no_new_privs = match val {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                };
             }
             "Seccomp" => {
                 status.seccomp_mode = val.parse::<u8>().ok();
@@ -1169,6 +1183,25 @@ fn next_ascii_token<'a>(line: &'a str, pos: &mut usize) -> Option<&'a str> {
     Some(&line[start..*pos])
 }
 
+fn is_valid_maps_perms(perms: &str) -> bool {
+    let b = perms.as_bytes();
+    b.len() == 4
+        && matches!(b[0], b'r' | b'-')
+        && matches!(b[1], b'w' | b'-')
+        && matches!(b[2], b'x' | b'-')
+        && matches!(b[3], b'p' | b's')
+}
+
+fn is_valid_maps_dev(dev: &str) -> bool {
+    let Some((maj, min)) = dev.split_once(':') else {
+        return false;
+    };
+    !maj.is_empty()
+        && !min.is_empty()
+        && u32::from_str_radix(maj, 16).is_ok()
+        && u32::from_str_radix(min, 16).is_ok()
+}
+
 fn parse_maps_line(line: &str) -> Option<MemoryMapRegion> {
     let mut pos = 0usize;
     let addr_range = next_ascii_token(line, &mut pos)?;
@@ -1177,9 +1210,16 @@ fn parse_maps_line(line: &str) -> Option<MemoryMapRegion> {
     let dev = next_ascii_token(line, &mut pos)?;
     let inode_str = next_ascii_token(line, &mut pos)?;
 
+    if !is_valid_maps_perms(perms) || !is_valid_maps_dev(dev) {
+        return None;
+    }
+
     let (start_hex, end_hex) = addr_range.split_once('-')?;
     let start_addr = u64::from_str_radix(start_hex, 16).ok()?;
     let end_addr = u64::from_str_radix(end_hex, 16).ok()?;
+    if start_addr > end_addr {
+        return None;
+    }
     let offset = u64::from_str_radix(offset_hex, 16).ok()?;
     let inode = inode_str.parse::<u64>().ok()?;
 

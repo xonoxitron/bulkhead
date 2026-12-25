@@ -18,7 +18,7 @@ use crate::jcs::{
 /// Canonical OCSF version emitted by `BULKHEAD`.
 pub const OCSF_VERSION: &str = "1.3.0";
 
-/// Canonical schema string for `ObservedEdge` (`BULKHEAD` → `IRONFORGE`, `wire_contracts_v1.md` §4.5).
+/// Canonical schema string for `ObservedEdge` (`BULKHEAD` → `IRONFORGE` v1 wire contract).
 pub const OCSF_OBSERVED_EDGE_SCHEMA_V1: &str = "ocsf.bulkhead.observed_edge/v1";
 
 /// Canonical `in-toto` predicateType URI for DSSE-signed `ObservedEdgeV1` export batches.
@@ -68,7 +68,7 @@ pub enum OcsfSeverityId {
     Fatal = 6,
 }
 
-/// Target sink kind carried in `ObservedEdge` (`wire_contracts_v1.md` §4.5).
+/// Target sink kind carried in `ObservedEdge` (`BULKHEAD` → `IRONFORGE` v1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObservedSinkKind {
     /// TLS-encrypted network connection.
@@ -97,7 +97,7 @@ pub enum ObservedSinkKind {
     AsyncBus,
 }
 
-/// OCSF `ObservedEdge` record (`BULKHEAD` → `IRONFORGE`) matching `wire_contracts_v1.md` §4.5.
+/// OCSF `ObservedEdge` record (`BULKHEAD` → `IRONFORGE` v1 wire contract).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedEdge {
     /// Must equal [`OCSF_OBSERVED_EDGE_SCHEMA_V1`].
@@ -346,7 +346,7 @@ pub struct ObservedEdgesPredicate {
     pub observed_edges: Vec<ObservedEdgeV1>,
 }
 
-/// Encode a slice of [`ObservedEdgeV1`] records as compact NDJSON (`wire_contracts_v1.md` §4.5).
+/// Encode a slice of [`ObservedEdgeV1`] records as compact NDJSON (`ObservedEdge/v1`).
 pub fn encode_observed_edges_ndjson(edges: &[ObservedEdgeV1]) -> Result<String, ProtocolError> {
     let mut out = String::new();
     for edge in edges {
@@ -595,5 +595,332 @@ impl EuCraIncidentBundleV1 {
             &self.sig,
             verifying_key,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    use super::*;
+    use crate::jcs::tests::{
+        identity_forged_sig_bytes, malleable_sig_add_l, small_order_identity_vk,
+    };
+    use crate::jcs::{decode_ed25519_sig_str, is_valid_sha256_digest, ED25519_SIG_PREFIX};
+
+    fn empty_subgraph() -> CausalSubgraph {
+        CausalSubgraph {
+            subgraph_id: "sg-empty".to_owned(),
+            node_spiffe_id: "spiffe://node".to_owned(),
+            window_start_ms: 0,
+            window_end_ms: 0,
+            root_pids: vec![],
+            lineage_epochs: vec![],
+            nodes: vec![],
+            edges: vec![],
+            raw_events_ingested: 0,
+            compressed_edges_emitted: 0,
+            compression_ratio: 0.0,
+            ancestor_pinned_count: 0,
+            sig: None,
+        }
+    }
+
+    fn sample_finding() -> OcsfSecurityFinding {
+        OcsfSecurityFinding {
+            schema: OCSF_SECURITY_FINDING_SCHEMA_V1.to_owned(),
+            ocsf_version: OCSF_VERSION.to_owned(),
+            class_uid: OCSF_CLASS_SECURITY_FINDING,
+            category_uid: 2,
+            activity_id: 1,
+            severity_id: OcsfSeverityId::High as u8,
+            status_id: 1,
+            time_ms: 1_798_234_810_000,
+            finding_uid: "finding-1".to_owned(),
+            title: "Test finding".to_owned(),
+            message: "Details".to_owned(),
+            node_spiffe_id: "spiffe://node".to_owned(),
+            trace_id: "0".repeat(32),
+            lineage_hex: None,
+            taint_c: 0,
+            taint_i: 0,
+            trigger_reason: None,
+            causal_subgraph: None,
+            evidence_digests: BTreeMap::new(),
+            remediation: None,
+        }
+    }
+
+    #[test]
+    fn ocsf_subgraph_empty_single_deep_and_non_finite() {
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let vk = sk.verifying_key();
+
+        // Empty subgraph (0 nodes, 0 edges): unsigned verify fails, sign+verify succeeds
+        let mut empty = empty_subgraph();
+        assert!(matches!(
+            empty.verify(&vk),
+            Err(ProtocolError::MalformedSignature(_))
+        ));
+        empty.sign(&sk).expect("sign empty");
+        empty.verify(&vk).expect("verify empty");
+        assert!(is_valid_sha256_digest(&empty.sha256_digest().expect("sha")));
+
+        // 1-node subgraph with self-loop
+        let mut single = empty_subgraph();
+        single.nodes.push(CausalSubgraphNode {
+            node_id: 1,
+            kind: "PROCESS".to_owned(),
+            label: "/bin/sh".to_owned(),
+            cgroup_id: 1,
+            epoch_prefix: "0".repeat(16),
+            taint_c: 0,
+            taint_i: 0,
+            pinned_ancestor: true,
+            is_shared_daemon: false,
+            is_protected_sink: false,
+        });
+        single.edges.push(CausalSubgraphEdge {
+            src_node_id: 1,
+            dst_node_id: 1,
+            op: "EXEC".to_owned(),
+            count: 1,
+            taint_c: 0,
+            taint_i: 0,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+            matches_baseline: None,
+            ancestor_pinned: true,
+        });
+        single.raw_events_ingested = 1;
+        single.compressed_edges_emitted = 1;
+        single.sign(&sk).expect("sign single");
+        single.verify(&vk).expect("verify single");
+
+        // Deep 500-node chain subgraph
+        let mut deep = empty_subgraph();
+        for i in 1..=500u32 {
+            deep.nodes.push(CausalSubgraphNode {
+                node_id: i,
+                kind: "PROCESS".to_owned(),
+                label: format!("/proc/{i}"),
+                cgroup_id: 1,
+                epoch_prefix: "0".repeat(16),
+                taint_c: 0,
+                taint_i: 0,
+                pinned_ancestor: i == 1,
+                is_shared_daemon: false,
+                is_protected_sink: i == 500,
+            });
+            if i > 1 {
+                deep.edges.push(CausalSubgraphEdge {
+                    src_node_id: i - 1,
+                    dst_node_id: i,
+                    op: "FORK".to_owned(),
+                    count: 1,
+                    taint_c: 0,
+                    taint_i: 0,
+                    first_seen_ms: u64::from(i),
+                    last_seen_ms: u64::from(i),
+                    matches_baseline: Some(true),
+                    ancestor_pinned: false,
+                });
+            }
+        }
+        deep.raw_events_ingested = 499;
+        deep.compressed_edges_emitted = 499;
+        deep.sign(&sk).expect("sign deep");
+        deep.verify(&vk).expect("verify deep");
+
+        // Non-finite compression_ratio rejected cleanly (never serialized as null)
+        for bad_ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = empty_subgraph();
+            bad.compression_ratio = bad_ratio;
+            assert!(matches!(
+                bad.sign(&sk),
+                Err(ProtocolError::JcsNonFiniteNumber)
+            ));
+            assert!(matches!(
+                bad.sha256_digest(),
+                Err(ProtocolError::JcsNonFiniteNumber)
+            ));
+        }
+
+        // Malleable (S + L) and small-order public key rejected
+        let raw_sig = decode_ed25519_sig_str(empty.sig.as_deref().expect("sig"))
+            .expect("decode")
+            .to_bytes();
+        let mut mall = empty.clone();
+        mall.sig = Some(format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(malleable_sig_add_l(raw_sig))
+        ));
+        assert!(matches!(
+            mall.verify(&vk),
+            Err(ProtocolError::InvalidSignature)
+        ));
+        let mut forged = empty;
+        forged.sig = Some(format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(identity_forged_sig_bytes())
+        ));
+        assert!(matches!(
+            forged.verify(&small_order_identity_vk()),
+            Err(ProtocolError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn eu_cra_deadline_math_extremes_and_ndjson_dsse_edge_cases() {
+        let max_sla = EuCraIncidentBundleV1::MAX_24H_SLA_MS;
+        assert_eq!(max_sla, 86_400_000);
+        assert!(EuCraIncidentBundleV1::compute_within_24h_sla(0, 0));
+        assert!(EuCraIncidentBundleV1::compute_within_24h_sla(0, max_sla));
+        assert!(!EuCraIncidentBundleV1::compute_within_24h_sla(
+            0,
+            max_sla + 1
+        ));
+        assert!(EuCraIncidentBundleV1::compute_within_24h_sla(
+            u64::MAX,
+            u64::MAX
+        ));
+        assert!(EuCraIncidentBundleV1::compute_within_24h_sla(
+            u64::MAX - max_sla,
+            u64::MAX
+        ));
+        assert!(!EuCraIncidentBundleV1::compute_within_24h_sla(
+            u64::MAX - max_sla - 1,
+            u64::MAX
+        ));
+        assert!(!EuCraIncidentBundleV1::compute_within_24h_sla(0, u64::MAX));
+        assert!(!EuCraIncidentBundleV1::compute_within_24h_sla(u64::MAX, 0));
+        assert!(!EuCraIncidentBundleV1::compute_within_24h_sla(1000, 999));
+
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let vk = sk.verifying_key();
+        let mut cra = EuCraIncidentBundleV1 {
+            schema: EU_CRA_INCIDENT_SCHEMA_V1.to_owned(),
+            regulation: EU_CRA_REGULATION.to_owned(),
+            bundle_id: "cra-1".to_owned(),
+            early_warning_deadline_hours: EU_CRA_EARLY_WARNING_HOURS,
+            detected_at_ms: 1_000,
+            generated_at_ms: 1_000 + max_sla,
+            within_24h_sla: false, // seal_and_sign recomputes to true
+            node_spiffe_id: "spiffe://node".to_owned(),
+            build_trust_bundle_digest: None,
+            affected_elf_build_ids: vec![],
+            causal_cut_id: None,
+            security_finding: sample_finding(),
+            causal_subgraph: empty_subgraph(),
+            persistence_artifacts: vec![],
+            observed_edges: vec![],
+            reproducer_ref: None,
+            bundle_sha256: String::new(),
+            sig: String::new(),
+        };
+        cra.seal_and_sign(&sk).expect("seal");
+        assert!(cra.within_24h_sla);
+        cra.verify(&vk).expect("verify exact 24h boundary");
+
+        // Field tampering checks
+        let mut bad_schema = cra.clone();
+        bad_schema.schema = "wrong".to_owned();
+        assert!(matches!(
+            bad_schema.verify(&vk),
+            Err(ProtocolError::SchemaMismatch { .. })
+        ));
+        let mut bad_reg = cra.clone();
+        bad_reg.regulation = "OTHER".to_owned();
+        assert!(matches!(
+            bad_reg.verify(&vk),
+            Err(ProtocolError::InvalidField {
+                field: "regulation",
+                ..
+            })
+        ));
+        let mut bad_hrs = cra.clone();
+        bad_hrs.early_warning_deadline_hours = 48;
+        assert!(matches!(
+            bad_hrs.verify(&vk),
+            Err(ProtocolError::InvalidField {
+                field: "early_warning_deadline_hours",
+                ..
+            })
+        ));
+        let mut bad_sla = cra.clone();
+        bad_sla.within_24h_sla = false;
+        assert!(matches!(
+            bad_sla.verify(&vk),
+            Err(ProtocolError::InvalidField {
+                field: "within_24h_sla",
+                ..
+            })
+        ));
+        let mut bad_sha = cra.clone();
+        bad_sha.bundle_sha256 = format!("sha256:{}", "0".repeat(64));
+        assert!(matches!(
+            bad_sha.verify(&vk),
+            Err(ProtocolError::InvalidField {
+                field: "bundle_sha256",
+                ..
+            })
+        ));
+
+        // Malleable (S + L) and small-order key rejected on EU CRA bundle
+        let raw_sig = decode_ed25519_sig_str(&cra.sig).expect("decode").to_bytes();
+        let mut mall = cra.clone();
+        mall.sig = format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(malleable_sig_add_l(raw_sig))
+        );
+        assert!(matches!(
+            mall.verify(&vk),
+            Err(ProtocolError::InvalidSignature)
+        ));
+        let mut forged = cra;
+        forged.sig = format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(identity_forged_sig_bytes())
+        );
+        assert!(matches!(
+            forged.verify(&small_order_identity_vk()),
+            Err(ProtocolError::InvalidSignature)
+        ));
+
+        // Empty observed edges NDJSON & DSSE roundtrip + invalid schema rejection
+        assert_eq!(encode_observed_edges_ndjson(&[]).expect("empty"), "");
+        assert!(decode_observed_edges_ndjson("\n   \n")
+            .expect("blanks")
+            .is_empty());
+        let bad_ndjson = serde_json::to_string(&ObservedEdgeV1 {
+            schema: "wrong.schema/v1".to_owned(),
+            ocsf_version: OCSF_VERSION.to_owned(),
+            class_uid: OCSF_CLASS_NETWORK_ACTIVITY,
+            trace_id: "0".repeat(32),
+            observed_at_ms: 0,
+            node_spiffe_id: "spiffe://n".to_owned(),
+            source_proc: "/bin/a".to_owned(),
+            source_elf_build_id: None,
+            source_entry_hint: None,
+            sink_uri: "tcp://x:1".to_owned(),
+            sink_kind: ObservedSinkKind::NetworkTcp,
+            lineage_hex: None,
+            taint_c: 0,
+            taint_i: 0,
+            count: 1,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+            matches_bundle_baseline: false,
+            reproducer_ref: None,
+        })
+        .expect("ser");
+        assert!(matches!(
+            decode_observed_edges_ndjson(&bad_ndjson),
+            Err(ProtocolError::SchemaMismatch { .. })
+        ));
+        let empty_dsse = sign_observed_edges_dsse("spiffe://node", 0, vec![], &sk).expect("dsse");
+        let verified_empty = verify_observed_edges_dsse(&empty_dsse, &vk).expect("verify");
+        assert!(verified_empty.predicate.observed_edges.is_empty());
     }
 }

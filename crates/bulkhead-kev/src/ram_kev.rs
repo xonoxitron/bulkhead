@@ -18,8 +18,9 @@
 //! - [`KevReachabilityStatus::UntrustedElfBuildId`] (`UNTRUSTED_ELF_BUILD_ID`)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 
 use bulkhead_protocol::{blake3_digest_str, BulkheadHandoff, KevSymbolEntry};
 use goblin::elf::header::ET_DYN;
@@ -436,15 +437,24 @@ impl RamKevProfiler {
             let Ok(entry) = entry_res else {
                 continue;
             };
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if let Ok(pid) = name_str.parse::<u32>() {
-                pids.push(pid);
+            if !name_str.is_empty()
+                && !name_str.starts_with('0')
+                && name_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(pid) = name_str.parse::<u32>() {
+                    pids.push(pid);
+                }
             }
         }
         pids.sort_unstable();
+        pids.dedup();
 
         let mut snapshots = Vec::new();
         for pid in pids {
@@ -511,11 +521,17 @@ impl RamKevProfiler {
 
     fn resolve_mapped_path(&self, mapped_path: &str) -> PathBuf {
         if let Some(sysroot) = &self.sysroot {
-            let rel = mapped_path.trim_start_matches('/');
-            let candidate = sysroot.join(rel);
-            if candidate.exists() {
-                return candidate;
+            let mut normalized = PathBuf::new();
+            for comp in Path::new(mapped_path).components() {
+                match comp {
+                    Component::Normal(seg) => normalized.push(seg),
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                }
             }
+            return sysroot.join(normalized);
         }
         PathBuf::from(mapped_path)
     }
@@ -600,7 +616,7 @@ impl RamKevProfiler {
         let noise_reduction_pct = if total_advisories == 0 {
             0.0
         } else {
-            (eliminated as f64 / total_advisories as f64) * 100.0
+            (eliminated as f64 * 100.0) / total_advisories as f64
         };
 
         RamKevReport {
@@ -618,6 +634,40 @@ impl RamKevProfiler {
     }
 }
 
+fn next_ascii_token<'a>(line: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    Some(&line[start..*pos])
+}
+
+fn is_valid_maps_perms(perms: &str) -> bool {
+    let b = perms.as_bytes();
+    b.len() == 4
+        && matches!(b[0], b'r' | b'-')
+        && matches!(b[1], b'w' | b'-')
+        && matches!(b[2], b'x' | b'-')
+        && matches!(b[3], b'p' | b's')
+}
+
+fn is_valid_maps_dev(dev: &str) -> bool {
+    let Some((maj, min)) = dev.split_once(':') else {
+        return false;
+    };
+    !maj.is_empty()
+        && !min.is_empty()
+        && u32::from_str_radix(maj, 16).is_ok()
+        && u32::from_str_radix(min, 16).is_ok()
+}
+
 /// Parse a Linux `/proc/<pid>/maps` text buffer into structured [`ProcMapRegion`] entries.
 pub fn parse_proc_maps(content: &str) -> Result<Vec<ProcMapRegion>, KevError> {
     let mut regions = Vec::new();
@@ -629,28 +679,31 @@ pub fn parse_proc_maps(content: &str) -> Result<Vec<ProcMapRegion>, KevError> {
         }
 
         // Format: `start-end perms offset dev inode [pathname...]`
-        let mut parts = line.splitn(6, |c: char| c.is_ascii_whitespace());
-        let addr_range = parts.next().ok_or_else(|| KevError::ProcMapsParse {
-            line_number,
-            reason: "missing address range".to_owned(),
-        })?;
-        let perms = parts.next().ok_or_else(|| KevError::ProcMapsParse {
+        let mut pos = 0usize;
+        let addr_range =
+            next_ascii_token(line, &mut pos).ok_or_else(|| KevError::ProcMapsParse {
+                line_number,
+                reason: "missing address range".to_owned(),
+            })?;
+        let perms = next_ascii_token(line, &mut pos).ok_or_else(|| KevError::ProcMapsParse {
             line_number,
             reason: "missing permissions column".to_owned(),
         })?;
-        let offset_hex = parts.next().ok_or_else(|| KevError::ProcMapsParse {
-            line_number,
-            reason: "missing offset column".to_owned(),
-        })?;
-        let dev = parts.next().ok_or_else(|| KevError::ProcMapsParse {
+        let offset_hex =
+            next_ascii_token(line, &mut pos).ok_or_else(|| KevError::ProcMapsParse {
+                line_number,
+                reason: "missing offset column".to_owned(),
+            })?;
+        let dev = next_ascii_token(line, &mut pos).ok_or_else(|| KevError::ProcMapsParse {
             line_number,
             reason: "missing device column".to_owned(),
         })?;
-        let inode_str = parts.next().ok_or_else(|| KevError::ProcMapsParse {
-            line_number,
-            reason: "missing inode column".to_owned(),
-        })?;
-        let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let inode_str =
+            next_ascii_token(line, &mut pos).ok_or_else(|| KevError::ProcMapsParse {
+                line_number,
+                reason: "missing inode column".to_owned(),
+            })?;
+        let rest = line.get(pos..).map(str::trim).filter(|s| !s.is_empty());
 
         let (start_hex, end_hex) =
             addr_range
@@ -669,11 +722,25 @@ pub fn parse_proc_maps(content: &str) -> Result<Vec<ProcMapRegion>, KevError> {
             line_number,
             reason: format!("invalid hex end address `{end_hex}`"),
         })?;
-
-        if perms.len() != 4 {
+        if start_addr > end_addr {
             return Err(KevError::ProcMapsParse {
                 line_number,
-                reason: format!("expected 4-char perms, got `{perms}`"),
+                reason: format!(
+                    "inverted address range: start 0x{start_addr:x} > end 0x{end_addr:x}"
+                ),
+            });
+        }
+
+        if !is_valid_maps_perms(perms) {
+            return Err(KevError::ProcMapsParse {
+                line_number,
+                reason: format!("expected valid 4-char perms, got `{perms}`"),
+            });
+        }
+        if !is_valid_maps_dev(dev) {
+            return Err(KevError::ProcMapsParse {
+                line_number,
+                reason: format!("invalid device major:minor `{dev}`"),
             });
         }
 
@@ -727,6 +794,12 @@ fn inspect_elf_file_with_logical_path(
         path: disk_path.display().to_string(),
         source,
     })?;
+    if !meta.is_file() {
+        return Err(KevError::ElfParse {
+            path: logical_path.to_owned(),
+            reason: "refusing to parse non-regular file".to_owned(),
+        });
+    }
     if meta.len() > MAX_ELF_READ_BYTES {
         return Err(KevError::ElfParse {
             path: logical_path.to_owned(),
@@ -736,10 +809,25 @@ fn inspect_elf_file_with_logical_path(
             ),
         });
     }
-    let bytes = fs::read(disk_path).map_err(|source| KevError::Io {
+    let file = File::open(disk_path).map_err(|source| KevError::Io {
         path: disk_path.display().to_string(),
         source,
     })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ELF_READ_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| KevError::Io {
+            path: disk_path.display().to_string(),
+            source,
+        })?;
+    if (bytes.len() as u64) > MAX_ELF_READ_BYTES {
+        return Err(KevError::ElfParse {
+            path: logical_path.to_owned(),
+            reason: format!(
+                "file grew past maximum bounded ELF read limit ({MAX_ELF_READ_BYTES} bytes)"
+            ),
+        });
+    }
     inspect_elf_bytes(logical_path, &bytes)
 }
 
@@ -898,7 +986,7 @@ fn evaluate_single_advisory(
 
                 if symbol_imported_in_proc && provider_compatible {
                     imported_vuln_syms.insert(vuln_sym.clone());
-                } else if !elf.is_shared_library || elf.exports_symbol(vuln_sym) {
+                } else if provider_compatible {
                     unused_vuln_syms.insert(vuln_sym.clone());
                 }
             }
@@ -964,7 +1052,7 @@ fn elf_matches_advisory(elf: &ElfObjectInfo, advisory: &KevAdvisory, patterns: &
             if advisory
                 .affected_build_ids
                 .iter()
-                .any(|a| a.to_ascii_lowercase() == bid_lc)
+                .any(|a| a.trim().to_ascii_lowercase() == bid_lc)
             {
                 return true;
             }

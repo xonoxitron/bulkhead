@@ -2039,4 +2039,946 @@ mod tests {
         assert!(ev.detach_latency_us < 1_000);
         ev.verify(&bh_vk).expect("emergency detach sig valid");
     }
+
+    // Helper: minimal stripped ELF64 with NO .dynsym and NO .symtab (e_shnum == 0, no PT_DYNAMIC)
+    fn build_stripped_minimal_elf64() -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 56];
+        buf[0..16].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+                                                          // PT_LOAD covering [0..120]
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        buf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        buf[96..104].copy_from_slice(&120u64.to_le_bytes());
+        buf[104..112].copy_from_slice(&120u64.to_le_bytes());
+        buf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf
+    }
+
+    // Helper: raw POSIX tar writer allowing arbitrary paths/types/sizes for adversarial capsule tests
+    fn build_raw_tar_capsule(entries: &[(&str, u8, u64, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(name, typeflag, declared_size, data) in entries {
+            let mut hdr = [0u8; 512];
+            let nb = name.as_bytes();
+            let nlen = nb.len().min(100);
+            hdr[..nlen].copy_from_slice(&nb[..nlen]);
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{declared_size:011o}\0");
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = typeflag;
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let cksum_oct = format!("{cksum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cksum_oct.as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                out.resize(out.len() + (512 - rem), 0);
+            }
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 27: RAM-KEV Corrupt/Truncated/0-Byte ELF, Scripts, Vanished PID/DSO
+    // -------------------------------------------------------------------------
+    #[test]
+    fn ram_kev_handles_corrupt_truncated_zero_byte_script_and_vanished_pid_dso() {
+        // Direct byte-level ELF parser corner cases
+        assert!(matches!(
+            inspect_elf_bytes("/tmp/empty.so", &[]),
+            Err(KevError::ElfParse { .. })
+        ));
+        assert!(matches!(
+            inspect_elf_bytes("/tmp/magic_only.so", b"\x7fELF"),
+            Err(KevError::ElfParse { .. })
+        ));
+        assert!(matches!(
+            inspect_elf_bytes("/tmp/script.sh", b"#!/bin/sh\necho hi\n"),
+            Err(KevError::ElfParse { .. })
+        ));
+        let valid_elf = build_synthetic_elf64(None, Some("libok.so"), &[], &["ok_fn"], &[]);
+        assert!(matches!(
+            inspect_elf_bytes("/tmp/trunc.so", &valid_elf[..48]),
+            Err(KevError::ElfParse { .. })
+        ));
+
+        // End-to-end proc inspection mixing corrupt/0-byte/script/missing DSOs + 1 valid ELF
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(proc_root.join("500")).expect("pid 500");
+        fs::create_dir_all(proc_root.join("0")).expect("pid 0 ignored");
+        fs::create_dir_all(proc_root.join("+500")).expect("+500 ignored");
+        fs::create_dir_all(proc_root.join("00500")).expect("00500 ignored");
+        fs::write(proc_root.join("999"), b"regular file").expect("file 999 ignored");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("lib");
+
+        fs::write(sysroot.join("usr/lib/empty.so"), b"").expect("empty");
+        fs::write(sysroot.join("usr/lib/run.sh"), b"#!/bin/sh\nexit 0\n").expect("script");
+        fs::write(sysroot.join("usr/lib/trunc.so"), &valid_elf[..48]).expect("trunc");
+        fs::write(sysroot.join("usr/lib/libok.so"), &valid_elf).expect("ok");
+
+        let maps = "\
+555500000000-555500001000 r-xp 00000000 fc:01 1 /usr/lib/empty.so
+555500002000-555500003000 r-xp 00000000 fc:01 2 /usr/lib/run.sh
+555500004000-555500005000 r-xp 00000000 fc:01 3 /usr/lib/trunc.so
+555500006000-555500007000 r-xp 00000000 fc:01 4 /usr/lib/vanished_dso.so
+555500008000-555500009000 r-xp 00000000 fc:01 5 /usr/lib/libok.so
+";
+        fs::write(proc_root.join("500/maps"), maps).expect("maps");
+
+        let profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        // Vanished PID returns structured IO error
+        assert!(matches!(
+            profiler.inspect_pid(999_999),
+            Err(KevError::Io { .. })
+        ));
+
+        // inspect_all_readable_pids yields only valid PID 500 cleanly
+        let snaps = profiler.inspect_all_readable_pids().expect("scan all");
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].pid, 500);
+        assert_eq!(snaps[0].mapped_elfs.len(), 1);
+        assert_eq!(snaps[0].mapped_elfs[0].path, "/usr/lib/libok.so");
+        assert_eq!(snaps[0].skipped_exec_paths.len(), 4);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 28: RAM-KEV Stripped ELF, Duplicate Maps, Symlinked DSO & Huge Symbols
+    // -------------------------------------------------------------------------
+    #[test]
+    fn ram_kev_stripped_elf_duplicate_mappings_symlinked_dso_and_huge_symbol_counts() {
+        let stripped = build_stripped_minimal_elf64();
+        let stripped_info =
+            inspect_elf_bytes("/usr/lib/libstripped.so", &stripped).expect("parse stripped ELF");
+        assert!(stripped_info.exported_symbols.is_empty());
+        assert!(stripped_info.imported_symbols.is_empty());
+        assert!(stripped_info.build_id.is_none());
+        assert!(stripped_info.is_shared_library);
+
+        // Huge symbol count ELF (4,000 exports + 1,000 imports)
+        let export_names: Vec<String> = (0..4_000).map(|i| format!("sym_export_{i}")).collect();
+        let import_names: Vec<String> = (0..1_000).map(|i| format!("sym_import_{i}")).collect();
+        let export_refs: Vec<&str> = export_names.iter().map(String::as_str).collect();
+        let import_refs: Vec<&str> = import_names.iter().map(String::as_str).collect();
+
+        let huge_lib = build_synthetic_elf64(None, Some("libhuge.so.1"), &[], &export_refs, &[]);
+        let huge_app = build_synthetic_elf64(
+            None,
+            None,
+            &["libhuge.so.1"],
+            &["main"],
+            &["sym_export_3999", import_refs[999]],
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(proc_root.join("8080")).expect("proc");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("lib");
+
+        fs::write(sysroot.join("usr/lib/libhuge.so.1.2.3"), &huge_lib).expect("write real huge");
+        std::os::unix::fs::symlink("libhuge.so.1.2.3", sysroot.join("usr/lib/libhuge.so.1"))
+            .expect("symlink dso");
+        fs::write(sysroot.join("usr/lib/libstripped.so"), &stripped).expect("write stripped");
+        fs::write(sysroot.join("usr/lib/app"), &huge_app).expect("write app");
+
+        // Duplicate r-xp mappings of symlinked DSO libhuge.so.1
+        let maps = "\
+555500000000-555500010000 r-xp 00000000 fc:01 1 /usr/lib/app
+7f0000100000-7f0000110000 r-xp 00000000 fc:01 2 /usr/lib/libhuge.so.1
+7f0000110000-7f0000120000 r-xp 00010000 fc:01 2 /usr/lib/libhuge.so.1
+7f0000120000-7f0000130000 r-xp 00020000 fc:01 2 /usr/lib/libhuge.so.1
+7f0000200000-7f0000210000 r-xp 00000000 fc:01 3 /usr/lib/libstripped.so
+";
+        fs::write(proc_root.join("8080/maps"), maps).expect("maps");
+
+        let profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let snap = profiler.inspect_pid(8080).expect("inspect 8080");
+        // Duplicate mappings deduplicated to exactly 3 ELFs (app, libhuge.so.1, libstripped.so)
+        assert_eq!(snap.mapped_elfs.len(), 3);
+        let huge_parsed = snap
+            .mapped_elfs
+            .iter()
+            .find(|e| e.path == "/usr/lib/libhuge.so.1")
+            .expect("symlinked huge lib parsed");
+        assert_eq!(huge_parsed.exported_symbols.len(), 4_000);
+
+        let mut catalog = KevCatalog::new();
+        catalog.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-77001".to_owned(),
+            kev_catalog_entry: true,
+            purl: "pkg:generic/huge@1.2.3".to_owned(),
+            library_patterns: vec!["libhuge.so".to_owned()],
+            vulnerable_symbols: vec!["sym_export_3999".to_owned()],
+            affected_build_ids: vec![],
+        });
+        catalog.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-77002".to_owned(),
+            kev_catalog_entry: false,
+            purl: "pkg:generic/stripped@1.0".to_owned(),
+            library_patterns: vec!["libstripped.so".to_owned()],
+            vulnerable_symbols: vec!["stripped_vuln_sym".to_owned()],
+            affected_build_ids: vec![],
+        });
+
+        let report = profiler.evaluate_reachability(&[snap], &catalog, None);
+        assert_eq!(
+            report
+                .finding_for_cve("CVE-2026-77001")
+                .expect("huge")
+                .status,
+            KevReachabilityStatus::ReachableInRam
+        );
+        let stripped_finding = report.finding_for_cve("CVE-2026-77002").expect("stripped");
+        assert_eq!(
+            stripped_finding.status,
+            KevReachabilityStatus::LoadedSymbolUnused
+        );
+        assert_eq!(
+            stripped_finding.unused_vulnerable_symbols,
+            vec!["stripped_vuln_sym"]
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 29: RAM-KEV Empty Catalog, 0 Entry Symbols & Malformed Maps Parsing
+    // -------------------------------------------------------------------------
+    #[test]
+    fn ram_kev_empty_catalog_zero_entry_symbols_and_maps_edge_cases() {
+        let profiler = RamKevProfiler::new();
+        let snap = ProcessRamSnapshot {
+            pid: 42,
+            exe_path: Some("/usr/lib/libfoo.so.1".to_owned()),
+            map_regions: vec![],
+            mapped_elfs: vec![inspect_elf_bytes(
+                "/usr/lib/libfoo.so.1",
+                &build_synthetic_elf64(None, Some("libfoo.so.1"), &[], &["foo_init"], &[]),
+            )
+            .expect("elf")],
+            skipped_exec_paths: vec![],
+        };
+
+        // Empty KEV catalog -> 0.0% noise reduction (no NaN!)
+        let empty_report =
+            profiler.evaluate_reachability(std::slice::from_ref(&snap), &KevCatalog::new(), None);
+        assert_eq!(empty_report.total_advisories_evaluated, 0);
+        assert_eq!(empty_report.noise_reduction_pct, 0.0);
+        assert!(!empty_report.noise_reduction_pct.is_nan());
+
+        // CVE with 0 vulnerable entry symbols (both mapped and unmapped)
+        let mut zero_sym_cat = KevCatalog::new();
+        zero_sym_cat.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-88001".to_owned(),
+            kev_catalog_entry: true,
+            purl: "pkg:generic/foo@1.0".to_owned(),
+            library_patterns: vec!["libfoo.so".to_owned()],
+            vulnerable_symbols: vec![],
+            affected_build_ids: vec![],
+        });
+        zero_sym_cat.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-88002".to_owned(),
+            kev_catalog_entry: false,
+            purl: "pkg:generic/bar@1.0".to_owned(),
+            library_patterns: vec!["libbar.so".to_owned()],
+            vulnerable_symbols: vec![],
+            affected_build_ids: vec![],
+        });
+        let z_report = profiler.evaluate_reachability(&[snap], &zero_sym_cat, None);
+        assert_eq!(
+            z_report
+                .finding_for_cve("CVE-2026-88001")
+                .expect("mapped zero syms")
+                .status,
+            KevReachabilityStatus::LoadedSymbolUnused
+        );
+        assert_eq!(
+            z_report
+                .finding_for_cve("CVE-2026-88002")
+                .expect("unmapped zero syms")
+                .status,
+            KevReachabilityStatus::OnDiskNotMapped
+        );
+
+        // parse_proc_maps corner cases: start > end, invalid perms/dev, multi-space columns, empty
+        assert!(parse_proc_maps("").expect("empty maps").is_empty());
+        assert!(matches!(
+            parse_proc_maps("2000-1000 r-xp 0000 00:00 0 /bin/a"),
+            Err(KevError::ProcMapsParse { line_number: 1, .. })
+        ));
+        assert!(matches!(
+            parse_proc_maps("1000-2000 abcd 0000 00:00 0 /bin/a"),
+            Err(KevError::ProcMapsParse { line_number: 1, .. })
+        ));
+        assert!(matches!(
+            parse_proc_maps("1000-2000 r-xp 0000 baddev 0 /bin/a"),
+            Err(KevError::ProcMapsParse { line_number: 1, .. })
+        ));
+        let multi_ws = parse_proc_maps("1000-2000   r-xp\t0000   fc:01   123   /opt/my app/bin")
+            .expect("multi-whitespace columns must parse cleanly");
+        assert_eq!(multi_ws.len(), 1);
+        assert_eq!(
+            multi_ws[0].canonical_path.as_deref(),
+            Some("/opt/my app/bin")
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 30: .bee Capsule Tar Corner Cases (Extra, Duplicate, Traversal,
+    //          Symlink, Missing, Oversize, Bad JSON, Hash/Sig/TTL Mismatch)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn bee_capsule_tar_rejects_extra_duplicate_traversal_missing_oversize_and_bad_json() {
+        let sk = signing_key(0x66);
+        let vk = sk.verifying_key();
+        let wrong_vk = signing_key(0x77).verifying_key();
+        let (_spec, artifact_bytes) = build_valid_openssl_spec();
+        let manifest = build_signed_manifest(&sk, &artifact_bytes, 100);
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json");
+        let verifier = BeeAdmissionVerifier::new();
+        let now = 1_798_234_900;
+
+        // 1. Extra unmanifested third entry in .bee tar -> rejected!
+        let extra_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "shield.template.json",
+                b'0',
+                artifact_bytes.len() as u64,
+                &artifact_bytes,
+            ),
+            ("sneaky_extra.bin", b'0', 4, b"evil"),
+        ]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&extra_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 2. Duplicate entries (exact duplicate AND `./manifest.json` alias) -> rejected!
+        let dup_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "./manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "shield.template.json",
+                b'0',
+                artifact_bytes.len() as u64,
+                &artifact_bytes,
+            ),
+        ]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&dup_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 3. Raw `../evil.json` path traversal in tar -> rejected!
+        let trav_tar = build_raw_tar_capsule(&[
+            ("../evil.json", b'0', 4, b"evil"),
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+        ]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&trav_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 4. Symlink entry in .bee tar -> rejected!
+        let symlink_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "shield.template.json",
+                b'0',
+                artifact_bytes.len() as u64,
+                &artifact_bytes,
+            ),
+            ("link_out", b'2', 0, b""),
+        ]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&symlink_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 5. Missing manifest.json
+        let no_manifest = build_raw_tar_capsule(&[(
+            "shield.template.json",
+            b'0',
+            artifact_bytes.len() as u64,
+            &artifact_bytes,
+        )]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&no_manifest, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 6. Missing declared artifact object
+        let no_artifact = build_raw_tar_capsule(&[(
+            "manifest.json",
+            b'0',
+            manifest_bytes.len() as u64,
+            &manifest_bytes,
+        )]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&no_artifact, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 7. Invalid JSON manifest
+        let bad_json = build_raw_tar_capsule(&[("manifest.json", b'0', 11, b"{bad json!!}")]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&bad_json, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 8. Oversize tar archive (> BEE_MAX_CAPSULE_BYTES) & spoofed oversize tar entry header
+        let huge_buf = vec![0u8; BEE_MAX_CAPSULE_BYTES + 1];
+        assert!(matches!(
+            verifier.verify_capsule_tar(&huge_buf, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+        let spoofed_size_tar = build_raw_tar_capsule(&[(
+            "manifest.json",
+            b'0',
+            (BEE_MAX_CAPSULE_BYTES as u64) + 4096,
+            b"{}",
+        )]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&spoofed_size_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 9. Capsule BLAKE3 hash mismatch, wrong pubkey, invalid signature, and expired capsule
+        let mut altered_payload = artifact_bytes.clone();
+        altered_payload[0] ^= 0x01;
+        let bad_hash_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "shield.template.json",
+                b'0',
+                altered_payload.len() as u64,
+                &altered_payload,
+            ),
+        ]);
+        assert!(matches!(
+            verifier.verify_capsule_tar(&bad_hash_tar, &vk, now),
+            Err(KevError::ArtifactDigestMismatch { .. })
+        ));
+
+        let valid_tar = build_bee_capsule_tar(&manifest, &artifact_bytes).expect("valid tar");
+        assert!(matches!(
+            verifier.verify_capsule_tar(&valid_tar, &wrong_vk, now),
+            Err(KevError::Protocol(ProtocolError::InvalidSignature))
+        ));
+        assert!(matches!(
+            verifier.verify_capsule_tar(&valid_tar, &vk, manifest.expires_at + 1),
+            Err(KevError::Protocol(ProtocolError::BeePolicyViolation(_)))
+        ));
+
+        // Invalid Ed25519 signature inside capsule tar
+        let mut bad_sig_manifest = manifest.clone();
+        bad_sig_manifest.predicate_summary.push_str(" tampered");
+        let bad_sig_tar =
+            build_bee_capsule_tar(&bad_sig_manifest, &artifact_bytes).expect("bad sig tar");
+        assert!(matches!(
+            verifier.verify_capsule_tar(&bad_sig_tar, &vk, now),
+            Err(KevError::Protocol(ProtocolError::InvalidSignature))
+        ));
+
+        // Self-aliasing artifact_path == "manifest.json" rejected by builder and verifier
+        let mut self_alias = manifest.clone();
+        self_alias.artifact_path = "manifest.json".to_owned();
+        assert!(matches!(
+            build_bee_capsule_tar(&self_alias, &artifact_bytes),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // NaN policy fields rejected in verify_and_compile
+        let mut nan_cpu = manifest.clone();
+        nan_cpu.shadow_gate_policy.max_cpu_overhead_pct = f64::NAN;
+        assert!(verifier
+            .verify_and_compile(&nan_cpu, &artifact_bytes, &vk, now)
+            .is_err());
+
+        // 10. ConnectPortIpv4 rejects port 0, and 0.0.0.0/32 does not match arbitrary IPv4
+        let port0_spec = BeeStaticTemplateSpec {
+            template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+            is_static_template: true,
+            rules: vec![BeeStaticPredicateRule::ConnectPortIpv4 {
+                ipv4: None,
+                prefix_len: 32,
+                port: Some(0),
+            }],
+        };
+        assert!(matches!(
+            BeePredicateEvaluator::compile(&manifest, &port0_spec),
+            Err(KevError::InvalidPredicate(_))
+        ));
+        let zero_ip_spec = BeeStaticTemplateSpec {
+            template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+            is_static_template: true,
+            rules: vec![BeeStaticPredicateRule::ConnectPortIpv4 {
+                ipv4: Some(Ipv4Addr::UNSPECIFIED),
+                prefix_len: 32,
+                port: None,
+            }],
+        };
+        let eval =
+            BeePredicateEvaluator::compile(&manifest, &zero_ip_spec).expect("compile 0.0.0.0/32");
+        assert_eq!(
+            eval.evaluate(
+                &BeeEvaluationInput {
+                    addr_family: Some(AF_INET_U8),
+                    dst_ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+                    ..Default::default()
+                },
+                now
+            ),
+            BeeEvalVerdict::Allow
+        );
+        assert!(eval
+            .evaluate(
+                &BeeEvaluationInput {
+                    addr_family: Some(AF_INET_U8),
+                    dst_ipv4: Some(Ipv4Addr::UNSPECIFIED),
+                    ..Default::default()
+                },
+                now
+            )
+            .is_matched());
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 31: Shadow Gate 0 Samples, Exact Thresholds, NaN/Negative & Cohorts
+    // -------------------------------------------------------------------------
+    #[test]
+    fn shadow_gate_zero_samples_exact_thresholds_nan_negative_and_cohorts() {
+        let sk = signing_key(0x66);
+        let vk = sk.verifying_key();
+        let (_spec, artifact_bytes) = build_valid_openssl_spec();
+        let mut manifest = build_signed_manifest(&sk, &artifact_bytes, 10);
+        manifest.shadow_gate_policy.max_cpu_overhead_pct = 3.5;
+        manifest.sign(&sk).expect("resign");
+        let now = 1_798_234_900;
+
+        let admitted = BeeAdmissionVerifier::new()
+            .verify_and_compile(&manifest, &artifact_bytes, &vk, now)
+            .expect("admit");
+        let exploits = vec![ExploitSample {
+            sample_id: "poc-1".to_owned(),
+            is_mutated_variant: false,
+            input: BeeEvaluationInput {
+                symbol: Some("SSL_do_handshake".to_owned()),
+                payload: vec![0x16; 4500],
+                ..Default::default()
+            },
+        }];
+
+        // 1. 0 exploit samples -> Err(ShadowGate)
+        assert!(matches!(
+            ShadowGateEvaluator::new().evaluate(&admitted, &[], &[], now),
+            Err(KevError::ShadowGate(_))
+        ));
+
+        // 2. 0 mirrored traffic samples -> rejected (even if min_auth_cohort_samples tampered to 0!)
+        let mut zero_min = admitted.clone();
+        zero_min.manifest.shadow_gate_policy.min_auth_cohort_samples = 0;
+        let v_zero = ShadowGateEvaluator::new()
+            .evaluate(&zero_min, &exploits, &[], now)
+            .expect("eval 0 traffic");
+        assert!(!v_zero.promoted);
+        assert!(!v_zero.benign_divergence_pct.is_nan());
+        assert!(!v_zero.measured_overhead_pct.is_nan());
+        assert!(v_zero.rejection_reasons.iter().any(|r| matches!(
+            r,
+            ShadowRejectionReason::InsufficientAuthCohortSamples {
+                observed: 0,
+                required: 1
+            }
+        )));
+
+        // 3. Exact cohort threshold: 9 auth + 1 whitespace-spiffe (unauth!) -> rejected; 10 auth -> promoted!
+        let make_auth = |i: usize, base_us: u64, ovh_us: Option<u64>| ShadowTrafficSample {
+            request_id: format!("auth-{i}"),
+            cohort: TrafficCohort::authenticated("spiffe://acme.prod/ns/app/sa/gw", None),
+            baseline_status_code: 200,
+            baseline_latency_us: base_us,
+            measured_shield_overhead_us: ovh_us,
+            input: BeeEvaluationInput {
+                symbol: Some("SSL_do_handshake".to_owned()),
+                payload: vec![0x16; 128],
+                ..Default::default()
+            },
+        };
+        let mut nine_plus_blank: Vec<ShadowTrafficSample> =
+            (0..9).map(|i| make_auth(i, 200, Some(7))).collect();
+        nine_plus_blank.push(ShadowTrafficSample {
+            request_id: "blank-spiffe".to_owned(),
+            cohort: TrafficCohort::authenticated("   ", None),
+            baseline_status_code: 200,
+            baseline_latency_us: 200,
+            measured_shield_overhead_us: Some(0),
+            input: BeeEvaluationInput {
+                symbol: Some("SSL_do_handshake".to_owned()),
+                payload: vec![0x16; 5000], // would match, but blank spiffe is unauthenticated!
+                ..Default::default()
+            },
+        });
+        let v9 = ShadowGateEvaluator::new()
+            .evaluate(&admitted, &exploits, &nine_plus_blank, now)
+            .expect("eval 9");
+        assert!(!v9.promoted);
+        assert_eq!(v9.auth_cohort_samples, 9);
+        assert_eq!(v9.unauthenticated_samples_ignored, 1);
+
+        // Exact 10 samples AND exact IEEE-754 tricky 3.5% overhead (7us / 200us == 3.5%) -> promoted!
+        let exact_10: Vec<ShadowTrafficSample> =
+            (0..10).map(|i| make_auth(i, 200, Some(7))).collect();
+        let v10 = ShadowGateEvaluator::new()
+            .evaluate(&admitted, &exploits, &exact_10, now)
+            .expect("eval exact 10 @ 3.5%");
+        assert!(v10.promoted);
+        assert_eq!(v10.measured_overhead_pct, 3.5);
+
+        // 4. NaN, +inf, -inf, and negative overhead overrides -> rejected with OverheadExceeded!
+        for bad_ovh in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+            let v = ShadowGateEvaluator::new()
+                .with_cpu_overhead_override(bad_ovh)
+                .evaluate(&admitted, &exploits, &exact_10, now)
+                .expect("eval bad override");
+            assert!(!v.promoted);
+            assert!(v
+                .rejection_reasons
+                .iter()
+                .any(|r| matches!(r, ShadowRejectionReason::OverheadExceeded { .. })));
+        }
+
+        // 5. NaN / negative manifest policy fields -> Err(ShadowGate) (no NaN.min(5.0) bypass!)
+        for bad_cpu in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            let mut bad = admitted.clone();
+            bad.manifest.shadow_gate_policy.max_cpu_overhead_pct = bad_cpu;
+            assert!(matches!(
+                ShadowGateEvaluator::new().evaluate(&bad, &exploits, &exact_10, now),
+                Err(KevError::ShadowGate(_))
+            ));
+        }
+        for bad_div in [f64::NAN, f64::NEG_INFINITY, -0.01] {
+            let mut bad = admitted.clone();
+            bad.manifest.shadow_gate_policy.max_benign_divergence_pct = bad_div;
+            assert!(matches!(
+                ShadowGateEvaluator::new().evaluate(&bad, &exploits, &exact_10, now),
+                Err(KevError::ShadowGate(_))
+            ));
+        }
+
+        // 6. Zero baseline latency with explicit non-zero overhead -> OverheadExceeded (not 0.0%!)
+        let zero_base_explicit: Vec<ShadowTrafficSample> =
+            (0..10).map(|i| make_auth(i, 0, Some(5))).collect();
+        let v_z = ShadowGateEvaluator::new()
+            .evaluate(&admitted, &exploits, &zero_base_explicit, now)
+            .expect("eval zero baseline");
+        assert!(!v_z.promoted);
+        assert!(v_z
+            .rejection_reasons
+            .iter()
+            .any(|r| matches!(r, ShadowRejectionReason::OverheadExceeded { .. })));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 32: Watchdog 0 Observations, Exact == vs > Thresholds & Config Checks
+    // -------------------------------------------------------------------------
+    #[test]
+    fn watchdog_zero_observations_exact_thresholds_and_ieee754_boundary() {
+        let bh_sk = signing_key(0x44);
+        let (_spec, artifact_bytes) = build_valid_openssl_spec();
+        let manifest = build_signed_manifest(&signing_key(0x66), &artifact_bytes, 50);
+
+        // Config rejects NaN / negative / >100 error rate and 0 latency threshold
+        for bad_rate in [f64::NAN, f64::INFINITY, -0.1, 100.1] {
+            let mut c = WatchdogConfig::from_manifest("spiffe://acme/node", &manifest, 1);
+            c.max_auth_error_rate_pct = bad_rate;
+            assert!(matches!(
+                AuthCohortWatchdog::new(c, 0),
+                Err(KevError::WatchdogConfig(_))
+            ));
+        }
+        let mut zero_lat = WatchdogConfig::from_manifest("spiffe://acme/node", &manifest, 1);
+        zero_lat.max_auth_p99_latency_us = 0;
+        assert!(matches!(
+            AuthCohortWatchdog::new(zero_lat, 0),
+            Err(KevError::WatchdogConfig(_))
+        ));
+
+        // Watchdog with 0 observations: NO divide-by-zero NaN!
+        let mut cfg = WatchdogConfig::from_manifest("spiffe://acme/node", &manifest, 2);
+        cfg.window_size = 100;
+        cfg.min_auth_samples = 100;
+        cfg.max_auth_error_rate_pct = 7.0; // IEEE-754 tricky: (7.0/100.0)*100.0 != 7.0!
+        cfg.max_auth_p99_latency_us = 10_000;
+        let wd = AuthCohortWatchdog::new(cfg, 1_000).expect("watchdog");
+
+        let zero_snap = wd.health_snapshot();
+        assert_eq!(zero_snap.auth_window_samples, 0);
+        assert_eq!(zero_snap.auth_error_rate_pct, 0.0);
+        assert!(!zero_snap.auth_error_rate_pct.is_nan());
+        assert_eq!(zero_snap.auth_p99_latency_us, 0);
+
+        let cohort = TrafficCohort::authenticated("spiffe://acme/ns/app/sa/api", None);
+        // 93 OK + 7 errors at exact latency == 10_000 us -> exact 7.0% error rate & exact 10_000 us p99
+        // MUST STAY ARMED (== does NOT trip; only strictly > trips!)
+        for i in 0..93u64 {
+            let v = wd
+                .record_observation(
+                    &WatchdogObservation {
+                        cohort: cohort.clone(),
+                        status_code: 200,
+                        latency_us: 10_000,
+                        blocked_by_shield: false,
+                        timestamp_ms: 1_000 + i,
+                    },
+                    &bh_sk,
+                )
+                .expect("ok");
+            assert_eq!(v, WatchdogVerdict::Armed);
+        }
+        for i in 0..7u64 {
+            let v = wd
+                .record_observation(
+                    &WatchdogObservation {
+                        cohort: cohort.clone(),
+                        status_code: 500,
+                        latency_us: 10_000,
+                        blocked_by_shield: false,
+                        timestamp_ms: 2_000 + i,
+                    },
+                    &bh_sk,
+                )
+                .expect("err at boundary");
+            assert_eq!(v, WatchdogVerdict::Armed);
+        }
+        let boundary_snap = wd.health_snapshot();
+        assert_eq!(boundary_snap.auth_error_rate_pct, 7.0);
+        assert_eq!(boundary_snap.auth_p99_latency_us, 10_000);
+
+        // 1 more 500 evicts an OK -> 8.0% > 7.0% -> DETACHES!
+        let v_err = wd
+            .record_observation(
+                &WatchdogObservation {
+                    cohort: cohort.clone(),
+                    status_code: 500,
+                    latency_us: 10_000,
+                    blocked_by_shield: false,
+                    timestamp_ms: 3_000,
+                },
+                &bh_sk,
+            )
+            .expect("8%");
+        assert!(matches!(
+            v_err,
+            WatchdogVerdict::Detached(ref e)
+                if e.reason == WatchdogDetachReason::AuthCohortErrorRateExceeded
+        ));
+
+        // Rearm and verify exact latency threshold:
+        // With n = 100, nearest-rank p99 is index 98 (99th smallest).
+        // 99 samples at 10_000 + 1 sample at 10_001 -> p99 == 10_000 (exact boundary stays Armed!).
+        // 1 more sample at 10_001 (evicts a 10_000 -> 98 at 10_000, 2 at 10_001) -> p99 == 10_001 > 10_000 -> DETACHES!
+        wd.rearm(2, 5_000);
+        for i in 0..99u64 {
+            assert_eq!(
+                wd.record_observation(
+                    &WatchdogObservation {
+                        cohort: cohort.clone(),
+                        status_code: 200,
+                        latency_us: 10_000,
+                        blocked_by_shield: false,
+                        timestamp_ms: 4_000 + i,
+                    },
+                    &bh_sk,
+                )
+                .expect("lat ok"),
+                WatchdogVerdict::Armed
+            );
+        }
+        assert_eq!(
+            wd.record_observation(
+                &WatchdogObservation {
+                    cohort: cohort.clone(),
+                    status_code: 200,
+                    latency_us: 10_001,
+                    blocked_by_shield: false,
+                    timestamp_ms: 5_000,
+                },
+                &bh_sk,
+            )
+            .expect("single outlier keeps p99 at 10_000"),
+            WatchdogVerdict::Armed
+        );
+        assert_eq!(wd.health_snapshot().auth_p99_latency_us, 10_000);
+
+        let v_lat = wd
+            .record_observation(
+                &WatchdogObservation {
+                    cohort,
+                    status_code: 200,
+                    latency_us: 10_001,
+                    blocked_by_shield: false,
+                    timestamp_ms: 5_001,
+                },
+                &bh_sk,
+            )
+            .expect("p99 > max");
+        assert!(matches!(
+            v_lat,
+            WatchdogVerdict::Detached(ref e)
+                if e.reason == WatchdogDetachReason::AuthCohortLatencyRegression
+                    && e.auth_p99_latency_us == 10_001
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 33: Watchdog Rearm After Emergency Detach, Idempotency,
+    //          Staleness Wraparound (now < last_hb) & u64::MAX Timestamps
+    // -------------------------------------------------------------------------
+    #[test]
+    fn watchdog_idempotent_emergency_detach_rearm_staleness_wraparound_and_u64_max() {
+        let bh_sk = signing_key(0x44);
+        let bh_vk = bh_sk.verifying_key();
+        let (_spec, artifact_bytes) = build_valid_openssl_spec();
+        let manifest = build_signed_manifest(&signing_key(0x66), &artifact_bytes, 50);
+
+        let mut cfg = WatchdogConfig::from_manifest("spiffe://acme/node", &manifest, 4);
+        cfg.window_size = 20;
+        cfg.min_auth_samples = 1;
+        cfg.max_auth_p99_latency_us = 100;
+        cfg.max_heartbeat_stale_ns = 1_000;
+
+        let wd = AuthCohortWatchdog::new(cfg, 10_000).expect("watchdog");
+
+        // 1. Repeated emergency_detach() while already detached is strictly idempotent
+        let ev1 = wd.emergency_detach(1_000, &bh_sk).expect("first detach");
+        let ev2 = wd.emergency_detach(2_000, &bh_sk).expect("second detach");
+        let ev3 = wd.emergency_detach(3_000, &bh_sk).expect("third detach");
+        assert_eq!(ev1, ev2);
+        assert_eq!(ev2, ev3);
+        assert_eq!(wd.detach_history().len(), 1);
+        assert!(wd.is_disabled());
+        assert_eq!(wd.kernel_ctrl_snapshot().active_shield_cnt, 0);
+        ev1.verify(&bh_vk).expect("ev1 sig");
+
+        // 2. rearm() after emergency_detach() restores armed state & clamps slots to BEE_SCAN_SLOTS
+        wd.rearm(99, 50_000);
+        assert!(wd.is_armed());
+        assert_eq!(wd.kernel_ctrl_snapshot().global_disable, 0);
+        assert_eq!(
+            wd.kernel_ctrl_snapshot().active_shield_cnt,
+            BEE_SCAN_SLOTS as u32
+        );
+        // After rearm, a new emergency_detach emits event #2
+        let ev_after_rearm = wd
+            .emergency_detach(4_000, &bh_sk)
+            .expect("post-rearm detach");
+        assert_ne!(ev_after_rearm.event_id, ev1.event_id);
+        assert_eq!(wd.detach_history().len(), 2);
+
+        // 3. Staleness wraparound (`now_ns < last_heartbeat_ns`): NO underflow panic or false trip!
+        wd.rearm(2, 100_000);
+        assert!(wd
+            .check_heartbeat_staleness(0, 5_000, &bh_sk)
+            .expect("now=0 < last=100_000")
+            .is_none());
+        assert!(wd
+            .check_heartbeat_staleness(99_999, 5_000, &bh_sk)
+            .expect("now=99_999 < last=100_000")
+            .is_none());
+        // Exact boundary `now_ns == last + max_stale_ns` stays armed
+        assert!(wd
+            .check_heartbeat_staleness(101_000, 5_000, &bh_sk)
+            .expect("exact stale boundary")
+            .is_none());
+        assert!(wd.is_armed());
+
+        // 4. u64::MAX timestamps (heartbeat, staleness, detached_at_ms, observation latency)
+        wd.heartbeat(u64::MAX);
+        assert!(wd
+            .check_heartbeat_staleness(u64::MAX, u64::MAX, &bh_sk)
+            .expect("u64::MAX == u64::MAX")
+            .is_none());
+        assert!(wd
+            .check_heartbeat_staleness(0, u64::MAX, &bh_sk)
+            .expect("0 < u64::MAX")
+            .is_none());
+
+        wd.heartbeat(0);
+        let stale_max = wd
+            .check_heartbeat_staleness(u64::MAX, u64::MAX, &bh_sk)
+            .expect("u64::MAX stale check")
+            .expect("must detach on u64::MAX staleness");
+        assert_eq!(stale_max.detached_at_ms, u64::MAX);
+        stale_max.verify(&bh_vk).expect("u64::MAX detach sig valid");
+
+        // Observation with u64::MAX timestamp and u64::MAX latency
+        wd.rearm(1, u64::MAX);
+        let v_max = wd
+            .record_observation(
+                &WatchdogObservation {
+                    cohort: TrafficCohort::authenticated("spiffe://acme/ns/app/sa/api", None),
+                    status_code: 200,
+                    latency_us: u64::MAX,
+                    blocked_by_shield: false,
+                    timestamp_ms: u64::MAX,
+                },
+                &bh_sk,
+            )
+            .expect("u64::MAX obs");
+        let max_ev = match v_max {
+            WatchdogVerdict::Detached(e) => *e,
+            other => panic!("expected Detached, got {other:?}"),
+        };
+        assert_eq!(max_ev.auth_p99_latency_us, u64::MAX);
+        assert_eq!(max_ev.detached_at_ms, u64::MAX);
+        max_ev
+            .verify(&bh_vk)
+            .expect("u64::MAX obs detach sig valid");
+    }
 }

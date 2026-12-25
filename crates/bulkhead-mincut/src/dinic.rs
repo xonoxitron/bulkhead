@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MincutError;
 
-/// Relative floating-point residual tolerance factor for finite capacities.
-const REL_EPS: f64 = 1e-12;
-/// Minimum absolute residual floor preventing sub-ULP floating-point dust loops.
-const ABS_EPS: f64 = 1e-15;
+/// Relative floating-point dust snap tolerance during residual subtraction.
+/// Eliminates sub-ULP rounding residue (e.g. `0.3 - 0.1 - 0.2`) without blocking
+/// small legitimate capacities or reverse-edge backflow across huge-capacity edges.
+const SUB_SNAP_REL_EPS: f64 = 8.0 * f64::EPSILON;
 
 /// Directed edge stored inside [`DinicNetwork`]'s residual adjacency list.
 #[derive(Debug, Clone)]
@@ -29,7 +29,6 @@ struct ResidualEdge<T> {
     rev: usize,
     residual: f64,
     original_cap: f64,
-    eps: f64,
     is_infinite: bool,
     is_original: bool,
     tag: Option<T>,
@@ -38,7 +37,7 @@ struct ResidualEdge<T> {
 impl<T> ResidualEdge<T> {
     #[inline]
     fn is_usable(&self) -> bool {
-        self.is_infinite || self.residual > self.eps
+        self.is_infinite || self.residual > 0.0
     }
 }
 
@@ -137,16 +136,11 @@ impl<T: Clone> DinicNetwork<T> {
                 node_count: n,
             });
         }
-        if capacity.is_nan() || capacity < 0.0 {
+        if capacity.is_nan() || capacity.is_sign_negative() {
             return Err(MincutError::InvalidCapacity { from, to, capacity });
         }
 
         let is_infinite = capacity.is_infinite();
-        let eps = if is_infinite {
-            ABS_EPS
-        } else {
-            (capacity * REL_EPS).max(ABS_EPS)
-        };
 
         let fwd_idx = self.adj[from].len();
         let rev_idx = if from == to {
@@ -160,7 +154,6 @@ impl<T: Clone> DinicNetwork<T> {
             rev: rev_idx,
             residual: capacity,
             original_cap: capacity,
-            eps,
             is_infinite,
             is_original: true,
             tag: Some(tag),
@@ -170,7 +163,6 @@ impl<T: Clone> DinicNetwork<T> {
             rev: fwd_idx,
             residual: 0.0,
             original_cap: 0.0,
-            eps,
             is_infinite: false,
             is_original: false,
             tag: None,
@@ -327,23 +319,29 @@ impl<T: Clone> DinicNetwork<T> {
                     let mut first_saturated: Option<usize> = None;
                     for (idx, &edge_pos) in stack_edges.iter().enumerate() {
                         let from = stack_nodes[idx];
-                        let (to, rev_pos) = {
+                        let (to, rev_pos, fwd_is_infinite, fwd_original_cap) = {
                             let edge = &mut work[from][edge_pos];
                             if !edge.is_infinite {
-                                edge.residual = (edge.residual - bottleneck).max(0.0);
-                                let tol = (bottleneck * REL_EPS).max(edge.eps);
-                                if edge.residual <= tol {
-                                    edge.residual = 0.0;
-                                }
+                                let before = edge.residual;
+                                let after = (before - bottleneck).max(0.0);
+                                let snap_tol = before * SUB_SNAP_REL_EPS;
+                                edge.residual = if after <= snap_tol { 0.0 } else { after };
                             }
                             if !edge.is_usable() && first_saturated.is_none() {
                                 first_saturated = Some(idx);
                             }
-                            (edge.to, edge.rev)
+                            (edge.to, edge.rev, edge.is_infinite, edge.original_cap)
                         };
                         let rev = &mut work[to][rev_pos];
                         if !rev.is_infinite {
-                            rev.residual += bottleneck;
+                            let updated = rev.residual + bottleneck;
+                            rev.residual = if rev.is_original {
+                                updated.min(rev.original_cap)
+                            } else if !fwd_is_infinite && fwd_original_cap > 0.0 {
+                                updated.min(fwd_original_cap)
+                            } else {
+                                updated.min(f64::MAX)
+                            };
                         }
                     }
 

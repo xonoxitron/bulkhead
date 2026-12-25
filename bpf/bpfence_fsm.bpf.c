@@ -325,9 +325,10 @@ int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 		should_deny = 1;
 	}
 
-	/* Task-level soft-fence / min-cut bit already asserted */
-	if (tctx && (tctx->fence_state == BULKHEAD_FENCE_STATE_SOFT_FENCED ||
-		     tctx->fence_state == BULKHEAD_FENCE_STATE_MINCUT_ISOLATED)) {
+	/* Task-level soft-fence / min-cut / split-isolation bit already asserted:
+	 * for SPLIT_ISOLATION, immutable shared pools are still spared by the RT-1
+	 * check below while any non-immutable malicious C2 egress is blocked. */
+	if (tctx && tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN) {
 		should_deny = 1;
 	}
 

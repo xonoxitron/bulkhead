@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::MincutError;
 use crate::planner::{
     collect_compromised_epochs, count_reachable_sinks, is_collateral_healthy_edge, is_edge_healthy,
-    AirlockConfig, AirlockPlanner, ContainmentPlan, ContainmentRequest,
+    resolve_trigger_pid_or_socket, AirlockConfig, AirlockPlanner, ContainmentPlan,
+    ContainmentRequest,
 };
 
 /// Containment strategy compared in [`ShadowSimulationReport`].
@@ -105,15 +106,15 @@ pub fn simulate_shadow_containment(
         if let Ok(ep) = trig.epoch_prefix_u64() {
             if ep != 0 {
                 epochs.insert(ep);
-                if sources.is_empty() {
+                if request.compromised_sources.is_empty() {
                     for nid in graph.nodes_for_epoch(ep) {
                         sources.insert(nid);
                     }
                 }
             }
         }
-        if sources.is_empty() {
-            if let Some(nid) = graph.process_node_id(trig.pid_or_sock_cookie) {
+        if request.compromised_sources.is_empty() {
+            if let Some(nid) = resolve_trigger_pid_or_socket(graph, trig.pid_or_sock_cookie) {
                 sources.insert(nid);
             }
         }
@@ -214,6 +215,7 @@ pub fn simulate_shadow_auto(
     now_ms: u64,
     signing_key: Option<&SigningKey>,
 ) -> Result<Option<ShadowSimulationReport>, MincutError> {
+    config.validate()?;
     let compromised_sources = discover_compromised_sources(graph);
     if compromised_sources.is_empty() {
         return Ok(None);

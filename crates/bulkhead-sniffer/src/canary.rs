@@ -213,6 +213,17 @@ pub struct CanaryEntry {
     pub authorized_readers: BTreeSet<String>,
 }
 
+/// Pre-computed Base64 prefilter needle for a single 3-byte alignment phase.
+#[derive(Debug, Clone)]
+struct Base64Needle {
+    /// Byte offset in the raw token (`0`, `1`, or `2`) where the 3-byte-aligned segment begins.
+    raw_offset: usize,
+    /// Length of the 3-byte-aligned raw segment (`>= 9`, multiple of 3).
+    aligned_len: usize,
+    /// Encoded unpadded Base64 bytes of `&raw[raw_offset..raw_offset + aligned_len]`.
+    needle: Vec<u8>,
+}
+
 /// Internal pre-computed encodings for fast O(N) exfiltration matching without heap allocations
 /// during hot-path payload inspection.
 #[derive(Debug, Clone)]
@@ -220,10 +231,11 @@ struct CompiledCanary {
     entry: CanaryEntry,
     raw_bytes: Option<Vec<u8>>,
     /// Unpadded standard Base64 needles for all 3 byte-alignment phases (offsets 0, 1, 2)
-    /// so `base64(prefix + token + suffix)` is caught at ANY arbitrary byte offset!
-    b64_std_needles: Vec<Vec<u8>>,
+    /// so `base64(prefix + token + suffix)` is caught at ANY arbitrary byte offset,
+    /// followed by exact Base64 decode + constant-time full-token verification.
+    b64_std_needles: Vec<Base64Needle>,
     /// Unpadded URL-safe Base64 needles for all 3 byte-alignment phases.
-    b64_url_needles: Vec<Vec<u8>>,
+    b64_url_needles: Vec<Base64Needle>,
     hex_lower: Option<Vec<u8>>,
 }
 
@@ -826,15 +838,16 @@ impl CanaryMonitor {
                 .is_some_and(|needle| contains_subslice(slice, needle))
             {
                 Some(CanaryTriggerSurface::PayloadExfiltrationRaw)
-            } else if compiled
-                .b64_std_needles
-                .iter()
-                .any(|needle| contains_subslice(slice, needle))
-                || compiled
-                    .b64_url_needles
+            } else if compiled.raw_bytes.as_deref().is_some_and(|raw| {
+                compiled
+                    .b64_std_needles
                     .iter()
-                    .any(|needle| contains_subslice(slice, needle))
-            {
+                    .any(|n| matches_base64_needle(slice, raw, n, false))
+                    || compiled
+                        .b64_url_needles
+                        .iter()
+                        .any(|n| matches_base64_needle(slice, raw, n, true))
+            }) {
                 Some(CanaryTriggerSurface::PayloadExfiltrationBase64)
             } else if compiled
                 .hex_lower
@@ -943,16 +956,25 @@ fn compile_canary(entry: CanaryEntry) -> CompiledCanary {
     let mut b64_std_needles = Vec::new();
     let mut b64_url_needles = Vec::new();
     let hex_lower = if let Some(ref raw) = raw_bytes {
-        // Compute 3-byte-aligned Base64 needles across offsets 0, 1, 2 (each >= 9 bytes / 12 b64 chars)
-        // so Base64-wrapped exfiltration is caught regardless of prefix byte alignment.
+        // Compute 3-byte-aligned Base64 prefilter needles across offsets 0, 1, 2
+        // (each >= 9 raw bytes / 12 Base64 chars). Every candidate hit is then decoded
+        // and verified against the full raw token in constant time (`ct_eq`).
         for offset in 0..3usize {
             if raw.len() > offset {
                 let tail = &raw[offset..];
                 let aligned_len = (tail.len() / 3) * 3;
                 if aligned_len >= 9 {
                     let seg = &tail[..aligned_len];
-                    b64_std_needles.push(STANDARD_NO_PAD.encode(seg).into_bytes());
-                    b64_url_needles.push(URL_SAFE_NO_PAD.encode(seg).into_bytes());
+                    b64_std_needles.push(Base64Needle {
+                        raw_offset: offset,
+                        aligned_len,
+                        needle: STANDARD_NO_PAD.encode(seg).into_bytes(),
+                    });
+                    b64_url_needles.push(Base64Needle {
+                        raw_offset: offset,
+                        aligned_len,
+                        needle: URL_SAFE_NO_PAD.encode(seg).into_bytes(),
+                    });
                 }
             }
         }
@@ -968,6 +990,121 @@ fn compile_canary(entry: CanaryEntry) -> CompiledCanary {
         b64_url_needles,
         hex_lower,
     }
+}
+
+#[inline]
+fn is_b64_data_byte(b: u8, url_safe: bool) -> bool {
+    b.is_ascii_alphanumeric()
+        || if url_safe {
+            b == b'-' || b == b'_'
+        } else {
+            b == b'+' || b == b'/'
+        }
+}
+
+fn decode_and_verify_b64_window(
+    window: &[u8],
+    raw: &[u8],
+    expected_start: usize,
+    url_safe: bool,
+) -> bool {
+    let decoded = if url_safe {
+        URL_SAFE_NO_PAD.decode(window)
+    } else {
+        STANDARD_NO_PAD.decode(window)
+    };
+    let Ok(bytes) = decoded else {
+        return false;
+    };
+    bytes.len() >= expected_start + raw.len()
+        && bool::from(bytes[expected_start..expected_start + raw.len()].ct_eq(raw))
+}
+
+fn matches_base64_needle(
+    slice: &[u8],
+    raw: &[u8],
+    b64_needle: &Base64Needle,
+    url_safe: bool,
+) -> bool {
+    let needle = &b64_needle.needle;
+    if needle.is_empty() || needle.len() > slice.len() {
+        return false;
+    }
+    let trailing_raw_bytes = raw
+        .len()
+        .saturating_sub(b64_needle.raw_offset + b64_needle.aligned_len);
+    let expected_start = if b64_needle.raw_offset == 0 {
+        0
+    } else {
+        3 - b64_needle.raw_offset
+    };
+
+    let mut search_from = 0usize;
+    while search_from + needle.len() <= slice.len() {
+        let Some(rel) = slice[search_from..]
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+        else {
+            break;
+        };
+        let pos = search_from + rel;
+        search_from = pos + 1;
+
+        let win_start = if b64_needle.raw_offset == 0 {
+            pos
+        } else if pos >= 4
+            && slice[pos - 4..pos]
+                .iter()
+                .all(|&b| is_b64_data_byte(b, url_safe))
+        {
+            pos - 4
+        } else {
+            continue;
+        };
+
+        let after_needle = pos + needle.len();
+        if trailing_raw_bytes == 0 {
+            if decode_and_verify_b64_window(
+                &slice[win_start..after_needle],
+                raw,
+                expected_start,
+                url_safe,
+            ) {
+                return true;
+            }
+            continue;
+        }
+
+        let min_needed = trailing_raw_bytes + 1; // 1 byte -> 2 b64 chars, 2 bytes -> 3 b64 chars
+        let max_tail = (slice.len() - after_needle).min(4);
+        let mut k = 0usize;
+        while k < max_tail && is_b64_data_byte(slice[after_needle + k], url_safe) {
+            k += 1;
+        }
+        if k < min_needed {
+            continue;
+        }
+
+        if decode_and_verify_b64_window(
+            &slice[win_start..after_needle + k],
+            raw,
+            expected_start,
+            url_safe,
+        ) {
+            return true;
+        }
+        if k > min_needed
+            && decode_and_verify_b64_window(
+                &slice[win_start..after_needle + min_needed],
+                raw,
+                expected_start,
+                url_safe,
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {

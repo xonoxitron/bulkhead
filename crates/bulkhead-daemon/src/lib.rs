@@ -886,4 +886,408 @@ max_collateral_ratio = 0.03
         assert_eq!(status.alerts_recorded, burst as u64);
         assert_eq!(status.kill_signals_generated, burst as u64);
     }
+
+    #[tokio::test]
+    async fn uds_concurrent_64_semaphore_cap_and_clean_socket_unlink() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trigger_sock = tmp.path().join("cap64_trigger.sock");
+        let caplock_sk = test_key(0x55);
+
+        // Verify bind_unix_listener refuses to clobber a regular file.
+        let regular_file = tmp.path().join("not_a_socket");
+        fs::write(&regular_file, b"keep-me").expect("write regular");
+        assert!(bind_unix_listener(&regular_file).is_err());
+        assert_eq!(fs::read(&regular_file).expect("read"), b"keep-me");
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            trigger_sock: trigger_sock.clone(),
+            caplock_verifying_key: Some(caplock_sk.verifying_key()),
+            max_uds_connections: DEFAULT_MAX_UDS_CONNECTIONS, // 64
+            uds_idle_timeout_secs: 10,
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let server = daemon.spawn_trigger_server().expect("spawn server");
+        assert!(
+            trigger_sock.exists(),
+            "socket file must exist while running"
+        );
+
+        // Hold all 64 concurrent semaphore slots open simultaneously.
+        let mut held_streams = Vec::with_capacity(DEFAULT_MAX_UDS_CONNECTIONS);
+        for _ in 0..DEFAULT_MAX_UDS_CONNECTIONS {
+            let s = UnixStream::connect(&trigger_sock)
+                .await
+                .expect("connect within 64 cap");
+            held_streams.push(s);
+        }
+        // Give the accept loop a moment to acquire all 64 permits.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // 65th..70th concurrent connections exceed the 64-semaphore cap and must be dropped cleanly
+        // (returning EOF / connection reset without blocking or crashing the server).
+        for _ in 0..6 {
+            if let Ok(extra) = UnixStream::connect(&trigger_sock).await {
+                let mut reader = BufReader::new(extra);
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    read_ndjson_line_bounded(&mut reader),
+                )
+                .await
+                .expect("capped peer must be closed promptly");
+                // Either clean EOF (Ok(None)) or broken pipe / reset Err is expected.
+                assert!(matches!(res, Ok(None) | Err(_)));
+            }
+        }
+
+        // Release all 64 held peers; server must immediately accept and process new valid frames!
+        drop(held_streams);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let trig = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock-proxy-07",
+            "0194b8f27c417e20",
+            "spiffe://acme.prod/ns/agents/sa/issue-triage",
+            pack_pid_tgid(5100),
+            ContainmentTriggerReason::CheatCanaryHit,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign trigger");
+        let ack = send_containment_trigger_uds(&trigger_sock, &trig, 5_000)
+            .await
+            .expect("post-flood valid trigger succeeds");
+        assert_eq!(ack.status, "ok");
+
+        // Graceful shutdown MUST unlink the Unix socket file cleanly.
+        server.shutdown().await;
+        assert!(
+            !trigger_sock.exists(),
+            "trigger socket must be unlinked on graceful shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn uds_rejects_invalid_utf8_empty_line_malformed_json_and_exact_64k_boundary() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trigger_sock = tmp.path().join("framing_trigger.sock");
+        let caplock_sk = test_key(0x55);
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            trigger_sock: trigger_sock.clone(),
+            caplock_verifying_key: Some(caplock_sk.verifying_key()),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+        let server = daemon.spawn_trigger_server().expect("spawn server");
+
+        // 1. Invalid UTF-8 bytes terminated by `\n` -> SCHEMA_ERROR (zero panic)
+        {
+            let mut s = UnixStream::connect(&trigger_sock).await.expect("connect");
+            s.write_all(&[0xff, 0xfe, 0x80, 0xc3, 0x28, b'\n'])
+                .await
+                .expect("write");
+            s.flush().await.expect("flush");
+            let mut reader = BufReader::new(s);
+            let line = read_ndjson_line_bounded(&mut reader)
+                .await
+                .expect("read")
+                .expect("ack line");
+            let ack: UdsAck = NdjsonCodec::decode_frame(&line).expect("decode ack");
+            assert_eq!(ack.status, "error");
+            assert_eq!(ack.error_code.as_deref(), Some("SCHEMA_ERROR"));
+        }
+
+        // 2. Empty `\n` line -> SCHEMA_ERROR
+        {
+            let mut s = UnixStream::connect(&trigger_sock).await.expect("connect");
+            s.write_all(b"\n").await.expect("write");
+            s.flush().await.expect("flush");
+            let mut reader = BufReader::new(s);
+            let line = read_ndjson_line_bounded(&mut reader)
+                .await
+                .expect("read")
+                .expect("ack line");
+            let ack: UdsAck = NdjsonCodec::decode_frame(&line).expect("decode ack");
+            assert_eq!(ack.status, "error");
+            assert_eq!(ack.error_code.as_deref(), Some("SCHEMA_ERROR"));
+        }
+
+        // 3. Truncated non-newline frame + half-close -> SCHEMA_ERROR
+        {
+            let mut s = UnixStream::connect(&trigger_sock).await.expect("connect");
+            s.write_all(b"{\"schema\":\"containment_trigger/v1\"")
+                .await
+                .expect("write");
+            s.shutdown().await.expect("shutdown write");
+            let mut reader = BufReader::new(s);
+            let line = read_ndjson_line_bounded(&mut reader)
+                .await
+                .expect("read")
+                .expect("ack line");
+            let ack: UdsAck = NdjsonCodec::decode_frame(&line).expect("decode ack");
+            assert_eq!(ack.status, "error");
+            assert_eq!(ack.error_code.as_deref(), Some("SCHEMA_ERROR"));
+        }
+
+        // 4. Exact 64 KiB (65,536 B including '\n') -> accepted by framing (fails JSON as SCHEMA_ERROR, NOT FRAME_TOO_LARGE)
+        {
+            let mut s = UnixStream::connect(&trigger_sock).await.expect("connect");
+            let mut exact = vec![b' '; MAX_UDS_FRAME_BYTES - 3];
+            exact.insert(0, b'{');
+            exact.push(b'}');
+            exact.push(b'\n');
+            assert_eq!(exact.len(), MAX_UDS_FRAME_BYTES);
+            s.write_all(&exact).await.expect("write exact 64KiB");
+            s.flush().await.expect("flush");
+            let mut reader = BufReader::new(s);
+            let line = read_ndjson_line_bounded(&mut reader)
+                .await
+                .expect("read")
+                .expect("ack line");
+            let ack: UdsAck = NdjsonCodec::decode_frame(&line).expect("decode ack");
+            assert_eq!(ack.status, "error");
+            assert_eq!(ack.error_code.as_deref(), Some("SCHEMA_ERROR"));
+        }
+
+        // 5. 64 KiB + 1 B (65,537 B including '\n') -> FRAME_TOO_LARGE
+        {
+            let mut s = UnixStream::connect(&trigger_sock).await.expect("connect");
+            let mut over = vec![b' '; MAX_UDS_FRAME_BYTES];
+            over.push(b'\n');
+            assert_eq!(over.len(), MAX_UDS_FRAME_BYTES + 1);
+            s.write_all(&over).await.expect("write 64KiB+1");
+            s.flush().await.expect("flush");
+            let mut reader = BufReader::new(s);
+            let line = read_ndjson_line_bounded(&mut reader)
+                .await
+                .expect("read")
+                .expect("ack line");
+            let ack: UdsAck = NdjsonCodec::decode_frame(&line).expect("decode ack");
+            assert_eq!(ack.status, "error");
+            assert_eq!(ack.error_code.as_deref(), Some("FRAME_TOO_LARGE"));
+        }
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn observe_mode_shadows_triggers_without_fencing_and_missing_caplock_key_fails_closed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let caplock_sock = tmp.path().join("obs_caplock.sock");
+        let caplock_sk = test_key(0x55);
+
+        let (caplock_received, caplock_stop, caplock_handle) =
+            spawn_mock_caplock_server(caplock_sock.clone()).await;
+
+        // 1. Missing caplock_verifying_key MUST fail closed with INVALID_SIG
+        let unconfigured = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            caplock_verifying_key: None,
+            ..DaemonConfig::default()
+        })
+        .expect("init unconfigured");
+        let trig = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock-proxy-07",
+            "0194b8f27c417e20",
+            "spiffe://acme.prod/ns/agents/sa/issue-triage",
+            pack_pid_tgid(4200),
+            ContainmentTriggerReason::TaintViolation,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign");
+        let (ack_unconf, exec_unconf) = unconfigured.handle_containment_trigger(trig.clone()).await;
+        assert_eq!(ack_unconf.status, "error");
+        assert_eq!(ack_unconf.error_code.as_deref(), Some("INVALID_SIG"));
+        assert!(exec_unconf.is_none());
+
+        // 2. Observe mode verifies & computes shadow plan without active fencing or live KillSignal dispatch!
+        let observe_daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Observe,
+            caplock_sock: caplock_sock.clone(),
+            caplock_verifying_key: Some(caplock_sk.verifying_key()),
+            ..DaemonConfig::default()
+        })
+        .expect("init observe daemon");
+        let (obs_ack, obs_exec) = observe_daemon.handle_containment_trigger(trig).await;
+        assert_eq!(obs_ack.status, "ok");
+        let exec = obs_exec.expect("shadow plan computed");
+        assert_eq!(exec.delivered_kill_signals, 0);
+        let snap = observe_daemon.status_snapshot();
+        assert_eq!(snap.triggers_handled, 1);
+        assert!(snap.soft_fenced_pids.is_empty());
+        assert!(snap.fenced_epochs.is_empty());
+        assert!(caplock_received.lock().await.is_empty());
+
+        let _ = caplock_stop.send(true);
+        let _ = caplock_handle.await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_kill_signals_does_not_count_rejected_caplock_error_ack_as_delivered() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rejecting_sock = tmp.path().join("rejecting_caplock.sock");
+        let listener = bind_unix_listener(&rejecting_sock).expect("bind");
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break; };
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            while let Ok(Some(_)) = read_ndjson_line_bounded(&mut reader).await {
+                                let ack = UdsAck::error("", "INVALID_SIG", 7);
+                                if let Ok(frame) = NdjsonCodec::encode_frame(&ack) {
+                                    let _ = w.write_all(&frame).await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        });
+                    }
+                    _ = stop_rx.changed() => break,
+                }
+            }
+        });
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            caplock_sock: rejecting_sock,
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let canary_edge = CausalEdge {
+            ts_ns: now_unix_ms().saturating_mul(1_000_000),
+            cgroup_id: 99,
+            pid_tgid: pack_pid_tgid(7400),
+            parent_pid_tgid: pack_pid_tgid(1),
+            obj_id: 0xCAFE,
+            lineage_epoch: 0x1111_2222_3333_4444,
+            taint_c: 0,
+            taint_i: TAINT_I_UNTRUSTED,
+            op_code: CausalOpCode::Canary.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        };
+        let rep = daemon
+            .ingest_causal_edge(&canary_edge, &EdgeEnrichment::default(), None)
+            .await
+            .expect("ingest");
+        assert_eq!(rep.generated_kill_signals.len(), 1);
+        assert_eq!(
+            rep.delivered_kill_signals, 0,
+            "error UdsAck from CAPLOCK must not be counted as delivered"
+        );
+        assert_eq!(daemon.status_snapshot().kill_signals_delivered, 0);
+
+        let _ = stop_tx.send(true);
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn daemon_config_validation_replay_parser_and_bundle_error_corner_cases() {
+        // Malformed TOML & out-of-range fields
+        assert!(DaemonConfig::from_toml_str("mode = [broken").is_err());
+        assert!(DaemonConfig::from_toml_str("[daemon]\nmax_blast_pct = -0.1\n").is_err());
+        assert!(DaemonConfig::from_toml_str("[daemon]\nmax_blast_pct = 100.1\n").is_err());
+        assert!(DaemonConfig::from_toml_str("max_collateral_ratio = -0.01\n").is_err());
+        assert!(DaemonConfig::from_toml_str("max_collateral_ratio = 1.01\n").is_err());
+        assert!(DaemonConfig::from_toml_str("ringbuf_backpressure_pct = 0\n").is_err());
+        assert!(DaemonConfig::from_toml_str("ringbuf_backpressure_pct = 101\n").is_err());
+        assert!(DaemonConfig::from_toml_str("arena_max_mb = 0\n").is_err());
+        assert!(DaemonConfig::from_toml_str("arena_max_mb = 513\n").is_err());
+        assert!(DaemonConfig::from_toml_str("[shields]\nmax_ttl_days = 0\n").is_err());
+        assert!(DaemonConfig::from_toml_str("[shields]\nmax_ttl_days = 15\n").is_err());
+        assert!(DaemonConfig::from_toml_str("[shields]\nauth_cohort_watchdog_ms = 0\n").is_err());
+        assert!(DaemonConfig::from_toml_str("[shields]\nauth_cohort_watchdog_ms = 11\n").is_err());
+        assert!(
+            DaemonConfig::from_toml_str("[shields]\nrequire_auth_cohort_shadow = false\n").is_err()
+        );
+        assert!(DaemonConfig::from_toml_str("node_spiffe_id = \"   \"\n").is_err());
+        assert!(DaemonConfig::from_toml_str("default_target_spiffe_id = \"\"\n").is_err());
+        assert!(DaemonConfig::from_toml_str("trigger_sock = \"\"\n").is_err());
+        assert!(DaemonConfig::from_toml_str("caplock_sock = \"\"\n").is_err());
+
+        // NaN / Infinity max_blast_pct and max_collateral_ratio
+        let mut cfg = DaemonConfig::default();
+        assert!(cfg.set_max_blast_pct(f64::NAN).is_err());
+        assert!(cfg.set_max_blast_pct(f64::INFINITY).is_err());
+        cfg.max_collateral_ratio = f64::NAN;
+        assert!(cfg.validate().is_err());
+        cfg.max_collateral_ratio = 0.05;
+        cfg.max_uds_connections = 0;
+        assert!(cfg.validate().is_err());
+        cfg.max_uds_connections = 1;
+        cfg.uds_timeout_ms = 0;
+        assert!(cfg.validate().is_err());
+        cfg.uds_timeout_ms = 100;
+        cfg.uds_idle_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        // Session key & raw-32B key file loading
+        assert!(parse_session_key_hex("deadbeef").is_err());
+        assert!(parse_session_key_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+        assert!(parse_session_key_hex("000102030405060708090a0b0c0d0e0f").is_ok());
+
+        let tmp = TempDir::new().expect("tempdir");
+        let raw_sk_file = tmp.path().join("raw.sk");
+        let sk = test_key(0x77);
+        fs::write(&raw_sk_file, sk.to_bytes()).expect("write raw sk");
+        let loaded_sk =
+            load_signing_key_from_arg_or_file(raw_sk_file.to_str().expect("utf8"), "raw_sk")
+                .expect("load raw 32B sk");
+        assert_eq!(loaded_sk.to_bytes(), sk.to_bytes());
+
+        let raw_vk_file = tmp.path().join("raw.vk");
+        fs::write(&raw_vk_file, sk.verifying_key().as_bytes()).expect("write raw vk");
+        let loaded_vk =
+            load_verifying_key_from_arg_or_file(raw_vk_file.to_str().expect("utf8"), "raw_vk")
+                .expect("load raw 32B vk");
+        assert_eq!(loaded_vk.as_bytes(), sk.verifying_key().as_bytes());
+
+        // Replay edge parser edge cases
+        assert!(parse_replay_edges_str("").expect("empty").is_empty());
+        assert!(parse_replay_edges_str("# comment only\n\n")
+            .expect("comments")
+            .is_empty());
+        assert!(parse_replay_edges_str("[]")
+            .expect("empty json array")
+            .is_empty());
+        assert!(parse_replay_edges_str("{not-json").is_err());
+        assert!(parse_op_code("UNKNOWN_OP").is_err());
+
+        let mut bad_rec = build_27s_breakout_records()[0].clone();
+        bad_rec.lineage_epoch_hex = Some("not_hex_epoch".to_owned());
+        assert!(bad_rec.to_edge_bundle().is_err());
+
+        // BuildTrustBundle bare statement rejected when ironforge_vk is required
+        let stmt = build_sample_build_trust_bundle();
+        let stmt_json = serde_json::to_string(&stmt).expect("json");
+        assert!(load_build_trust_bundle_str(&stmt_json, None).is_ok());
+        assert!(load_build_trust_bundle_str(&stmt_json, Some(&sk.verifying_key())).is_err());
+
+        // Unknown watchdog returns UnknownWatchdog error
+        let daemon = BulkheadDaemon::new(DaemonConfig::default()).expect("init");
+        let wd_err = daemon.record_watchdog_observation(
+            "nonexistent-shield",
+            &WatchdogObservation {
+                cohort: TrafficCohort::Unauthenticated,
+                status_code: 200,
+                latency_us: 100,
+                blocked_by_shield: false,
+                timestamp_ms: now_unix_ms(),
+            },
+        );
+        assert!(matches!(wd_err, Err(DaemonError::UnknownWatchdog(_))));
+    }
 }

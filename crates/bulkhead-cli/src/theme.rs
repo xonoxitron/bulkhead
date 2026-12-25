@@ -101,7 +101,11 @@ pub fn badge_amber(label: &str) -> String {
 /// Render a crisp 20-cell ASCII/Unicode progress bar for a percentage in `0.0..=100.0`.
 #[must_use]
 pub fn render_pct_bar(pct: f64) -> String {
-    let clamped = pct.clamp(0.0, 100.0);
+    let clamped = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     let filled = ((clamped / 100.0) * 20.0).round() as usize;
     let empty = 20usize.saturating_sub(filled);
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
@@ -117,9 +121,12 @@ pub fn render_pct_bar(pct: f64) -> String {
 /// Shorten a long hex or prefixed digest for clean terminal alignment while keeping full info in `--json`.
 #[must_use]
 pub fn short_digest(s: &str) -> String {
-    if s.len() <= 28 {
+    let char_count = s.chars().count();
+    if char_count <= 28 {
         s.to_owned()
     } else {
-        format!("{}…{}", &s[..20], &s[s.len() - 8..])
+        let prefix: String = s.chars().take(20).collect();
+        let suffix: String = s.chars().skip(char_count - 8).collect();
+        format!("{prefix}…{suffix}")
     }
 }

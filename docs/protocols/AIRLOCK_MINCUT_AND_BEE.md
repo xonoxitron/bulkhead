@@ -34,7 +34,7 @@ pub struct CausalEdge {
 | `0x0002` | `SIGNED` | Verified `BuildTrustBundle/v1` internal workload |
 | `0x0004` | `INT_DB` | Internal data store read |
 | `0x0008` | `UNTRUSTED` | External ingress, web/email/issue/MCP untrusted content |
-| `0x8000` | `TAINT_VIOLATION` | Confirmed policy/taint escalation flag |
+| `0x8000` | `TAINT_I_VIOLATION` | Confirmed policy/taint escalation flag (`TAINT_VIOLATION`) |
 
 ---
 
@@ -82,7 +82,7 @@ Delivered over `/run/caplock/control.sock` (+ mTLS gRPC) to trigger `<50 ms` glo
 }
 ```
 
-Allowed `trigger_reason` values: `AIRLOCK_MINCUT`, `JIT_LLM_EXEC`, `CHEAT_CANARY`, `ACTPLANE_TAINT_EXFIL`.
+Allowed `trigger_reason` values: `AIRLOCK_MINCUT`, `JIT_LLM_EXEC`, `CHEAT_CANARY`, `ACTPLANE_TAINT_EXFIL`, `BACKPRESSURE_FLOOD`.
 
 ### `CAPLOCK` → `BULKHEAD` (`ContainmentTrigger/v1`)
 Delivered over `/run/bulkhead/trigger.sock` (+ mTLS gRPC) to engage `<5 ms` Phase A soft-fencing and Phase B Dinic min-cut:
@@ -129,7 +129,7 @@ Whenever any path $S \leadsto T$ requires cutting an edge in $E_{\text{shared-im
 `.bee` shields are **strictly post-disclosure** (public CVE / CISA KEV only; zero-day broadcast is forbidden) and wire-compatible with `Shirudo` / TPM 2.0 sealed keyring conventions.
 
 ### Mandatory Admission Gates (All 4 Required)
-1. **Public Advisory & TTL Lock:** Manifest must carry a valid public `cve_id` / `cisa_kev_id` and `ttl_days <= 14` (hard automatic expiration once `IRONFORGE` lands a permanent mutant-verified rebuild).
+1. **Public Advisory & TTL Lock:** Manifest must carry a valid public `cve_id` (plus `kev_catalog_entry` flag for CISA KEV advisories) and `ttl_days <= 14` (hard automatic expiration once `IRONFORGE` lands a permanent mutant-verified rebuild).
 2. **Cryptographic Provenance:** Verified Sigstore DSSE / Ed25519 signature anchored in the host's sealed keyring.
 3. **Authenticated-Cohort Shadow Replay:** Replayed locally against `10,000–50,000` recorded baseline requests strictly from **authenticated internal SPIFFE cohorts** (never raw unauthenticated internet ingress). Admission requires:
    - `benign_divergence_rate == 0.00%`

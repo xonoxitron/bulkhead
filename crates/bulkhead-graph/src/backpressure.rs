@@ -188,11 +188,16 @@ impl BackpressureController {
     }
 
     /// Update the global `BPF_MAP_TYPE_RINGBUF` fill ratio from raw byte counts (`0..=100`).
+    ///
+    /// Uses `u128` arithmetic to prevent multiplication overflow on huge byte counts and
+    /// fails closed to `100%` when `capacity_bytes == 0`.
     pub fn update_ringbuf_fill(&mut self, used_bytes: usize, capacity_bytes: usize) -> u8 {
-        let pct = used_bytes
-            .saturating_mul(100)
-            .checked_div(capacity_bytes)
-            .map_or(100, |scaled| u8::try_from(scaled.min(100)).unwrap_or(100));
+        let pct = if capacity_bytes == 0 || used_bytes >= capacity_bytes {
+            100
+        } else {
+            let scaled = (used_bytes as u128).saturating_mul(100) / (capacity_bytes as u128);
+            u8::try_from(scaled.min(100)).unwrap_or(100)
+        };
         self.global_fill_pct = pct;
         if pct < self.config.watermark_pct {
             for st in self.cgroups.values_mut() {
@@ -327,10 +332,13 @@ impl BackpressureController {
             .entry(edge.cgroup_id)
             .or_insert_with(|| CgroupBackpressureState::new(edge.cgroup_id, edge.ts_ns));
 
-        // Reset sliding window if elapsed >= window_ns
-        if edge.ts_ns >= state.window_start_ns.saturating_add(self.config.window_ns)
-            || state.window_start_ns == 0
-        {
+        // Initialize window timestamp on first real event for a pre-registered cgroup, or
+        // advance the sliding window once elapsed >= window_ns (overflow-safe via saturating_sub).
+        let uninitialized_window =
+            state.total_accepted == 0 && state.total_throttled == 0 && state.window_start_ns == 0;
+        let window_elapsed = self.config.window_ns > 0
+            && edge.ts_ns.saturating_sub(state.window_start_ns) >= self.config.window_ns;
+        if uninitialized_window || window_elapsed {
             state.window_start_ns = edge.ts_ns;
             state.events_in_window = 0;
         }
@@ -352,9 +360,13 @@ impl BackpressureController {
             return BackpressureDecision::AcceptPinnedAncestor;
         }
 
-        // Tighten non-pinned burst allowance at critical fill (>= 90%).
+        // Tighten non-pinned burst allowance at critical fill (>= 90%), preserving a 0 limit.
         let burst_limit = if fill_pct >= self.config.critical_watermark_pct {
-            (self.config.per_cgroup_burst_limit / 4).max(1)
+            if self.config.per_cgroup_burst_limit == 0 {
+                0
+            } else {
+                (self.config.per_cgroup_burst_limit / 4).max(1)
+            }
         } else {
             self.config.per_cgroup_burst_limit
         };
@@ -426,5 +438,202 @@ impl BackpressureController {
 impl Default for BackpressureController {
     fn default() -> Self {
         Self::new(BackpressureConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bulkhead_protocol::{CausalEdgeFlags, TAINT_I_SIGNED};
+
+    use super::*;
+
+    fn benign_open(cgroup_id: u64, ts_ns: u64, obj_id: u64) -> CausalEdge {
+        CausalEdge {
+            ts_ns,
+            cgroup_id,
+            pid_tgid: (500u64 << 32) | 500u64,
+            parent_pid_tgid: (1u64 << 32) | 1u64,
+            obj_id,
+            lineage_epoch: 0,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            op_code: CausalOpCode::Open.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        }
+    }
+
+    #[test]
+    fn watermark_exact_boundaries_zero_capacity_and_usize_max_overflow() {
+        let mut bp = BackpressureController::new(BackpressureConfig {
+            watermark_pct: 70,
+            critical_watermark_pct: 90,
+            per_cgroup_burst_limit: 2,
+            window_ns: 100_000_000,
+            flood_alert_threshold: 5,
+        });
+
+        // 0 occupancy -> 0%, below watermark
+        assert_eq!(bp.update_ringbuf_fill(0, 1_000), 0);
+        assert!(!bp.is_above_watermark(1));
+
+        // 69.9% (699 / 1000) -> floors to 69%, strictly below 70% watermark
+        assert_eq!(bp.update_ringbuf_fill(699, 1_000), 69);
+        assert!(!bp.is_above_watermark(1));
+        for i in 0..10u64 {
+            assert_eq!(
+                bp.evaluate(&benign_open(1, 10_000 + i, i)),
+                BackpressureDecision::Accept
+            );
+        }
+
+        // Exact 70.0% (700 / 1000) -> 70%, engages watermark!
+        assert_eq!(bp.update_ringbuf_fill(700, 1_000), 70);
+        assert!(bp.is_above_watermark(2));
+        assert_eq!(
+            bp.evaluate(&benign_open(2, 10_000, 1)),
+            BackpressureDecision::Accept
+        );
+        assert_eq!(
+            bp.evaluate(&benign_open(2, 10_001, 2)),
+            BackpressureDecision::Accept
+        );
+        assert!(bp.evaluate(&benign_open(2, 10_002, 3)).is_throttled());
+
+        // 100.0% and > 100% clamped to 100%
+        assert_eq!(bp.update_ringbuf_fill(1_000, 1_000), 100);
+        assert_eq!(bp.update_ringbuf_fill(1_500, 1_000), 100);
+        assert!(bp.is_above_watermark(2));
+
+        // 0 capacity (with 0 or nonzero occupancy) fails closed to 100%, no div-by-zero panic
+        assert_eq!(bp.update_ringbuf_fill(0, 0), 100);
+        assert!(bp.is_above_watermark(3));
+        assert_eq!(bp.update_ringbuf_fill(512, 0), 100);
+        assert!(bp.is_above_watermark(3));
+
+        // Huge usize values near usize::MAX must NOT overflow to 1%
+        assert_eq!(bp.update_ringbuf_fill(usize::MAX - 1, usize::MAX), 99);
+        assert!(bp.is_above_watermark(4));
+        assert_eq!(bp.update_ringbuf_fill(usize::MAX, usize::MAX), 100);
+        let exact_70_used = ((usize::MAX as u128) * 70).div_ceil(100) as usize;
+        assert_eq!(bp.update_ringbuf_fill(exact_70_used - 1, usize::MAX), 69);
+        assert!(!bp.is_above_watermark(4));
+        assert_eq!(bp.update_ringbuf_fill(exact_70_used, usize::MAX), 70);
+        assert!(bp.is_above_watermark(4));
+        assert_eq!(bp.update_ringbuf_fill(usize::MAX / 2, usize::MAX), 49);
+        assert_eq!(bp.update_ringbuf_fill(usize::MAX / 2 + 1, usize::MAX), 50);
+        assert!(!bp.is_above_watermark(4));
+    }
+
+    #[test]
+    fn window_timestamp_zero_u64_max_out_of_order_and_zero_burst_no_bypass() {
+        let mut bp = BackpressureController::new(BackpressureConfig {
+            watermark_pct: 70,
+            critical_watermark_pct: 90,
+            per_cgroup_burst_limit: 2,
+            window_ns: 100_000_000,
+            flood_alert_threshold: 3,
+        });
+        bp.set_global_fill_pct(75);
+
+        // Regression: repeated events with ts_ns == 0 MUST NOT reset burst counter or bypass throttling
+        assert_eq!(
+            bp.evaluate(&benign_open(10, 0, 1)),
+            BackpressureDecision::Accept
+        );
+        assert_eq!(
+            bp.evaluate(&benign_open(10, 0, 2)),
+            BackpressureDecision::Accept
+        );
+        assert!(matches!(
+            bp.evaluate(&benign_open(10, 0, 3)),
+            BackpressureDecision::Throttle { cgroup_id: 10, .. }
+        ));
+
+        // Regression: events near u64::MAX MUST NOT saturate window_start + window_ns and reset early
+        let near_max = u64::MAX - 5;
+        assert_eq!(
+            bp.evaluate(&benign_open(11, near_max, 1)),
+            BackpressureDecision::Accept
+        );
+        assert_eq!(
+            bp.evaluate(&benign_open(11, u64::MAX, 2)),
+            BackpressureDecision::Accept
+        );
+        assert!(matches!(
+            bp.evaluate(&benign_open(11, u64::MAX, 3)),
+            BackpressureDecision::Throttle { cgroup_id: 11, .. }
+        ));
+
+        // Out-of-order older timestamp (< window_start_ns) must NOT reset burst counter
+        assert_eq!(
+            bp.evaluate(&benign_open(12, 50_000, 1)),
+            BackpressureDecision::Accept
+        );
+        assert_eq!(
+            bp.evaluate(&benign_open(12, 40_000, 2)),
+            BackpressureDecision::Accept
+        );
+        assert!(bp.evaluate(&benign_open(12, 30_000, 3)).is_throttled());
+
+        // Advancing by full window_ns cleanly resets burst allowance
+        assert_eq!(
+            bp.evaluate(&benign_open(12, 50_000 + 100_000_000, 4)),
+            BackpressureDecision::Accept
+        );
+
+        // Regression: per_cgroup_burst_limit == 0 must stay 0 even at critical fill (>= 90%)
+        let mut strict_bp = BackpressureController::new(BackpressureConfig {
+            watermark_pct: 70,
+            critical_watermark_pct: 90,
+            per_cgroup_burst_limit: 0,
+            window_ns: 100_000_000,
+            flood_alert_threshold: 2,
+        });
+        strict_bp.set_global_fill_pct(75);
+        assert!(strict_bp
+            .evaluate(&benign_open(20, 1_000, 1))
+            .is_throttled());
+        strict_bp.set_global_fill_pct(95);
+        assert!(strict_bp
+            .evaluate(&benign_open(21, 1_000, 1))
+            .is_throttled());
+
+        // Kernel BACKPRESSURE flag engages pacing even below global 70% watermark
+        let mut flag_bp = BackpressureController::new(BackpressureConfig {
+            watermark_pct: 70,
+            critical_watermark_pct: 90,
+            per_cgroup_burst_limit: 1,
+            window_ns: 100_000_000,
+            flood_alert_threshold: 10,
+        });
+        flag_bp.set_global_fill_pct(20);
+        let mut flagged = benign_open(30, 1_000, 1);
+        flagged.flags = CausalEdgeFlags::BACKPRESSURE.bits();
+        assert_eq!(flag_bp.evaluate(&flagged), BackpressureDecision::Accept);
+        assert!(flag_bp.evaluate(&flagged).is_throttled());
+
+        // Per-cgroup fill isolation & recovery when fill drops below watermark
+        let mut cg_bp = BackpressureController::new(BackpressureConfig {
+            watermark_pct: 70,
+            critical_watermark_pct: 90,
+            per_cgroup_burst_limit: 1,
+            window_ns: 100_000_000,
+            flood_alert_threshold: 10,
+        });
+        cg_bp.set_cgroup_fill_pct(99, 85);
+        assert_eq!(
+            cg_bp.evaluate(&benign_open(99, 5_000, 1)),
+            BackpressureDecision::Accept
+        );
+        assert!(cg_bp.evaluate(&benign_open(99, 5_001, 2)).is_throttled());
+        assert_eq!(cg_bp.metrics().throttled_cgroups, 1);
+        cg_bp.set_cgroup_fill_pct(99, 50);
+        assert_eq!(cg_bp.metrics().throttled_cgroups, 0);
+        assert_eq!(
+            cg_bp.evaluate(&benign_open(99, 5_002, 3)),
+            BackpressureDecision::Accept
+        );
     }
 }

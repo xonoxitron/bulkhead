@@ -420,6 +420,12 @@ impl DaemonConfig {
             if let Some(enabled) = shields.post_disclosure_bee_enabled {
                 self.bee_shields_enabled = enabled;
             }
+            if let Some(false) = shields.require_auth_cohort_shadow {
+                return Err(DaemonError::InvalidConfig(
+                    "shields.require_auth_cohort_shadow cannot be disabled (RT-6 non-negotiable invariant)"
+                        .to_owned(),
+                ));
+            }
             if let Some(ttl) = shields.max_ttl_days {
                 if ttl == 0 || ttl > bulkhead_protocol::BEE_MAX_TTL_DAYS {
                     return Err(DaemonError::InvalidConfig(format!(
@@ -467,6 +473,21 @@ impl DaemonConfig {
                 "node_spiffe_id must be non-empty".to_owned(),
             ));
         }
+        if self.default_target_spiffe_id.trim().is_empty() {
+            return Err(DaemonError::InvalidConfig(
+                "default_target_spiffe_id must be non-empty".to_owned(),
+            ));
+        }
+        if self.trigger_sock.as_os_str().is_empty() {
+            return Err(DaemonError::InvalidConfig(
+                "trigger_sock must be non-empty".to_owned(),
+            ));
+        }
+        if self.caplock_sock.as_os_str().is_empty() {
+            return Err(DaemonError::InvalidConfig(
+                "caplock_sock must be non-empty".to_owned(),
+            ));
+        }
         if !self.max_collateral_ratio.is_finite()
             || !(0.0..=1.0).contains(&self.max_collateral_ratio)
         {
@@ -490,6 +511,16 @@ impl DaemonConfig {
         if self.max_uds_connections == 0 {
             return Err(DaemonError::InvalidConfig(
                 "max_uds_connections must be >= 1".to_owned(),
+            ));
+        }
+        if self.uds_timeout_ms == 0 {
+            return Err(DaemonError::InvalidConfig(
+                "uds_timeout_ms must be >= 1".to_owned(),
+            ));
+        }
+        if self.uds_idle_timeout_secs == 0 {
+            return Err(DaemonError::InvalidConfig(
+                "uds_idle_timeout_secs must be >= 1".to_owned(),
             ));
         }
         Ok(())

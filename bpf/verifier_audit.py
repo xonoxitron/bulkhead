@@ -4,7 +4,7 @@
 BULKHEAD — Automated eBPF CO-RE Static Verifier & 64-Byte Wire ABI Auditor
 
 Audits all files under `bpf/` (`include/*.h` and `*.bpf.c`) for strict
-Linux 5.7+ BPF verifier invariants and exact wire_contracts_v1.md compliance:
+Linux 5.7+ BPF verifier invariants and exact BULKHEAD wire-protocol compliance:
   1. Exact 64-byte `struct causal_edge` layout, alignment, zero implicit padding,
      and `_Static_assert` coverage for `sizeof`, `_Alignof`, and every field offset.
   2. Zero unbounded loops (rejects `while`, non-zero `do..while`, backward `goto`,
@@ -17,7 +17,7 @@ Linux 5.7+ BPF verifier invariants and exact wire_contracts_v1.md compliance:
      pairing with zero leaked reservation paths.
   7. 512-byte BPF stack safety, 70% ringbuf watermark, and atomic `.bee` watchdog
      `<10ms` disable gate.
-  8. Host C (`gcc`/`cc`) live ABI & SipHash-2-4 golden vector test (wire_contracts_v1 §3.5).
+  8. Host C (`gcc`/`cc`) live ABI & SipHash-2-4 golden vector test (LineageTaint/v1).
   9. Live `clang -target bpf` CO-RE build, ELF/BTF, <4096 instruction cap & <=512B
      stack frame check (runs automatically whenever clang + libbpf headers exist).
 """
@@ -43,7 +43,7 @@ EXPECTED_BPF_FILES = [
     "bpfence_fsm.bpf.c",
 ]
 
-# Exact canonical wire_contracts_v1.md §3.4 64-byte `struct causal_edge` layout:
+# Exact canonical BULKHEAD 64-byte `struct causal_edge` layout:
 # (field_name, expected_offset, expected_size, expected_align)
 EXPECTED_CAUSAL_EDGE_FIELDS: List[Tuple[str, int, int, int]] = [
     ("ts_ns", 0, 8, 8),
@@ -273,7 +273,7 @@ def check_causal_edge_abi(report: AuditReport, common_src: str) -> None:
     if parsed_fields != EXPECTED_CAUSAL_EDGE_FIELDS:
         report.err(f"struct causal_edge fields mismatch:\n  got:      {parsed_fields}\n  expected: {EXPECTED_CAUSAL_EDGE_FIELDS}")
         return
-    report.ok("struct causal_edge layout matches wire_contracts_v1.md §3.4 (64B, align=8, 0B implicit padding, all 12 fields exact)")
+    report.ok("struct causal_edge layout matches BULKHEAD 64B ABI (64B, align=8, 0B implicit padding, all 12 fields exact)")
 
     # Verify _Static_assert for sizeof, _Alignof, and every field offset
     no_ws = re.sub(r"\s+", " ", clean)
@@ -608,7 +608,7 @@ int main(void) {
     __u8 ab[15] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
     assert(bulkhead_siphash24_15b(ab, k0, k1) == 0xa129ca6149be45e5ULL);
 
-    /* wire_contracts_v1.md §3.5 Golden Vector: 0194b8f27c417e200000000b0009b74b */
+    /* BULKHEAD LineageTaint/v1 Golden Vector: 0194b8f27c417e200000000b0009b74b */
     __u8 wc[15] = {
         0x01, 0x94, 0xb8, 0xf2, 0x7c, 0x41, 0x7e, 0x20,
         0x00, 0x00, 0x00, 0x0b,
@@ -650,7 +650,7 @@ int main(void) {
             return
         report.ok(
             "Host C `_Static_assert`s + SipHash-2-4 golden vectors "
-            "(Aumasson-Bernstein 0xa129ca6149be45e5 & wire_contracts_v1 §3.5 0xb74b) passed 100%"
+            "(Aumasson-Bernstein 0xa129ca6149be45e5 & LineageTaint/v1 0xb74b) passed 100%"
         )
 
 

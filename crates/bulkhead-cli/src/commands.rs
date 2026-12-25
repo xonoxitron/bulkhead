@@ -102,6 +102,7 @@ pub fn cmd_watch(opts: WatchOptions) -> Result<()> {
         cfg.ironforge_verifying_key =
             Some(load_verifying_key_from_arg_or_file(pk, "ironforge_pubkey")?);
     }
+    cfg.validate()?;
 
     let loaded_bundle = match (&cfg.bundle_path, &cfg.ironforge_verifying_key) {
         (Some(path), vk) => Some(load_build_trust_bundle_file(path, vk.as_ref())?),
@@ -706,6 +707,12 @@ struct MincutSimOutput {
 }
 
 pub fn cmd_mincut_sim(opts: MincutSimOptions) -> Result<()> {
+    if !opts.max_collateral.is_finite() || !(0.0..=1.0).contains(&opts.max_collateral) {
+        anyhow::bail!(
+            "--max-collateral must be finite in 0.0..=1.0, got {}",
+            opts.max_collateral
+        );
+    }
     let (scenario_name, graph, sources, sinks) = if let Some(ref graph_path) = opts.graph {
         let records: Vec<ReplayEdgeRecord> = load_replay_edges_file(graph_path)?;
         let g = build_graph_from_replay_records(&records, true)?;
@@ -908,6 +915,9 @@ struct ForensicsSnapOutput {
 }
 
 pub fn cmd_forensics_snap(opts: ForensicsSnapOptions) -> Result<()> {
+    if opts.node_spiffe_id.trim().is_empty() {
+        anyhow::bail!("--node-spiffe-id must be non-empty");
+    }
     let signing_key = match opts.sign_key {
         Some(ref key_arg) => load_signing_key_from_arg_or_file(key_arg, "sign_key")?,
         None => {
@@ -1275,6 +1285,11 @@ struct ShieldShadowTestOutput {
 }
 
 pub fn cmd_shield_shadow_test(opts: ShieldShadowTestOptions) -> Result<()> {
+    if opts.auth_samples == 0 {
+        anyhow::bail!("--auth-samples must be >= 1");
+    }
+    let min_auth_cohort_samples =
+        u32::try_from(opts.auth_samples).context("--auth-samples exceeds u32::MAX")?;
     let now_secs = now_unix_secs();
     let now_ms = now_unix_ms();
     let pub_sk = SigningKey::from_bytes(&[0x66; 32]);
@@ -1313,7 +1328,7 @@ pub fn cmd_shield_shadow_test(opts: ShieldShadowTestOptions) -> Result<()> {
             "Reject malformed TLS ClientHello extension len > 4096 on SSL_do_handshake".to_owned(),
         expected_deny_status_codes: vec![400, 403],
         shadow_gate_policy: BeeShadowPolicy {
-            min_auth_cohort_samples: opts.auth_samples as u32,
+            min_auth_cohort_samples,
             max_benign_divergence_pct: 0.0,
             max_cpu_overhead_pct: 5.0,
             watchdog_detach_ms: 10,
@@ -1580,6 +1595,7 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
         cfg.ironforge_verifying_key =
             Some(load_verifying_key_from_arg_or_file(pk, "ironforge_pubkey")?);
     }
+    cfg.validate()?;
     if let Some(ref nk) = opts.node_key {
         cfg.node_signing_key = load_signing_key_from_arg_or_file(nk, "node_key")?;
     }
@@ -1622,7 +1638,24 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sig_handle = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         let _ = shutdown_tx.send(true);
     });
 
@@ -1630,6 +1663,11 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
     sig_handle.abort();
 
     if let Some(ref out_path) = opts.observed_edges_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let ndjson = daemon.export_observed_edges_ndjson(false)?;
         fs::write(out_path, ndjson)?;
     }

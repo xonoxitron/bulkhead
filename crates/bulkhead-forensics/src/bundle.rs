@@ -137,6 +137,20 @@ pub fn verify_ocsf_finding_dsse(
             statement.predicate_type
         )));
     }
+    let expected_sha = statement.predicate.sha256_digest()?;
+    let expected_hex = expected_sha
+        .strip_prefix("sha256:")
+        .unwrap_or(&expected_sha);
+    let subject_matches = statement.subject.iter().any(|sub| {
+        sub.digest
+            .get("sha256")
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_hex))
+    });
+    if !subject_matches {
+        return Err(ForensicsError::IntegrityViolation(
+            "OCSF DSSE subject sha256 digest does not match predicate finding".to_owned(),
+        ));
+    }
     Ok(statement)
 }
 
@@ -524,7 +538,10 @@ impl ForensicBundleBuilder {
     ) -> Result<BuiltForensicBundle, ForensicsError> {
         let built = self.build_in_memory(signing_key)?;
 
-        let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = match output_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
         fs::create_dir_all(parent)
             .map_err(|e| ForensicsError::io_path(parent.display().to_string(), e))?;
 
@@ -567,7 +584,10 @@ impl ForensicBundleBuilder {
         let prepared = self.prepare_staged_bundle(signing_key)?;
         let tar_gz_bytes = encode_tar_gz(&prepared.staged_files, prepared.mtime_secs)?;
 
-        let parent = snapshot_dir.parent().unwrap_or_else(|| Path::new("."));
+        let parent = match snapshot_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
         fs::create_dir_all(parent)
             .map_err(|e| ForensicsError::io_path(parent.display().to_string(), e))?;
 
@@ -693,6 +713,7 @@ impl ForensicBundleBuilder {
             )?;
 
             if let Some(ref rootfs) = self.persistence_rootfs {
+                let canon_root = fs::canonicalize(rootfs).ok();
                 for (idx, finding) in report.findings.iter().enumerate() {
                     let Some(ref art) = finding.artifact else {
                         continue;
@@ -701,12 +722,23 @@ impl ForensicBundleBuilder {
                         continue;
                     }
                     let rel_trimmed = art.relative_path.trim_start_matches('/');
+                    if validate_archive_path(rel_trimmed).is_err() {
+                        continue;
+                    }
                     let full_path = rootfs.join(rel_trimmed);
                     let Ok(meta) = fs::symlink_metadata(&full_path) else {
                         continue;
                     };
                     if !meta.file_type().is_file() {
                         continue;
+                    }
+                    if let Some(ref cr) = canon_root {
+                        let Ok(canon_full) = fs::canonicalize(&full_path) else {
+                            continue;
+                        };
+                        if !canon_full.starts_with(cr) {
+                            continue;
+                        }
                     }
                     let Ok(file) = File::open(&full_path) else {
                         continue;
@@ -1010,14 +1042,29 @@ pub fn verify_forensic_snapshot_dir(
             .path()
             .strip_prefix(snapshot_dir)
             .map_err(|e| ForensicsError::IntegrityViolation(e.to_string()))?;
-        let rel_str = rel
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect::<Vec<_>>()
-            .join("/");
+        let mut segments = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_str().ok_or_else(|| {
+                        ForensicsError::UnsafeArchivePath("<non-utf8 path>".to_owned())
+                    })?;
+                    segments.push(s);
+                }
+                _ => {
+                    return Err(ForensicsError::UnsafeArchivePath(rel.display().to_string()));
+                }
+            }
+        }
+        let rel_str = segments.join("/");
         validate_archive_path(&rel_str)?;
 
-        let bytes = fs::read(entry.path())
+        let rem = DEFAULT_MAX_VERIFY_DECOMPRESSED_BYTES.saturating_sub(total_bytes);
+        let file = File::open(entry.path())
+            .map_err(|e| ForensicsError::io_path(entry.path().display().to_string(), e))?;
+        let mut bytes = Vec::new();
+        file.take(rem.saturating_add(1))
+            .read_to_end(&mut bytes)
             .map_err(|e| ForensicsError::io_path(entry.path().display().to_string(), e))?;
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         if total_bytes > DEFAULT_MAX_VERIFY_DECOMPRESSED_BYTES {
@@ -1137,6 +1184,12 @@ fn verify_entry_map(
         return Err(ForensicsError::IntegrityViolation(format!(
             "manifest bundle_id `{}` != eu_cra_bundle bundle_id `{}`",
             manifest.bundle_id, eu_cra_bundle.bundle_id
+        )));
+    }
+    if eu_cra_bundle.node_spiffe_id != manifest.node_spiffe_id {
+        return Err(ForensicsError::IntegrityViolation(format!(
+            "manifest node_spiffe_id `{}` != eu_cra_bundle node_spiffe_id `{}`",
+            manifest.node_spiffe_id, eu_cra_bundle.node_spiffe_id
         )));
     }
     if eu_cra_bundle.within_24h_sla != manifest.within_24h_sla {
@@ -1333,6 +1386,8 @@ fn read_tar_gz_bounded(
             .to_owned();
 
         if entry_type == EntryType::Directory {
+            let trimmed_dir = raw_path.strip_suffix('/').unwrap_or(&raw_path);
+            validate_archive_path(trimmed_dir)?;
             continue;
         }
         if entry_type != EntryType::Regular {
@@ -1367,7 +1422,13 @@ fn read_tar_gz_bounded(
 
 /// Strictly validate an archive-relative path against traversal, absolute roots, NUL bytes, or empty segments.
 pub fn validate_archive_path(path: &str) -> Result<(), ForensicsError> {
-    if path.is_empty() || path.contains('\0') || path.starts_with('/') || path.contains('\\') {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains("//")
+    {
         return Err(ForensicsError::UnsafeArchivePath(path.to_owned()));
     }
     let p = Path::new(path);

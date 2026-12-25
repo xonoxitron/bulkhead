@@ -44,9 +44,10 @@ bpf/%.bpf.o: bpf/%.bpf.c
 bpf-verify: bpf
 	@for obj in $(BPF_OBJS); do \
 		echo "Verifying $$obj..."; \
-		llvm-readelf -h "$$obj" | grep -q "Linux BPF"; \
+		llvm-readelf -h "$$obj" | grep -qE "Linux BPF|EM_BPF"; \
 		llvm-readelf -S "$$obj" | grep -q "\.BTF"; \
 	done
+	python3 bpf/verifier_audit.py
 
 ## Build multi-stage container image (compiles bpf/*.bpf.o + Rust daemon)
 docker:

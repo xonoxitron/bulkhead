@@ -219,8 +219,14 @@ pub struct WatchdogDetachEvent {
 }
 
 impl WatchdogDetachEvent {
-    /// Strictly verify the Ed25519 signature over `WATCHDOG_DETACH_DOMAIN_SEP || JCS(without "sig")`.
+    /// Strictly verify the schema and Ed25519 signature over `WATCHDOG_DETACH_DOMAIN_SEP || JCS(without "sig")`.
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), KevError> {
+        if self.schema != WATCHDOG_DETACH_SCHEMA_V1 {
+            return Err(KevError::WatchdogConfig(format!(
+                "invalid detach event schema `{}` (expected `{WATCHDOG_DETACH_SCHEMA_V1}`)",
+                self.schema
+            )));
+        }
         verify_domain_jcs(
             WATCHDOG_DETACH_DOMAIN_SEP,
             self,
@@ -385,6 +391,9 @@ impl AuthCohortWatchdog {
         // Authenticated benign non-denied observation -> evaluate rolling health window.
         let is_server_error = obs.status_code >= 500;
         let mut guard = self.state.lock();
+        if self.is_disabled() {
+            return Ok(WatchdogVerdict::AlreadyDetached);
+        }
 
         if guard.auth_samples.len() == self.config.window_size {
             if let Some(evicted) = guard.auth_samples.pop_front() {
@@ -406,7 +415,7 @@ impl AuthCohortWatchdog {
             return Ok(WatchdogVerdict::Armed);
         }
 
-        let error_rate_pct = (guard.auth_error_count as f64 / sample_count as f64) * 100.0;
+        let error_rate_pct = (guard.auth_error_count as f64 * 100.0) / sample_count as f64;
         let p99_latency_us = compute_p99_latency_us(&guard.auth_samples);
 
         let trip_reason = if error_rate_pct > self.config.max_auth_error_rate_pct {
@@ -453,7 +462,16 @@ impl AuthCohortWatchdog {
             return Ok(None);
         }
         let last = self.last_heartbeat_ns.load(Ordering::Acquire);
-        if now_ns <= last || (now_ns - last) <= self.config.max_heartbeat_stale_ns {
+        if now_ns.saturating_sub(last) <= self.config.max_heartbeat_stale_ns {
+            return Ok(None);
+        }
+
+        let mut guard = self.state.lock();
+        if self.is_disabled() {
+            return Ok(None);
+        }
+        let last = self.last_heartbeat_ns.load(Ordering::Acquire);
+        if now_ns.saturating_sub(last) <= self.config.max_heartbeat_stale_ns {
             return Ok(None);
         }
 
@@ -462,12 +480,11 @@ impl AuthCohortWatchdog {
         self.active_shield_cnt.store(0, Ordering::Release);
         let detach_latency_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        let mut guard = self.state.lock();
         let sample_count = guard.auth_samples.len();
         let error_rate_pct = if sample_count == 0 {
             0.0
         } else {
-            (guard.auth_error_count as f64 / sample_count as f64) * 100.0
+            (guard.auth_error_count as f64 * 100.0) / sample_count as f64
         };
         let p99_latency_us = compute_p99_latency_us(&guard.auth_samples);
 
@@ -485,22 +502,32 @@ impl AuthCohortWatchdog {
     }
 
     /// Trigger an immediate operator emergency detach and emit a signed audit event.
+    ///
+    /// Repeated calls while already detached are idempotent: the watchdog remains disabled
+    /// with `active_shield_cnt == 0` and returns the most recent signed detach event without
+    /// appending duplicate entries to the audit history.
     pub fn emergency_detach(
         &self,
         now_ms: u64,
         signing_key: &SigningKey,
     ) -> Result<WatchdogDetachEvent, KevError> {
+        let mut guard = self.state.lock();
         let t0 = Instant::now();
-        self.disabled.store(true, Ordering::Release);
+        let was_disabled = self.disabled.swap(true, Ordering::AcqRel);
         self.active_shield_cnt.store(0, Ordering::Release);
         let detach_latency_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        let mut guard = self.state.lock();
+        if was_disabled {
+            if let Some(existing) = guard.detach_history.last() {
+                return Ok(existing.clone());
+            }
+        }
+
         let sample_count = guard.auth_samples.len();
         let error_rate_pct = if sample_count == 0 {
             0.0
         } else {
-            (guard.auth_error_count as f64 / sample_count as f64) * 100.0
+            (guard.auth_error_count as f64 * 100.0) / sample_count as f64
         };
         let p99_latency_us = compute_p99_latency_us(&guard.auth_samples);
 
@@ -538,7 +565,7 @@ impl AuthCohortWatchdog {
         let auth_error_rate_pct = if sample_count == 0 {
             0.0
         } else {
-            (guard.auth_error_count as f64 / sample_count as f64) * 100.0
+            (guard.auth_error_count as f64 * 100.0) / sample_count as f64
         };
         let auth_p99_latency_us = compute_p99_latency_us(&guard.auth_samples);
 

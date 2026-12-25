@@ -13,7 +13,7 @@ use crate::jcs::{
     is_lowercase_hex_len, is_valid_sha256_digest, sign_domain_jcs, verify_domain_jcs,
 };
 
-// === Unix Domain Socket Paths & Env Overrides (`wire_contracts_v1.md` §4.1) ===
+// === Unix Domain Socket Paths & Env Overrides (`BULKHEAD` ↔ `CAPLOCK` control plane) ===
 
 /// Default production Unix socket for `BULKHEAD` → `CAPLOCK` `KillSignal/v1`.
 pub const DEFAULT_CAPLOCK_CONTROL_SOCK: &str = "/run/caplock/control.sock";
@@ -98,7 +98,7 @@ impl UdsAck {
     }
 }
 
-/// Bounded 64 KiB NDJSON codec for `AF_UNIX` `SOCK_STREAM` bridges (`wire_contracts_v1.md` §4.1).
+/// Bounded 64 KiB NDJSON codec for `AF_UNIX` `SOCK_STREAM` bridges (`BULKHEAD` ↔ `CAPLOCK`).
 pub struct NdjsonCodec;
 
 impl NdjsonCodec {
@@ -563,7 +563,7 @@ impl TryFrom<u8> for EpochRevocationReason {
     }
 }
 
-/// Exact 92-byte big-endian `EpochRevocationFrame/v1` binary gossip frame (`wire_contracts_v1.md` §4.4).
+/// Exact 92-byte big-endian `EpochRevocationFrame/v1` binary gossip frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochRevocationFrameV1 {
     /// 4-bit version nibble (must be `1`).
@@ -732,15 +732,357 @@ impl EpochRevocationFrameV1 {
     }
 
     /// Returns `true` if `candidate_epoch` falls under this frame's `epoch_prefix / prefix_bit_len`.
+    /// Returns `false` if `prefix_bit_len` is outside the valid `1..=64` range.
     #[must_use]
     pub const fn matches_epoch_prefix(&self, candidate_epoch: u64) -> bool {
-        if self.prefix_bit_len == 0 {
+        if self.prefix_bit_len == 0 || self.prefix_bit_len > 64 {
             return false;
         }
-        if self.prefix_bit_len >= 64 {
+        if self.prefix_bit_len == 64 {
             return candidate_epoch == self.epoch_prefix;
         }
         let shift = 64 - self.prefix_bit_len;
         (candidate_epoch >> shift) == (self.epoch_prefix >> shift)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    use super::*;
+    use crate::jcs::tests::{
+        identity_forged_sig_bytes, malleable_sig_add_l, small_order_identity_vk,
+    };
+    use crate::jcs::{decode_ed25519_sig_str, ED25519_SIG_PREFIX};
+
+    fn make_exact_size_ack(total_wire_bytes: usize) -> UdsAck {
+        let base = UdsAck::ok("", 0);
+        let base_len = NdjsonCodec::encode_frame(&base).expect("base").len();
+        let pad_len = total_wire_bytes - base_len;
+        UdsAck::ok("x".repeat(pad_len), 0)
+    }
+
+    #[test]
+    fn ndjson_exact_64kib_boundary_and_malformed_frames() {
+        // Exact 65536 bytes (including trailing '\n') succeeds across all codec methods
+        let exact_msg = make_exact_size_ack(MAX_UDS_FRAME_BYTES);
+        let encoded = NdjsonCodec::encode_frame(&exact_msg).expect("exact 64KiB encode");
+        assert_eq!(encoded.len(), MAX_UDS_FRAME_BYTES);
+        let decoded_direct: UdsAck =
+            NdjsonCodec::decode_frame(&encoded).expect("exact 64KiB decode");
+        assert_eq!(decoded_direct, exact_msg);
+
+        let mut wire = Vec::new();
+        let written = NdjsonCodec::write_frame(&mut wire, &exact_msg).expect("write exact 64KiB");
+        assert_eq!(written, MAX_UDS_FRAME_BYTES);
+        let mut cursor = Cursor::new(wire);
+        let read_back: UdsAck = NdjsonCodec::read_frame_bounded(&mut cursor)
+            .expect("read exact 64KiB")
+            .expect("some");
+        assert_eq!(read_back, exact_msg);
+        assert_eq!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut cursor).expect("eof"),
+            None
+        );
+
+        // Exact 65537 bytes (64 KiB + 1 B) rejected across encode, decode, write, read
+        let over_msg = make_exact_size_ack(MAX_UDS_FRAME_BYTES + 1);
+        assert!(matches!(
+            NdjsonCodec::encode_frame(&over_msg),
+            Err(ProtocolError::FrameTooLarge {
+                max: 65_536,
+                actual: 65_537
+            })
+        ));
+        let mut raw_over = serde_json::to_vec(&over_msg).expect("json");
+        raw_over.push(b'\n');
+        assert_eq!(raw_over.len(), MAX_UDS_FRAME_BYTES + 1);
+        assert!(matches!(
+            NdjsonCodec::decode_frame::<UdsAck>(&raw_over),
+            Err(ProtocolError::FrameTooLarge {
+                max: 65_536,
+                actual: 65_537
+            })
+        ));
+        let mut over_cursor = Cursor::new(raw_over);
+        assert!(matches!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut over_cursor),
+            Err(ProtocolError::FrameTooLarge {
+                max: 65_536,
+                actual: 65_537
+            })
+        ));
+
+        // Empty line, CRLF, embedded newline, missing trailing newline, trailing garbage, bad JSON
+        let mut empty_line = Cursor::new(b"\n".to_vec());
+        assert!(matches!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut empty_line),
+            Err(ProtocolError::InvalidNdjsonFraming)
+        ));
+        let mut crlf =
+            Cursor::new(b"{\"status\":\"ok\",\"ack_id\":\"1\",\"latency_us\":0}\r\n".to_vec());
+        assert!(matches!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut crlf),
+            Err(ProtocolError::InvalidNdjsonFraming)
+        ));
+        assert!(matches!(
+            NdjsonCodec::decode_frame::<UdsAck>(b"{\"a\":1}\n{\"b\":2}\n"),
+            Err(ProtocolError::InvalidNdjsonFraming)
+        ));
+        let mut no_nl =
+            Cursor::new(b"{\"status\":\"ok\",\"ack_id\":\"1\",\"latency_us\":0}".to_vec());
+        assert!(matches!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut no_nl),
+            Err(ProtocolError::InvalidNdjsonFraming)
+        ));
+        let mut trailing_garbage = Cursor::new(
+            b"{\"status\":\"ok\",\"ack_id\":\"1\",\"latency_us\":0} garbage\n".to_vec(),
+        );
+        assert!(matches!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut trailing_garbage),
+            Err(ProtocolError::Json(_))
+        ));
+        let mut invalid_json = Cursor::new(b"{not-valid-json\n".to_vec());
+        assert!(matches!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut invalid_json),
+            Err(ProtocolError::Json(_))
+        ));
+
+        // Multi-frame stream with string containing embedded newline (escaped as \\n in JSON)
+        let msg1 = UdsAck::ok("line1\nline2", 12);
+        let msg2 = UdsAck::error("id-2", "INVALID_SIG", 34);
+        let mut stream = Vec::new();
+        NdjsonCodec::write_frame(&mut stream, &msg1).expect("w1");
+        NdjsonCodec::write_frame(&mut stream, &msg2).expect("w2");
+        let mut sc = Cursor::new(stream);
+        assert_eq!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut sc).expect("r1"),
+            Some(msg1)
+        );
+        assert_eq!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut sc).expect("r2"),
+            Some(msg2)
+        );
+        assert_eq!(
+            NdjsonCodec::read_frame_bounded::<_, UdsAck>(&mut sc).expect("r3"),
+            None
+        );
+    }
+
+    #[test]
+    fn killsignal_and_containment_trigger_timestamps_hex_and_malleability() {
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let vk = sk.verifying_key();
+        let sha = format!("sha256:{}", "a".repeat(64));
+
+        // Timestamp extremes: 0 and u64::MAX with exact skew boundaries
+        for ts in [0u64, u64::MAX] {
+            let ks = KillSignalV1::new_signed(
+                "spiffe://node",
+                "0123456789abcdef",
+                "spiffe://agent",
+                "cut-1",
+                KillTriggerReason::BackpressureFlood,
+                &sha,
+                ts,
+                &sk,
+            )
+            .expect("sign ks");
+            assert_eq!(ks.epoch_prefix_u64().expect("u64"), 0x0123_4567_89ab_cdef);
+            ks.verify(&vk, Some(ts), 0).expect("exact 0 skew ok");
+            ks.verify(&vk, Some(ts ^ u64::MAX), u64::MAX)
+                .expect("u64::MAX skew ok");
+            let neighbor = if ts == 0 { 1 } else { ts - 1 };
+            assert!(matches!(
+                ks.verify(&vk, Some(neighbor), 0),
+                Err(ProtocolError::StaleTimestamp { .. })
+            ));
+        }
+
+        // Exact skew boundary on both past and future drift
+        let ks = KillSignalV1::new_signed(
+            "spiffe://node",
+            "0194b8f27c417e20",
+            "spiffe://agent",
+            "cut-2",
+            KillTriggerReason::AirlockMincut,
+            &sha,
+            100_000,
+            &sk,
+        )
+        .expect("sign");
+        ks.verify(&vk, Some(130_000), 30_000).expect("exact +30s");
+        ks.verify(&vk, Some(70_000), 30_000).expect("exact -30s");
+        assert!(matches!(
+            ks.verify(&vk, Some(130_001), 30_000),
+            Err(ProtocolError::StaleTimestamp { .. })
+        ));
+        assert!(matches!(
+            ks.verify(&vk, Some(69_999), 30_000),
+            Err(ProtocolError::StaleTimestamp { .. })
+        ));
+
+        // Field validation failures: uppercase/short/odd epoch_prefix, bad sha256, empty cut_id
+        for bad_ep in ["0194B8F27C417E20", "0194b8f27c417e2", "0194b8f27c417e200"] {
+            let mut bad = ks.clone();
+            bad.epoch_prefix = bad_ep.to_owned();
+            assert!(bad.validate_fields().is_err());
+            assert!(bad.epoch_prefix_u64().is_err());
+        }
+        let mut bad_sha = ks.clone();
+        bad_sha.ocsf_sha256 = format!("sha256:{}", "A".repeat(64));
+        assert!(bad_sha.validate_fields().is_err());
+        let mut empty_cut = ks.clone();
+        empty_cut.causal_cut_id.clear();
+        assert!(empty_cut.validate_fields().is_err());
+
+        // Malleable (S + L) and small-order public key rejected on KillSignalV1 & ContainmentTriggerV1
+        let raw_sig = decode_ed25519_sig_str(&ks.sig).expect("decode").to_bytes();
+        let mut mall_ks = ks.clone();
+        mall_ks.sig = format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(malleable_sig_add_l(raw_sig))
+        );
+        assert!(matches!(
+            mall_ks.verify(&vk, None, 0),
+            Err(ProtocolError::InvalidSignature)
+        ));
+        let mut forged_ks = ks;
+        forged_ks.sig = format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(identity_forged_sig_bytes())
+        );
+        assert!(matches!(
+            forged_ks.verify(&small_order_identity_vk(), None, 0),
+            Err(ProtocolError::InvalidSignature)
+        ));
+
+        let ct = ContainmentTriggerV1::new_signed(
+            "spiffe://proxy",
+            "0194b8f27c417e20",
+            "spiffe://agent",
+            u64::MAX,
+            ContainmentTriggerReason::TaintViolation,
+            &sha,
+            u64::MAX,
+            &sk,
+        )
+        .expect("sign ct");
+        let ct_raw = decode_ed25519_sig_str(&ct.sig).expect("decode").to_bytes();
+        let mut mall_ct = ct.clone();
+        mall_ct.sig = format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(malleable_sig_add_l(ct_raw))
+        );
+        assert!(matches!(
+            mall_ct.verify(&vk, None, 0),
+            Err(ProtocolError::InvalidSignature)
+        ));
+        let mut forged_ct = ct;
+        forged_ct.sig = format!(
+            "{ED25519_SIG_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(identity_forged_sig_bytes())
+        );
+        assert!(matches!(
+            forged_ct.verify(&small_order_identity_vk(), None, 0),
+            Err(ProtocolError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn epoch_revocation_frame_extremes_discriminants_and_malleability() {
+        let sk = SigningKey::from_bytes(&[0x55; 32]);
+        let vk = sk.verifying_key();
+
+        // Prefix bit lengths 1 and 64 + timestamp 0 and u64::MAX
+        let f1 = EpochRevocationFrameV1::new_signed(
+            EpochRevocationCommand::RevokeTenant,
+            EpochRevocationReason::ManualOperator,
+            u16::MAX,
+            u32::MAX,
+            0x8000_0000_0000_0000,
+            1,
+            0xFF,
+            u64::MAX,
+            &sk,
+        )
+        .expect("sign 1-bit prefix");
+        let raw1 = f1.encode();
+        let dec1 = EpochRevocationFrameV1::decode_and_verify(&raw1, &vk).expect("verify");
+        assert_eq!(dec1, f1);
+        assert!(dec1.matches_epoch_prefix(0xFFFF_FFFF_FFFF_FFFF));
+        assert!(dec1.matches_epoch_prefix(0x8000_0000_0000_0000));
+        assert!(!dec1.matches_epoch_prefix(0x7FFF_FFFF_FFFF_FFFF));
+
+        // Invalid prefix_bit_len (0, 65, 255) rejected on creation & returns false in matches_epoch_prefix
+        for bad_bits in [0u8, 65, 255] {
+            assert!(EpochRevocationFrameV1::new_signed(
+                EpochRevocationCommand::RevokePrefix,
+                EpochRevocationReason::AirlockMincut,
+                1,
+                1,
+                0xAAAA_BBBB_CCCC_DDDD,
+                bad_bits,
+                0,
+                0,
+                &sk,
+            )
+            .is_err());
+            let mut manual = f1;
+            manual.prefix_bit_len = bad_bits;
+            assert!(!manual.matches_epoch_prefix(manual.epoch_prefix));
+        }
+
+        // Oversize (93B) and empty (0B) frames rejected
+        assert!(matches!(
+            EpochRevocationFrameV1::decode_and_verify(&[], &vk),
+            Err(ProtocolError::InvalidFrameLength {
+                expected: 92,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            EpochRevocationFrameV1::decode_and_verify(&[0u8; 93], &vk),
+            Err(ProtocolError::InvalidFrameLength {
+                expected: 92,
+                actual: 93
+            })
+        ));
+
+        // Invalid version, cmd, reason_code, reserved bytes rejected
+        let mut bad_ver = raw1;
+        bad_ver[0] = (2 << 4) | 1;
+        assert!(EpochRevocationFrameV1::decode_and_verify(&bad_ver, &vk).is_err());
+        let mut bad_cmd = raw1;
+        bad_cmd[0] = (1 << 4) | 4;
+        assert!(EpochRevocationFrameV1::decode_and_verify(&bad_cmd, &vk).is_err());
+        let mut bad_reason = raw1;
+        bad_reason[1] = 8;
+        assert!(EpochRevocationFrameV1::decode_and_verify(&bad_reason, &vk).is_err());
+        let mut bad_reserved = raw1;
+        bad_reserved[19] = 1;
+        assert!(EpochRevocationFrameV1::decode_and_verify(&bad_reserved, &vk).is_err());
+
+        // Malleable signature (S + L) rejected
+        let mut mall_raw = raw1;
+        let mut orig_sig = [0u8; 64];
+        orig_sig.copy_from_slice(&raw1[28..92]);
+        mall_raw[28..92].copy_from_slice(&malleable_sig_add_l(orig_sig));
+        assert!(matches!(
+            EpochRevocationFrameV1::decode_and_verify(&mall_raw, &vk),
+            Err(ProtocolError::InvalidSignature)
+        ));
+
+        // Small-order public key with forged (R = identity, S = 0) rejected
+        let mut forged_raw = raw1;
+        forged_raw[28..92].copy_from_slice(&identity_forged_sig_bytes());
+        assert!(matches!(
+            EpochRevocationFrameV1::decode_and_verify(&forged_raw, &small_order_identity_vk()),
+            Err(ProtocolError::InvalidSignature)
+        ));
     }
 }

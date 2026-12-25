@@ -3,7 +3,7 @@
 //! Producer → Consumer: `IRONFORGE` (`ironforge-protocol`) → `BULKHEAD` (`bulkhead-protocol`,
 //! `bulkhead-graph`, `bulkhead-mincut`, `bulkhead-kev`, `bulkhead-daemon`).
 //!
-//! Obeys `wire_contracts_v1.md` §2 byte-for-byte:
+//! Obeys the `BuildTrustBundle/v1` DSSE v1.0 wire specification byte-for-byte:
 //! - RFC 8785 JCS canonicalized `BuildTrustBundleStatement`
 //! - Standard padded Base64 (RFC 4648 §4) for DSSE `payload` and `signatures[].sig`
 //! - Exact DSSE v1.0 PAE: `"DSSEv1 " + len(type) + " " + type + " " + len(payload) + " " + payload`
@@ -251,7 +251,7 @@ pub fn compute_mcp_root(
     Ok(blake3_digest_str(jcs.as_bytes()))
 }
 
-/// Compute deterministic `agent_checksum` (`IRONFORGE` → `CAPLOCK`) per `wire_contracts_v1.md` §2.2.
+/// Compute deterministic `agent_checksum` (`IRONFORGE` → `CAPLOCK`) per `BuildTrustBundle/v1`.
 pub fn compute_agent_checksum(
     statement: &BuildTrustBundleStatement,
     model_id_digest: &str,
@@ -340,16 +340,33 @@ pub fn verify_dsse_envelope(
     let raw_payload = STANDARD.decode(&envelope.payload)?;
     let pae = dsse_pae(&envelope.payload_type, &raw_payload);
 
-    let mut matched_known_key = false;
+    let mut tried_valid_sig_format = false;
+    let mut first_decode_err: Option<ProtocolError> = None;
     for entry in &envelope.signatures {
         let Some(vk) = trusted_keys.get(&entry.keyid) else {
             continue;
         };
-        matched_known_key = true;
-        let sig_bytes = STANDARD.decode(&entry.sig)?;
-        let raw_sig: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-            ProtocolError::MalformedSignature("DSSE Ed25519 signature must be 64 bytes".to_owned())
-        })?;
+        let sig_bytes = match STANDARD.decode(&entry.sig) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if first_decode_err.is_none() {
+                    first_decode_err = Some(ProtocolError::Base64(err));
+                }
+                continue;
+            }
+        };
+        let raw_sig: [u8; 64] = match sig_bytes.try_into() {
+            Ok(raw) => raw,
+            Err(_) => {
+                if first_decode_err.is_none() {
+                    first_decode_err = Some(ProtocolError::MalformedSignature(
+                        "DSSE Ed25519 signature must be 64 bytes".to_owned(),
+                    ));
+                }
+                continue;
+            }
+        };
+        tried_valid_sig_format = true;
         let sig = Signature::from_bytes(&raw_sig);
         if vk.verify_strict(&pae, &sig).is_ok() {
             return Ok(VerifiedDssePayload {
@@ -360,8 +377,10 @@ pub fn verify_dsse_envelope(
         }
     }
 
-    if matched_known_key {
+    if tried_valid_sig_format {
         Err(ProtocolError::InvalidSignature)
+    } else if let Some(err) = first_decode_err {
+        Err(err)
     } else {
         Err(ProtocolError::UntrustedKey)
     }
@@ -411,4 +430,197 @@ pub fn verify_build_trust_bundle_with_key(
     let mut keys = BTreeMap::new();
     keys.insert(ed25519_keyid(verifying_key), *verifying_key);
     verify_build_trust_bundle(envelope, &keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jcs::tests::{
+        identity_forged_sig_bytes, malleable_sig_add_l, small_order_identity_vk,
+    };
+
+    fn minimal_statement() -> BuildTrustBundleStatement {
+        let mut digest = BTreeMap::new();
+        digest.insert("sha256".to_owned(), "a".repeat(64));
+        BuildTrustBundleStatement {
+            statement_type: IN_TOTO_STATEMENT_V1.to_owned(),
+            predicate_type: BUILD_TRUST_BUNDLE_PREDICATE_V1.to_owned(),
+            subject: vec![Subject {
+                name: "oci://registry.acme/app:v1".to_owned(),
+                digest,
+            }],
+            predicate: BuildTrustBundlePredicate {
+                cognitive_slsa: CognitiveSlsa {
+                    plane_a_diff_digest: format!("blake3:{}", "1".repeat(64)),
+                    context_lock_root: format!("blake3:{}", "2".repeat(64)),
+                    tr39_prompt_digest: format!("blake3:{}", "3".repeat(64)),
+                    pkggate_lock_digest: format!("blake3:{}", "4".repeat(64)),
+                    allowed_model_digests: vec!["model@sha256:00".to_owned()],
+                    plane_b_builder_id: "https://ironforge.dev/runner".to_owned(),
+                },
+                caplock_handoff: CaplockHandoff {
+                    pinned_mcp_manifests: BTreeMap::new(),
+                    tier0_ebdp_sinks: vec![],
+                    intentseal_refs: vec![],
+                },
+                bulkhead_handoff: BulkheadHandoff {
+                    elf_build_ids: vec![],
+                    shared_daemon_profile: SharedDaemonProfile {
+                        is_multitenant: false,
+                        immutable_pools: vec![],
+                    },
+                    expected_service_edges: vec![],
+                    kev_symbol_map: vec![],
+                    symbol_digest_map_oci: None,
+                },
+                proof_lock: None,
+                eu_cra_2027_dossier: EuCra2027Dossier {
+                    regulation: "EU-2024-2847".to_owned(),
+                    sbom_ref: "cyclonedx://00".to_owned(),
+                    aibom_ref: "spdx://00".to_owned(),
+                    continuous_boundary_delta: "MONOTONIC".to_owned(),
+                    rekor_uuid: "00".to_owned(),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn dsse_ed25519_malleability_small_order_and_signature_length_checks() {
+        let sk = SigningKey::from_bytes(&[0x33; 32]);
+        let vk = sk.verifying_key();
+        let stmt = minimal_statement();
+        let env = sign_build_trust_bundle(&stmt, &sk).expect("sign");
+
+        // Malleable signature (S' = S + L >= L) rejected by verify_strict
+        let sig_bytes: [u8; 64] = STANDARD
+            .decode(&env.signatures[0].sig)
+            .expect("b64")
+            .try_into()
+            .expect("64 bytes");
+        let mut malleable_env = env.clone();
+        malleable_env.signatures[0].sig = STANDARD.encode(malleable_sig_add_l(sig_bytes));
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&malleable_env, &vk),
+            Err(ProtocolError::InvalidSignature)
+        ));
+
+        // Small-order public key with forged (R = identity, S = 0) rejected
+        let small_vk = small_order_identity_vk();
+        let mut forged_env = env.clone();
+        forged_env.signatures[0].keyid = ed25519_keyid(&small_vk);
+        forged_env.signatures[0].sig = STANDARD.encode(identity_forged_sig_bytes());
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&forged_env, &small_vk),
+            Err(ProtocolError::InvalidSignature)
+        ));
+
+        // Wrong signature lengths (63B, 65B) rejected with MalformedSignature
+        for bad_len in [0usize, 63, 65] {
+            let mut bad_len_env = env.clone();
+            bad_len_env.signatures[0].sig = STANDARD.encode(vec![0u8; bad_len]);
+            assert!(matches!(
+                verify_build_trust_bundle_with_key(&bad_len_env, &vk),
+                Err(ProtocolError::MalformedSignature(_))
+            ));
+        }
+
+        // Unpadded base64 rejected
+        let mut unpadded_env = env.clone();
+        unpadded_env.signatures[0].sig = unpadded_env.signatures[0]
+            .sig
+            .trim_end_matches('=')
+            .to_owned();
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&unpadded_env, &vk),
+            Err(ProtocolError::Base64(_))
+        ));
+
+        // Empty signatures -> UntrustedKey; wrong payload_type -> SchemaMismatch
+        let mut no_sigs = env.clone();
+        no_sigs.signatures.clear();
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&no_sigs, &vk),
+            Err(ProtocolError::UntrustedKey)
+        ));
+        let mut wrong_pt = env;
+        wrong_pt.payload_type = "application/json".to_owned();
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&wrong_pt, &vk),
+            Err(ProtocolError::SchemaMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn dsse_multi_signature_key_rotation_and_statement_structural_errors() {
+        let sk1 = SigningKey::from_bytes(&[0x11; 32]);
+        let sk2 = SigningKey::from_bytes(&[0x22; 32]);
+        let vk1 = sk1.verifying_key();
+        let vk2 = sk2.verifying_key();
+
+        let stmt = minimal_statement();
+        let env2 = sign_build_trust_bundle(&stmt, &sk2).expect("sign with sk2");
+
+        // Multi-key envelope: first signature matches trusted vk1 but is malformed/corrupt;
+        // second signature matches trusted vk2 and is valid -> MUST succeed via vk2!
+        let mut multi_env = env2.clone();
+        multi_env.signatures.insert(
+            0,
+            DsseSignature {
+                keyid: ed25519_keyid(&vk1),
+                sig: "!!!not-base64!!!".to_owned(),
+            },
+        );
+        let mut trusted = BTreeMap::new();
+        trusted.insert(ed25519_keyid(&vk1), vk1);
+        trusted.insert(ed25519_keyid(&vk2), vk2);
+
+        let verified = verify_build_trust_bundle(&multi_env, &trusted).expect("fallback to vk2");
+        assert_eq!(verified.verified_keyid, ed25519_keyid(&vk2));
+
+        // Structural validation failures on signed payloads
+        let mut bad_stmt_type = minimal_statement();
+        bad_stmt_type.statement_type = "https://example.com/wrong".to_owned();
+        let env_bad_type = sign_build_trust_bundle(&bad_stmt_type, &sk1).expect("sign");
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&env_bad_type, &vk1),
+            Err(ProtocolError::SchemaMismatch { .. })
+        ));
+
+        let mut bad_pred_type = minimal_statement();
+        bad_pred_type.predicate_type = "https://example.com/wrong-pred".to_owned();
+        let env_bad_pred = sign_build_trust_bundle(&bad_pred_type, &sk1).expect("sign");
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&env_bad_pred, &vk1),
+            Err(ProtocolError::SchemaMismatch { .. })
+        ));
+
+        let mut empty_subj = minimal_statement();
+        empty_subj.subject.clear();
+        let env_no_subj = sign_build_trust_bundle(&empty_subj, &sk1).expect("sign");
+        assert!(matches!(
+            verify_build_trust_bundle_with_key(&env_no_subj, &vk1),
+            Err(ProtocolError::InvalidField {
+                field: "subject",
+                ..
+            })
+        ));
+        assert!(matches!(
+            compute_agent_checksum(&empty_subj, "model"),
+            Err(ProtocolError::InvalidField {
+                field: "subject",
+                ..
+            })
+        ));
+
+        let mut no_sha = minimal_statement();
+        no_sha.subject[0].digest.clear();
+        assert!(matches!(
+            compute_agent_checksum(&no_sha, "model"),
+            Err(ProtocolError::InvalidField {
+                field: "subject[0].digest.sha256",
+                ..
+            })
+        ));
+    }
 }

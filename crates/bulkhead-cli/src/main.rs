@@ -591,4 +591,86 @@ mod tests {
         })
         .expect("ram-kev --catalog fixture");
     }
+
+    #[test]
+    fn cli_theme_utf8_and_error_paths_handle_corner_cases_without_panicking() {
+        // Multi-byte UTF-8 >28 bytes must NEVER panic in short_digest!
+        let unicode = "blake3:⚓🔥🚀🔒🛡️⚓🔥🚀🔒🛡️⚓🔥🚀🔒🛡️⚓🔥🚀🔒🛡️";
+        let shortened = theme::short_digest(unicode);
+        assert!(shortened.contains('…'));
+        assert_eq!(theme::short_digest("short-ascii"), "short-ascii");
+
+        // NaN / Infinity / negative / >100% must never panic in render_pct_bar
+        for v in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -10.0,
+            0.0,
+            50.0,
+            100.0,
+            250.0,
+        ] {
+            let bar = theme::render_pct_bar(v);
+            assert!(!bar.is_empty());
+        }
+
+        // Invalid --max-collateral & --mode rejected cleanly in watch and mincut-sim
+        assert!(cmd_watch(WatchOptions {
+            live_proc: false,
+            replay: None,
+            shadow_sim: false,
+            ram_kev: false,
+            bundle: None,
+            ironforge_pubkey: None,
+            mode: "invalid-mode".to_owned(),
+            max_collateral: 0.05,
+            json: true,
+        })
+        .is_err());
+
+        for bad_mc in [f64::NAN, -0.01, 1.01, f64::INFINITY] {
+            assert!(cmd_watch(WatchOptions {
+                live_proc: false,
+                replay: None,
+                shadow_sim: false,
+                ram_kev: false,
+                bundle: None,
+                ironforge_pubkey: None,
+                mode: "observe".to_owned(),
+                max_collateral: bad_mc,
+                json: true,
+            })
+            .is_err());
+
+            assert!(cmd_mincut_sim(MincutSimOptions {
+                graph: None,
+                builtin_27s_breakout: true,
+                max_collateral: bad_mc,
+                json: true,
+            })
+            .is_err());
+        }
+
+        // --auth-samples 0 rejected cleanly
+        assert!(cmd_shield_shadow_test(ShieldShadowTestOptions {
+            auth_samples: 0,
+            unauth_flood: 10,
+            json: true,
+        })
+        .is_err());
+
+        // Empty --node-spiffe-id rejected cleanly
+        let tmp = TempDir::new().expect("tempdir");
+        assert!(cmd_forensics_snap(ForensicsSnapOptions {
+            out: tmp.path().join("x.tar.gz"),
+            root: tmp.path().to_path_buf(),
+            proc_root: PathBuf::from("/proc"),
+            pid: None,
+            sign_key: None,
+            node_spiffe_id: "   ".to_owned(),
+            json: true,
+        })
+        .is_err());
+    }
 }

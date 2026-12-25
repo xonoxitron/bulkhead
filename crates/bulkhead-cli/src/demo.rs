@@ -189,7 +189,12 @@ pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
     let handoff = verified_bundle.bulkhead_handoff();
 
     let phase1 = DemoBundlePhase {
-        subject: verified_bundle.statement.subject[0].name.clone(),
+        subject: verified_bundle
+            .statement
+            .subject
+            .first()
+            .map(|s| s.name.clone())
+            .unwrap_or_default(),
         bundle_digest: verified_bundle.bundle_digest.clone(),
         dsse_verified: true,
         expected_service_edges: handoff.expected_service_edges.len(),

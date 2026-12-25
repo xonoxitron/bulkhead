@@ -1,7 +1,7 @@
 //! Canonical wire contracts for **BULKHEAD**.
 //!
 //! Defines the shared ABI and protocol envelopes used across the 3-tool stack
-//! (`IRONFORGE`, `CAPLOCK`, `BULKHEAD`) strictly obeying `wire_contracts_v1.md` v1.0:
+//! (`IRONFORGE`, `CAPLOCK`, `BULKHEAD`) strictly obeying `docs/protocols/AIRLOCK_MINCUT_AND_BEE.md` v1.0:
 //! - Exact 64-byte `#[repr(C, align(8))]` [`CausalEdge`] kernel ringbuf record
 //! - Exact 16-byte `X-Caplock-Lineage` ([`LineageTaintV1`]) codec + SipHash-2-4 MAC12 verifier
 //! - [`BuildTrustBundleStatement`] + DSSE v1.0 PAE verifier (`bulkhead_handoff`)
@@ -314,7 +314,7 @@ mod tests {
             .expect("present");
         assert_eq!(from_hdr, lineage);
 
-        // Negative tamper vector from wire_contracts_v1.md §3.5: changing taint_i 0x09 -> 0x01
+        // Negative tamper vector for LineageTaint/v1: changing taint_i 0x09 -> 0x01
         let forged = "0194b8f27c417e200000000b0001b74b";
         assert_eq!(
             LineageTaintV1::decode_and_verify_hex(forged, &key),

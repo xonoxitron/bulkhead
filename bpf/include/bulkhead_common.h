@@ -2,7 +2,7 @@
 /*
  * BULKHEAD — Shared Linux eBPF CO-RE Kernel Plane ABI & Helper Definitions
  *
- * Single Source of Truth matching wire_contracts_v1.md (§3.1–§3.5) and
+ * Single Source of Truth matching docs/protocols/AIRLOCK_MINCUT_AND_BEE.md and
  * crates/bulkhead-protocol:
  *   - 64-byte cache-line-aligned `struct causal_edge` (zero implicit padding)
  *   - 16-byte `X-Caplock-Lineage` (`LineageTaint/v1`) binary layout + SipHash-2-4 MAC12
@@ -205,7 +205,7 @@ struct socket {
 #define BULKHEAD_IMDS_IPV4_HOST  0xA9FEA9FEU
 
 /* =========================================================================
- * Wire Contract Constants (wire_contracts_v1.md §3.1–§3.4)
+ * Wire Contract Constants (docs/protocols/AIRLOCK_MINCUT_AND_BEE.md)
  * ========================================================================= */
 
 /* Event operation codes (`causal_edge.op_code`) */
@@ -321,7 +321,7 @@ enum bulkhead_bee_pred_kind {
 #define BULKHEAD_BEE_SCAN_SLOTS      8U
 
 /* =========================================================================
- * Canonical 64-Byte `struct causal_edge` (wire_contracts_v1.md §3.4)
+ * Canonical 64-Byte `struct causal_edge` (docs/protocols/AIRLOCK_MINCUT_AND_BEE.md)
  * ========================================================================= */
 struct causal_edge {
 	__u64 ts_ns;           /* Offset  0..8  : Monotonic kernel ktime_ns */
@@ -490,7 +490,7 @@ _Static_assert(sizeof(struct bulkhead_endpoint_key) == 8,
  * Inline Verifier-Safe SipHash-2-4 (Fixed 15-Byte X-Caplock-Lineage Input)
  *
  * Matches Aumasson-Bernstein SipHash-2-4 and Rust `siphasher::sip::SipHasher24`
- * using `Hasher::write(&mac_input)` bit-for-bit (wire_contracts_v1.md §3.2 & §3.5).
+ * using `Hasher::write(&mac_input)` bit-for-bit (BULKHEAD LineageTaint/v1).
  * Zero loops, constant-time, ~120 BPF instructions.
  * ========================================================================= */
 static __inline __u64 bulkhead_rotl64(__u64 x, __u32 b)
@@ -567,7 +567,7 @@ static __inline __u16 bulkhead_siphash24_mac12(const __u8 m[15], __u64 k0, __u64
 	return (__u16)(bulkhead_siphash24_15b(m, k0, k1) & 0x0FFFULL);
 }
 
-/* Enforce Hard Context Split invariant (wire_contracts_v1.md §3.1):
+/* Enforce Hard Context Split invariant (BULKHEAD LineageTaint/v1):
  * taint_c != 0 && (taint_i & TAINT_I_UNTRUSTED) != 0 trips TAINT_I_VIOLATION. */
 static __inline __u16 bulkhead_apply_hard_split(__u32 taint_c, __u16 taint_i)
 {

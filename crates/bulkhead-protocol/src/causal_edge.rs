@@ -1,6 +1,6 @@
 //! Fixed 64-byte `#[repr(C, align(8))]` `CausalEdge` kernel-to-userspace ABI.
 //!
-//! Matches `wire_contracts_v1.md` §3.4 and `bpf/include/bulkhead_common.h` byte-for-byte
+//! Matches `docs/protocols/AIRLOCK_MINCUT_AND_BEE.md` and `bpf/include/bulkhead_common.h` byte-for-byte
 //! with compile-time assertions verifying `size_of == 64`, `align_of == 8`, and every
 //! field offset (zero implicit struct padding).
 
@@ -141,7 +141,7 @@ pub struct CausalEdge {
     pub _reserved: [u8; 6],
 }
 
-// Compile-time ABI layout invariants matching `wire_contracts_v1.md` §3.4 and `bulkhead_common.h`.
+// Compile-time ABI layout invariants matching `docs/protocols/AIRLOCK_MINCUT_AND_BEE.md` and `bulkhead_common.h`.
 const _: () = assert!(core::mem::size_of::<CausalEdge>() == CAUSAL_EDGE_SIZE_BYTES);
 const _: () = assert!(core::mem::align_of::<CausalEdge>() == 8);
 const _: () = assert!(core::mem::offset_of!(CausalEdge, ts_ns) == 0);
@@ -309,5 +309,121 @@ impl CausalEdge {
                     actual: slice.len(),
                 })?;
         Ok(Self::from_ne_bytes(raw))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lineage::{TAINT_C_PII, TAINT_I_SIGNED};
+
+    #[test]
+    fn causal_edge_all_opcodes_and_invalid_discriminants() {
+        let expected = [
+            (1u8, CausalOpCode::Fork, "FORK", true),
+            (2, CausalOpCode::Exec, "EXEC", true),
+            (3, CausalOpCode::Open, "OPEN", false),
+            (4, CausalOpCode::MmapExec, "MMAP_X", true),
+            (5, CausalOpCode::Memfd, "MEMFD", true),
+            (6, CausalOpCode::Connect, "CONNECT", false),
+            (7, CausalOpCode::Tls, "TLS", false),
+            (8, CausalOpCode::Bpf, "BPF", true),
+            (9, CausalOpCode::Canary, "CANARY", true),
+        ];
+        for (raw, variant, label, critical) in expected {
+            let parsed = CausalOpCode::try_from(raw).expect("valid opcode");
+            assert_eq!(parsed, variant);
+            assert_eq!(parsed.as_u8(), raw);
+            assert_eq!(parsed.as_str(), label);
+            assert_eq!(parsed.is_causal_root_or_critical(), critical);
+        }
+
+        for invalid in [0u8, 10, 11, 127, 255] {
+            assert!(matches!(
+                CausalOpCode::try_from(invalid),
+                Err(ProtocolError::InvalidField {
+                    field: "op_code",
+                    ..
+                })
+            ));
+            let edge = CausalEdge {
+                op_code: invalid,
+                ..Default::default()
+            };
+            assert!(edge.op().is_err());
+        }
+    }
+
+    #[test]
+    fn causal_edge_wire_roundtrip_extremes_flags_and_bad_lengths() {
+        // Extremes: u64::MAX and 0 timestamps/fields + unknown high flag bits
+        let max_edge = CausalEdge {
+            ts_ns: u64::MAX,
+            cgroup_id: u64::MAX,
+            pid_tgid: (0xDEAD_BEEFu64 << 32) | 0xCAFE_BABEu64,
+            parent_pid_tgid: (0x1234_5678u64 << 32) | 0x9ABC_DEF0u64,
+            obj_id: u64::MAX,
+            lineage_epoch: u64::MAX,
+            taint_c: u32::MAX,
+            taint_i: u16::MAX,
+            op_code: CausalOpCode::Canary.as_u8(),
+            flags: 0xFF, // all known + unknown high bits
+            lineage_flags: 0xFFFF,
+            _reserved: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+        };
+        let bytes = max_edge.to_ne_bytes();
+        assert_eq!(bytes.len(), CAUSAL_EDGE_SIZE_BYTES);
+        let decoded = CausalEdge::from_ne_slice(&bytes).expect("64B slice");
+        assert_eq!(decoded, max_edge);
+        assert_eq!(decoded.tgid(), 0xDEAD_BEEF);
+        assert_eq!(decoded.tid(), 0xCAFE_BABE);
+        assert_eq!(decoded.parent_tgid(), 0x1234_5678);
+        assert_eq!(decoded.parent_tid(), 0x9ABC_DEF0);
+        assert_eq!(decoded.epoch_prefix_hex(), "ffffffffffffffff");
+        assert!(decoded.is_shared_daemon());
+        assert!(decoded.is_anon_exec());
+        assert!(decoded.is_soft_fenced());
+        assert!(decoded.is_backpressure());
+        // Unknown high bits safely truncated by edge_flags()
+        assert_eq!(decoded.edge_flags(), CausalEdgeFlags::all());
+        assert_eq!(decoded.to_lineage_taint().cap_bits, 0x0F);
+
+        // Zero edge & only unknown high flag bits
+        let zero_edge = CausalEdge {
+            flags: 0xF0,
+            ..Default::default()
+        };
+        assert_eq!(zero_edge.edge_flags(), CausalEdgeFlags::empty());
+        assert!(!zero_edge.is_shared_daemon());
+        assert!(!zero_edge.is_anon_exec());
+        assert!(!zero_edge.is_soft_fenced());
+        assert!(!zero_edge.is_backpressure());
+        assert!(!zero_edge.has_taint_violation());
+        assert_eq!(zero_edge.epoch_prefix_hex(), "0000000000000000");
+
+        // apply_lineage + has_taint_violation truth table
+        let mut e = CausalEdge::default();
+        let lin = LineageTaintV1::new(0x0123_4567_89ab_cdef, TAINT_C_PII, TAINT_I_SIGNED, 0xFF);
+        e.apply_lineage(&lin, 0xabc5);
+        assert_eq!(e.to_lineage_taint().epoch_prefix, 0x0123_4567_89ab_cdef);
+        assert_eq!(e.to_lineage_taint().cap_bits, 0x05);
+        assert!(!e.has_taint_violation());
+        e.taint_i |= TAINT_I_UNTRUSTED;
+        assert!(e.has_taint_violation());
+        e.taint_c = 0;
+        e.taint_i = TAINT_I_VIOLATION;
+        assert!(e.has_taint_violation());
+
+        // Truncated and oversized byte slices rejected cleanly
+        for bad_len in [0usize, 1, 32, 63, 65, 128] {
+            let buf = vec![0u8; bad_len];
+            assert!(matches!(
+                CausalEdge::from_ne_slice(&buf),
+                Err(ProtocolError::InvalidFrameLength {
+                    expected: 64,
+                    actual
+                }) if actual == bad_len
+            ));
+        }
     }
 }

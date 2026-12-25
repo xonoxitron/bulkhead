@@ -357,7 +357,7 @@ async fn write_ack<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Map a [`ProtocolError`] to the canonical `wire_contracts_v1.md` §4.1 `UdsAck::error_code`.
+/// Map a [`ProtocolError`] to the canonical BULKHEAD control-plane `UdsAck::error_code`.
 #[must_use]
 pub fn map_protocol_err_to_ack_code(err: &ProtocolError) -> &'static str {
     match err {

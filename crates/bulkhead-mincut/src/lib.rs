@@ -1941,4 +1941,880 @@ mod tests {
             p95_dense
         );
     }
+
+    // === Pass 2 Deep Corner-Case & Bug-Hunt Tests ===
+
+    #[test]
+    fn dinic_empty_and_single_node_graphs_reject_cleanly() {
+        let mut empty: DinicNetwork<&str> = DinicNetwork::new(0);
+        assert_eq!(empty.node_count(), 0);
+        assert_eq!(empty.edge_count(), 0);
+        assert!(matches!(
+            empty.add_edge(0, 0, 1.0, "oob"),
+            Err(MincutError::InvalidNodeIndex {
+                index: 0,
+                node_count: 0
+            })
+        ));
+        assert!(matches!(
+            empty.add_edge_u64(0, 1, 5, "oob_u64"),
+            Err(MincutError::InvalidNodeIndex {
+                index: 0,
+                node_count: 0
+            })
+        ));
+        assert!(matches!(
+            empty.add_immutable_edge(0, 0, "oob_inf"),
+            Err(MincutError::InvalidNodeIndex {
+                index: 0,
+                node_count: 0
+            })
+        ));
+        assert!(matches!(
+            empty.solve(0, 0),
+            Err(MincutError::InvalidNodeIndex {
+                index: 0,
+                node_count: 0
+            })
+        ));
+        assert!(matches!(
+            empty.solve(0, 1),
+            Err(MincutError::InvalidNodeIndex {
+                index: 0,
+                node_count: 0
+            })
+        ));
+
+        let single: DinicNetwork<&str> = DinicNetwork::new(1);
+        assert!(matches!(
+            single.solve(0, 0),
+            Err(MincutError::SourceEqualsSink(0))
+        ));
+        assert!(matches!(
+            single.solve(0, 1),
+            Err(MincutError::InvalidNodeIndex {
+                index: 1,
+                node_count: 1
+            })
+        ));
+        assert!(matches!(
+            single.solve(usize::MAX, 0),
+            Err(MincutError::InvalidNodeIndex {
+                index: usize::MAX,
+                node_count: 1
+            })
+        ));
+
+        // Dynamically grow empty network with `add_node`.
+        let s = empty.add_node();
+        let t = empty.add_node();
+        empty.add_edge(s, t, 4.25, "s->t").expect("edge");
+        let res = empty.solve(s, t).expect("solve");
+        assert!(res.has_finite_cut);
+        assert!((res.max_flow - 4.25).abs() < 1e-12);
+        assert_eq!(res.cut_edges.len(), 1);
+    }
+
+    #[test]
+    fn dinic_rejects_nan_negative_neg_zero_and_neg_infinity_capacities() {
+        let mut net: DinicNetwork<&str> = DinicNetwork::new(2);
+        for bad in [
+            f64::NAN,
+            -0.0_f64,
+            -f64::MIN_POSITIVE,
+            -1e-18,
+            -1.0,
+            f64::NEG_INFINITY,
+        ] {
+            let err = net.add_edge(0, 1, bad, "bad");
+            assert!(
+                matches!(err, Err(MincutError::InvalidCapacity { .. })),
+                "capacity {bad:?} must be rejected with InvalidCapacity"
+            );
+        }
+        assert_eq!(net.edge_count(), 0);
+
+        // +0.0 and +infinity are valid.
+        net.add_edge(0, 1, 0.0, "pos_zero").expect("+0.0 ok");
+        net.add_edge(1, 0, f64::INFINITY, "pos_inf")
+            .expect("+inf ok");
+        assert_eq!(net.edge_count(), 2);
+    }
+
+    #[test]
+    fn dinic_zero_capacity_edges_self_loops_and_cycles() {
+        let mut net = DinicNetwork::new(5);
+        // Zero-capacity edges (both f64 and u64)
+        net.add_edge(0, 4, 0.0, "zero_f64").expect("e");
+        net.add_edge_u64(0, 4, 0, "zero_u64").expect("e");
+        // Self-loops on source, interior, and sink (finite, 0, infinite)
+        net.add_edge(0, 0, 10.0, "loop_s").expect("e");
+        net.add_immutable_edge(1, 1, "loop_inf").expect("e");
+        net.add_edge(4, 4, 0.0, "loop_t").expect("e");
+        // Directed cycles: 1 -> 2 -> 3 -> 1 and 2 <-> 3
+        net.add_edge(0, 1, 10.0, "s->1").expect("e");
+        net.add_edge(1, 2, 7.0, "1->2").expect("e");
+        net.add_edge(2, 3, 5.0, "2->3").expect("e");
+        net.add_edge(3, 1, 9.0, "3->1").expect("e");
+        net.add_edge(3, 2, 4.0, "3->2").expect("e");
+        net.add_edge(2, 4, 3.0, "2->t").expect("e");
+        net.add_edge(3, 4, 4.0, "3->t").expect("e");
+
+        let res = net.solve(0, 4).expect("solve with cycles");
+        assert!(res.has_finite_cut);
+        // Max flow limited by 1->2 (cap 7.0), splitting 3.0 to 2->4 and 4.0 via 2->3->4.
+        assert!((res.max_flow - 7.0).abs() < 1e-9);
+        assert!((res.total_cut_weight - 7.0).abs() < 1e-9);
+        assert!(res.cut_edges.iter().all(|e| e.from != e.to));
+        assert!(res.cut_edges.iter().all(|e| e.capacity > 0.0));
+        assert_eq!(res.cut_edges.len(), 1);
+        assert_eq!(res.cut_edges[0].tag, "1->2");
+
+        // Pure zero-capacity graph returns zero flow and empty cut.
+        let mut zero_net = DinicNetwork::new(2);
+        zero_net.add_edge(0, 1, 0.0, "z").expect("e");
+        let zres = zero_net.solve(0, 1).expect("zero solve");
+        assert!(zres.has_finite_cut);
+        assert_eq!(zres.max_flow, 0.0);
+        assert_eq!(zres.total_cut_weight, 0.0);
+        assert!(zres.cut_edges.is_empty());
+    }
+
+    #[test]
+    fn dinic_residual_backflow_across_huge_and_tiny_capacities_and_u64_max() {
+        // Regression test: greedy path pushes 1.0 along huge edge `1->2` (1e15 or u64::MAX - 1
+        // or u64::MAX). Phase 2 MUST push 1.0 backflow through reverse edge `2->1` to reach
+        // true max_flow = 2.0 (previously broken by reverse edge inheriting huge `eps`!).
+        for (label, huge_cap) in [
+            ("1e15", 1e15_f64),
+            ("u64_max_minus_1", (u64::MAX - 1) as f64),
+            ("infinity", f64::INFINITY),
+        ] {
+            let mut net = DinicNetwork::new(6);
+            net.add_edge(0, 1, 1.0, "0->1").expect("e");
+            net.add_edge(1, 2, huge_cap, "1->2").expect("e");
+            net.add_edge(2, 3, 1.0, "2->3").expect("e");
+            net.add_edge(0, 4, 1.0, "0->4").expect("e");
+            net.add_edge(4, 2, 1.0, "4->2").expect("e");
+            net.add_edge(1, 5, 1.0, "1->5").expect("e");
+            net.add_edge(5, 3, 1.0, "5->3").expect("e");
+
+            let res = net.solve(0, 3).expect("solve huge backflow");
+            assert!(res.has_finite_cut, "case {label}");
+            assert!(
+                (res.max_flow - 2.0).abs() < 1e-9,
+                "case {label}: expected max_flow 2.0, got {}",
+                res.max_flow
+            );
+            assert!(
+                (res.total_cut_weight - 2.0).abs() < 1e-9,
+                "case {label}: expected total_cut_weight 2.0, got {}",
+                res.total_cut_weight
+            );
+        }
+
+        // Parallel `u64::MAX - 1` edges: finite sum, no integer wrapping/overflow.
+        let mut huge_u64 = DinicNetwork::new(2);
+        huge_u64.add_edge_u64(0, 1, u64::MAX - 1, "h1").expect("h1");
+        huge_u64.add_edge_u64(0, 1, u64::MAX - 1, "h2").expect("h2");
+        let hres = huge_u64.solve(0, 1).expect("solve u64::MAX - 1");
+        assert!(hres.has_finite_cut);
+        assert!(hres.max_flow.is_finite());
+        assert_eq!(hres.cut_edges.len(), 2);
+        assert!((hres.max_flow - hres.total_cut_weight).abs() / hres.max_flow < 1e-12);
+
+        // Parallel `f64::MAX * 0.75` edges: saturating finite cut, zero panic.
+        let mut huge_f64 = DinicNetwork::new(2);
+        huge_f64.add_edge(0, 1, f64::MAX * 0.75, "f1").expect("f1");
+        huge_f64.add_edge(0, 1, f64::MAX * 0.75, "f2").expect("f2");
+        let fres = huge_f64.solve(0, 1).expect("solve f64::MAX");
+        assert!(fres.has_finite_cut);
+        assert_eq!(fres.cut_edges.len(), 2);
+
+        // Tiny positive finite capacities below 1e-15 (previously dropped to max_flow = 0!).
+        let mut tiny = DinicNetwork::new(3);
+        tiny.add_edge(0, 1, 1e-16, "t1").expect("t1");
+        tiny.add_edge(1, 2, 1e-16, "t2").expect("t2");
+        let tres = tiny.solve(0, 2).expect("solve tiny");
+        assert!(tres.has_finite_cut);
+        assert!((tres.max_flow - 1e-16).abs() < 1e-28);
+        assert!((tres.total_cut_weight - 1e-16).abs() < 1e-28);
+        assert_eq!(tres.cut_edges.len(), 1);
+    }
+
+    #[test]
+    fn dinic_multi_source_multi_sink_and_reusable_immutable_solve() {
+        // Super-source 0 -> {1, 2}, interior {3, 4}, sinks {5, 6} -> super-sink 7.
+        let mut net = DinicNetwork::new(8);
+        net.add_immutable_edge(0, 1, "ss->s1").expect("e");
+        net.add_immutable_edge(0, 2, "ss->s2").expect("e");
+        net.add_edge(1, 3, 4.0, "s1->a").expect("e");
+        net.add_edge(1, 3, 2.0, "s1->a_par").expect("e");
+        net.add_edge(1, 3, 0.0, "s1->a_zero").expect("e");
+        net.add_edge(2, 4, 5.0, "s2->b").expect("e");
+        net.add_edge(3, 4, 3.0, "a->b").expect("e");
+        net.add_edge(4, 3, 3.0, "b->a").expect("e");
+        net.add_edge(3, 5, 3.0, "a->t1").expect("e");
+        net.add_edge(4, 6, 4.0, "b->t2").expect("e");
+        net.add_immutable_edge(5, 7, "t1->tt").expect("e");
+        net.add_immutable_edge(6, 7, "t2->tt").expect("e");
+
+        let r1 = net.solve(0, 7).expect("solve 1");
+        let r2 = net.solve(0, 7).expect("solve 2");
+        assert!(r1.has_finite_cut);
+        assert!((r1.max_flow - 7.0).abs() < 1e-9);
+        assert!((r1.total_cut_weight - 7.0).abs() < 1e-9);
+        assert_eq!(r1.max_flow, r2.max_flow);
+        assert_eq!(r1.cut_edges, r2.cut_edges);
+        assert_eq!(r1.source_partition, r2.source_partition);
+        assert_eq!(r1.sink_partition, r2.sink_partition);
+    }
+
+    #[test]
+    fn planner_invalid_airlock_config_variants_rejected() {
+        let graph = CausalGraph::default();
+        for bad_ratio in [
+            f64::NAN,
+            -0.0_f64,
+            -0.01,
+            -1.0,
+            1.000_001,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ] {
+            let cfg = AirlockConfig {
+                max_collateral_ratio: bad_ratio,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    AirlockPlanner::new(cfg.clone()),
+                    Err(MincutError::InvalidConfig(_))
+                ),
+                "ratio {bad_ratio:?} must be rejected by AirlockPlanner::new"
+            );
+            assert!(
+                matches!(
+                    simulate_shadow_auto(&graph, &cfg, 1_000, None),
+                    Err(MincutError::InvalidConfig(_))
+                ),
+                "ratio {bad_ratio:?} must be rejected by simulate_shadow_auto even on empty graph"
+            );
+            assert!(
+                matches!(
+                    simulate_shadow_containment(&graph, &ContainmentRequest::default(), &cfg, None),
+                    Err(MincutError::InvalidConfig(_))
+                ),
+                "ratio {bad_ratio:?} must be rejected by simulate_shadow_containment"
+            );
+        }
+
+        for bad_spiffe in ["", "   ", "\t\n"] {
+            let cfg_node = AirlockConfig {
+                node_spiffe_id: bad_spiffe.to_owned(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                AirlockPlanner::new(cfg_node),
+                Err(MincutError::InvalidConfig(_))
+            ));
+
+            let cfg_target = AirlockConfig {
+                default_target_spiffe_id: bad_spiffe.to_owned(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                AirlockPlanner::new(cfg_target),
+                Err(MincutError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn planner_exact_collateral_ratio_boundary_and_zero_vs_one_caps() {
+        // Build a graph with 20 total healthy edges, where a non-shared hub connects to `k`
+        // protected sinks via healthy edges and `20 - k` unrelated background healthy edges.
+        let build_graph = |total: u32, hub_edges: u32| -> (CausalGraph, NodeId, Vec<NodeId>) {
+            let mut graph = CausalGraph::default();
+            for i in 1..=(total - hub_edges) {
+                ingest_connect(
+                    &mut graph,
+                    1_000 + u64::from(i),
+                    100 + u64::from(i),
+                    2000 + i,
+                    5000 + u64::from(i),
+                    0x1000 + u64::from(i),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/app/bg-{i}")),
+                        sink_uri: Some(format!("tls://bg-db-{i}:5432")),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut hub = NodeId(0);
+            let mut sinks = Vec::new();
+            for i in 1..=hub_edges {
+                let out = ingest_connect(
+                    &mut graph,
+                    2_000 + u64::from(i),
+                    80,
+                    80,
+                    9000 + u64::from(i),
+                    0,
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        proc_path: Some("/app/hub".to_owned()),
+                        sink_uri: Some(format!("tls://protected-{i}:443")),
+                        is_protected_sink: true,
+                        ..Default::default()
+                    },
+                );
+                hub = out.src_node;
+                sinks.push(out.dst_node);
+            }
+            (graph, hub, sinks)
+        };
+
+        // 1. Exact boundary: 1 / 20 == 0.05 == max_collateral_ratio -> PASSES without Split-Isolation!
+        let (g_exact, hub_exact, sinks_exact) = build_graph(20, 1);
+        let p_default = AirlockPlanner::with_default_config();
+        let plan_exact = p_default
+            .plan_containment(
+                &g_exact,
+                &ContainmentRequest {
+                    compromised_sources: vec![hub_exact],
+                    protected_sinks: sinks_exact.clone(),
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("exact 0.05 boundary");
+        assert!(!plan_exact.naive_cut_exceeded_cap);
+        assert!(!plan_exact.split_isolation_triggered);
+        assert_eq!(plan_exact.healthy_edges_cut, 1);
+        assert!((plan_exact.collateral_ratio - 0.05).abs() < 1e-12);
+        assert_eq!(plan_exact.leaks_remaining, 0);
+
+        // 2. Just over boundary: 2 / 20 == 0.10 > 0.05 -> enforces cap via Split-Isolation!
+        let (g_over, hub_over, sinks_over) = build_graph(20, 2);
+        let plan_over = p_default
+            .plan_containment(
+                &g_over,
+                &ContainmentRequest {
+                    compromised_sources: vec![hub_over],
+                    protected_sinks: sinks_over.clone(),
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("over 0.05 boundary");
+        assert!(plan_over.naive_cut_exceeded_cap);
+        assert!(plan_over.split_isolation_triggered);
+        assert!(plan_over.healthy_edges_cut <= 1);
+        assert!(plan_over.collateral_ratio <= 0.05 + 1e-12);
+        assert_eq!(plan_over.leaks_remaining, 0);
+
+        // 3. IEEE-754 floor boundary regression: 29 / 100 == 0.29 (`100.0 * 0.29 = 28.999999999999996`!)
+        let (g_29, hub_29, sinks_29) = build_graph(100, 29);
+        let p_29 = AirlockPlanner::new(AirlockConfig {
+            max_collateral_ratio: 0.29,
+            ..Default::default()
+        })
+        .expect("0.29 planner");
+        let plan_29 = p_29
+            .plan_containment(
+                &g_29,
+                &ContainmentRequest {
+                    compromised_sources: vec![hub_29],
+                    protected_sinks: sinks_29,
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("exact 29/100 boundary");
+        assert!(
+            !plan_29.naive_cut_exceeded_cap,
+            "29/100 == 0.29 must pass exact boundary without IEEE-754 floor off-by-one"
+        );
+        assert_eq!(plan_29.healthy_edges_cut, 29);
+        assert!((plan_29.collateral_ratio - 0.29).abs() < 1e-12);
+
+        // 4. `max_collateral_ratio == 0.0`: even 1 healthy edge triggers Split-Isolation (0 healthy cut).
+        let p_zero = AirlockPlanner::new(AirlockConfig {
+            max_collateral_ratio: 0.0,
+            ..Default::default()
+        })
+        .expect("0.0 planner");
+        let plan_zero = p_zero
+            .plan_containment(
+                &g_exact,
+                &ContainmentRequest {
+                    compromised_sources: vec![hub_exact],
+                    protected_sinks: sinks_exact,
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("0.0 cap plan");
+        assert!(plan_zero.naive_cut_exceeded_cap);
+        assert!(plan_zero.split_isolation_triggered);
+        assert_eq!(plan_zero.healthy_edges_cut, 0);
+        assert_eq!(plan_zero.collateral_ratio, 0.0);
+        assert_eq!(plan_zero.leaks_remaining, 0);
+
+        // 5. `max_collateral_ratio == 1.0`: allows cutting all non-shared healthy edges.
+        let p_one = AirlockPlanner::new(AirlockConfig {
+            max_collateral_ratio: 1.0,
+            ..Default::default()
+        })
+        .expect("1.0 planner");
+        let plan_one = p_one
+            .plan_containment(
+                &g_over,
+                &ContainmentRequest {
+                    compromised_sources: vec![hub_over],
+                    protected_sinks: sinks_over,
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("1.0 cap plan");
+        assert!(!plan_one.naive_cut_exceeded_cap);
+        assert_eq!(plan_one.healthy_edges_cut, 2);
+        assert_eq!(plan_one.leaks_remaining, 0);
+    }
+
+    #[test]
+    fn planner_shared_daemon_immutable_pool_plus_direct_c2_and_unattributed_fallback() {
+        let mut graph = CausalGraph::default();
+        let bh_sk = test_key(0x44);
+        let bh_vk = bh_sk.verifying_key();
+
+        // Shared Nginx (PID 65) -> Immutable Postgres pool (protected, w = inf)
+        let pool = ingest_connect(
+            &mut graph,
+            1_000,
+            65,
+            65,
+            6501,
+            0,
+            0,
+            TAINT_I_SIGNED,
+            CausalEdgeFlags::SHARED_DAEMON.bits(),
+            EdgeEnrichment {
+                proc_path: Some("/usr/sbin/nginx".to_owned()),
+                sink_uri: Some("tcp://postgres-ledger:5432".to_owned()),
+                is_shared_daemon: true,
+                is_immutable_pool: true,
+                is_protected_sink: true,
+                ..Default::default()
+            },
+        );
+        // SAME Shared Nginx (PID 65) also opens a DIRECT malicious C2 egress edge!
+        let direct_c2 = ingest_connect(
+            &mut graph,
+            2_000,
+            65,
+            65,
+            0,
+            0xCAFE_1111_2222_3333,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            CausalEdgeFlags::SHARED_DAEMON.bits(),
+            EdgeEnrichment {
+                proc_path: Some("/usr/sbin/nginx".to_owned()),
+                sink_uri: Some("tls://direct-c2.attacker.invalid:443".to_owned()),
+                is_shared_daemon: true,
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let plan = planner
+            .plan_containment(
+                &graph,
+                &ContainmentRequest {
+                    compromised_sources: vec![pool.src_node],
+                    protected_sinks: vec![pool.dst_node, direct_c2.dst_node],
+                    now_ms: 1_798_234_810_412,
+                    ..Default::default()
+                },
+                Some(&bh_sk),
+            )
+            .expect("shared daemon + direct C2 plan");
+
+        // Shared daemon PID 65 CANNOT be killed/soft-fenced!
+        assert!(!plan.soft_fenced_pids.contains(&65));
+        assert_eq!(plan.soft_fence.spared_shared_daemon_pids, vec![65]);
+        // Direct C2 edge MUST be hard-cut; immutable pool edge MUST be preserved!
+        assert!(plan
+            .cut_edges
+            .iter()
+            .any(|e| e.edge_id == direct_c2.edge_id));
+        assert!(plan.cut_edges.iter().all(|e| e.edge_id != pool.edge_id));
+        assert!(plan.split_isolation_triggered);
+        assert_eq!(plan.split_isolated_shared_daemons.len(), 1);
+        assert!(plan.split_isolated_shared_daemons[0]
+            .preserved_pool_edges
+            .contains(&pool.edge_id));
+        assert!(plan.split_isolated_shared_daemons[0]
+            .severed_client_edges
+            .contains(&direct_c2.edge_id));
+        assert_eq!(plan.leaks_remaining, 0);
+        assert!((plan.healthy_work_preserved_pct - 100.0).abs() < 1e-9);
+
+        // Fallback test: unattributed shared daemon with ONLY an immutable pool edge and no epoch.
+        let mut fallback_graph = CausalGraph::default();
+        let only_pool = ingest_connect(
+            &mut fallback_graph,
+            1_000,
+            66,
+            66,
+            6601,
+            0,
+            0,
+            TAINT_I_SIGNED,
+            CausalEdgeFlags::SHARED_DAEMON.bits(),
+            EdgeEnrichment {
+                proc_path: Some("/usr/sbin/envoy".to_owned()),
+                sink_uri: Some("tcp://postgres-ledger:5432".to_owned()),
+                is_shared_daemon: true,
+                is_immutable_pool: true,
+                is_protected_sink: true,
+                ..Default::default()
+            },
+        );
+        let fallback_plan = planner
+            .plan_containment(
+                &fallback_graph,
+                &ContainmentRequest {
+                    compromised_sources: vec![only_pool.src_node],
+                    protected_sinks: vec![only_pool.dst_node],
+                    now_ms: 1_798_234_810_412,
+                    ..Default::default()
+                },
+                Some(&bh_sk),
+            )
+            .expect("unattributed split fallback plan");
+        assert!(!fallback_plan.soft_fenced_pids.contains(&66));
+        assert!(fallback_plan.cut_edges.is_empty());
+        assert!(fallback_plan.split_isolation_triggered);
+        assert_eq!(fallback_plan.leaks_remaining, 0);
+        let ks = fallback_plan
+            .kill_signal
+            .as_ref()
+            .expect("fallback signed KillSignalV1 emitted");
+        assert_eq!(ks.epoch_prefix, "0000000000000000");
+        ks.verify(
+            &bh_vk,
+            Some(1_798_234_810_500),
+            DEFAULT_CONTROL_FRESHNESS_MS,
+        )
+        .expect("fallback killsignal valid");
+    }
+
+    #[test]
+    fn planner_source_sink_overlap_still_cuts_outgoing_c2_and_incoming_attacker() {
+        let mut graph = CausalGraph::default();
+        let bad_epoch = 0x1234_5678_9ABC_DEF0_u64;
+
+        // X (PID 401) -> A (PID 402, marked as BOTH compromised source AND protected sink!) -> C2
+        let x_to_a = ingest_fork(
+            &mut graph,
+            1_000,
+            40,
+            401,
+            402,
+            bad_epoch,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/tmp/attacker-x".to_owned()),
+                proc_path: Some("/app/dual-node-a".to_owned()),
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        let a_to_c2 = ingest_connect(
+            &mut graph,
+            1_001,
+            40,
+            402,
+            0,
+            bad_epoch,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/dual-node-a".to_owned()),
+                sink_uri: Some("tls://exfil.evil.invalid:443".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let plan = planner
+            .plan_containment(
+                &graph,
+                &ContainmentRequest {
+                    compromised_sources: vec![x_to_a.src_node, x_to_a.dst_node],
+                    protected_sinks: vec![x_to_a.dst_node, a_to_c2.dst_node],
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("overlap plan");
+
+        assert_eq!(plan.leaks_remaining, 0);
+        assert!(
+            plan.cut_edges.iter().any(|e| e.edge_id == a_to_c2.edge_id),
+            "outgoing C2 edge from overlap node A MUST be cut"
+        );
+        assert!(
+            plan.cut_edges.iter().any(|e| e.edge_id == x_to_a.edge_id),
+            "incoming edge X -> overlap node A MUST be cut"
+        );
+    }
+
+    #[test]
+    fn planner_zero_weight_malicious_edge_cut_with_zero_leaks() {
+        let mut graph = CausalGraph::default();
+        let zero_c2 = ingest_connect(
+            &mut graph,
+            1_000,
+            50,
+            501,
+            0,
+            0xABCD_0000_0000_0001,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/tmp/zero-weight-exfil".to_owned()),
+                sink_uri: Some("tls://c2.zero.invalid:443".to_owned()),
+                is_protected_sink: true,
+                weight_override: Some(0.0),
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let plan = planner
+            .plan_containment(
+                &graph,
+                &ContainmentRequest {
+                    compromised_sources: vec![zero_c2.src_node],
+                    protected_sinks: vec![zero_c2.dst_node],
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("zero-weight plan");
+
+        assert_eq!(plan.leaks_remaining, 0);
+        assert_eq!(plan.cut_edges.len(), 1);
+        assert_eq!(plan.cut_edges[0].edge_id, zero_c2.edge_id);
+        assert!(plan.total_cut_weight >= 0.0 && plan.total_cut_weight <= f64::MIN_POSITIVE);
+        assert_eq!(plan.total_cut_weight, plan.cut_edges[0].weight);
+    }
+
+    #[test]
+    fn planner_and_simulator_empty_100pct_malicious_and_100pct_benign_no_nan() {
+        let cfg = AirlockConfig::default();
+        let planner = AirlockPlanner::with_default_config();
+
+        // 1. Empty graph: no panic, typed error for planner, Ok(None) for auto-sim.
+        let empty = CausalGraph::default();
+        assert!(matches!(
+            planner.plan_containment(&empty, &ContainmentRequest::default(), None),
+            Err(MincutError::NoCompromisedSources)
+        ));
+        assert!(simulate_shadow_auto(&empty, &cfg, 10_000, None)
+            .expect("empty auto sim")
+            .is_none());
+
+        // 2. 100% malicious graph (zero healthy edges -> NO divide-by-zero NaN!).
+        let mut all_bad = CausalGraph::default();
+        let bad = ingest_connect(
+            &mut all_bad,
+            1_000,
+            99,
+            999,
+            0,
+            0xBAD0_0000_0000_0001,
+            TAINT_C_KMS_KEYS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/tmp/pure-malware".to_owned()),
+                sink_uri: Some("tls://evil.invalid:443".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        let bad_report = simulate_shadow_containment(
+            &all_bad,
+            &ContainmentRequest {
+                compromised_sources: vec![bad.src_node],
+                protected_sinks: vec![bad.dst_node],
+                now_ms: 10_000,
+                ..Default::default()
+            },
+            &cfg,
+            None,
+        )
+        .expect("100% malicious sim");
+        assert_eq!(bad_report.airlock.total_healthy_edges, 0);
+        for eval in [
+            &bad_report.airlock,
+            &bad_report.naive_process_kill,
+            &bad_report.naive_host_quarantine,
+        ] {
+            assert!(eval.collateral_ratio.is_finite());
+            assert_eq!(eval.collateral_ratio, 0.0);
+            assert!(eval.healthy_work_preserved_pct.is_finite());
+            assert!((eval.healthy_work_preserved_pct - 100.0).abs() < 1e-9);
+        }
+        assert_eq!(bad_report.airlock.leaks_remaining, 0);
+        assert_eq!(bad_report.airlock_plan.cut_edges.len(), 1);
+
+        // 3. 100% benign graph (with protected sinks, zero untrusted/tainted sources).
+        let mut all_good = CausalGraph::default();
+        let mut first_proc = NodeId(0);
+        for i in 1..=25_u32 {
+            let out = ingest_connect(
+                &mut all_good,
+                1_000 + u64::from(i),
+                10 + u64::from(i),
+                100 + i,
+                500 + u64::from(i),
+                0x5000 + u64::from(i),
+                0,
+                TAINT_I_SIGNED,
+                0,
+                EdgeEnrichment {
+                    proc_path: Some(format!("/app/good-{i}")),
+                    sink_uri: Some(format!("tls://db-{i}:5432")),
+                    is_protected_sink: i <= 5,
+                    matches_baseline: Some(true),
+                    ..Default::default()
+                },
+            );
+            if i == 1 {
+                first_proc = out.src_node;
+            }
+        }
+        assert!(discover_compromised_sources(&all_good).is_empty());
+        assert!(simulate_shadow_auto(&all_good, &cfg, 10_000, None)
+            .expect("100% benign auto sim")
+            .is_none());
+        let benign_plan = planner
+            .plan_containment(
+                &all_good,
+                &ContainmentRequest {
+                    compromised_sources: vec![first_proc],
+                    now_ms: 10_000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("explicit benign plan");
+        assert!(benign_plan.collateral_ratio <= DEFAULT_MAX_COLLATERAL_RATIO + 1e-12);
+        assert!(benign_plan.healthy_work_preserved_pct >= 95.0 - 1e-9);
+        assert_eq!(benign_plan.leaks_remaining, 0);
+    }
+
+    #[test]
+    fn simulator_trigger_tgid_anchor_resolution_matches_planner() {
+        let mut graph = CausalGraph::default();
+        let cl_sk = test_key(0x55);
+
+        for i in 1..=10_u32 {
+            ingest_connect(
+                &mut graph,
+                1_000 + u64::from(i),
+                10 + u64::from(i),
+                100 + i,
+                1000 + u64::from(i),
+                0x100 + u64::from(i),
+                0,
+                TAINT_I_SIGNED,
+                0,
+                EdgeEnrichment {
+                    proc_path: Some(format!("/app/svc-{i}")),
+                    sink_uri: Some(format!("tls://svc-{i}:8443")),
+                    ..Default::default()
+                },
+            );
+        }
+        ingest_connect(
+            &mut graph,
+            2_000,
+            99,
+            777,
+            0,
+            0, // epoch 0: resolution MUST rely on TGID-only `pid_or_sock_cookie = 777`!
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/rogue".to_owned()),
+                sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let trigger = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock-proxy-07",
+            "0000000000000000",
+            "spiffe://acme.prod/ns/agents/sa/rogue",
+            777,
+            ContainmentTriggerReason::TaintViolation,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            1_798_234_810_105,
+            &cl_sk,
+        )
+        .expect("sign trigger");
+
+        let report = simulate_shadow_containment(
+            &graph,
+            &ContainmentRequest {
+                trigger: Some(trigger),
+                now_ms: 1_798_234_810_200,
+                ..Default::default()
+            },
+            &AirlockConfig::default(),
+            None,
+        )
+        .expect("trigger tgid sim");
+
+        assert_eq!(report.airlock.leaks_remaining, 0);
+        assert_eq!(report.airlock_plan.soft_fenced_pids, vec![777]);
+        assert!(
+            report.naive_process_kill.processes_disrupted >= 1,
+            "simulator must resolve TGID-only trigger anchor just like planner"
+        );
+    }
 }

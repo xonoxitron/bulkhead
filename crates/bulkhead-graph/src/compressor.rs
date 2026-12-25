@@ -142,7 +142,7 @@ impl SiemCompressor {
             edge.taint_i,
             false,
             false,
-            false,
+            crate::dag::is_well_known_protected_sink(dst_label),
         );
 
         let op_str = CausalOpCode::try_from(edge.op_code)
@@ -217,6 +217,9 @@ impl SiemCompressor {
         };
         if let Some(&id) = self.node_ids.get(&key) {
             if let Some(node) = self.nodes.get_mut(&id) {
+                if node.epoch_prefix == "0000000000000000" && epoch_hex != "0000000000000000" {
+                    node.epoch_prefix = epoch_hex.to_owned();
+                }
                 node.taint_c |= taint_c;
                 node.taint_i |= taint_i;
                 node.pinned_ancestor |= pinned_ancestor;
@@ -267,6 +270,7 @@ impl SiemCompressor {
                 e.matches_baseline == Some(false)
                     || e.taint_c != 0
                     || (e.taint_i & (TAINT_I_UNTRUSTED | TAINT_I_VIOLATION)) != 0
+                    || matches!(e.op.as_str(), "CANARY" | "MEMFD" | "BPF")
             })
             .count() as u64;
         let ancestor_pinned_preserved = edges.iter().filter(|e| e.ancestor_pinned).count() as u64;
@@ -362,6 +366,7 @@ impl SiemCompressor {
                 e.matches_baseline == Some(false)
                     || e.taint_c != 0
                     || (e.taint_i & (TAINT_I_UNTRUSTED | TAINT_I_VIOLATION)) != 0
+                    || matches!(e.op.as_str(), "CANARY" | "MEMFD" | "BPF")
             })
             .count() as u64;
 
@@ -377,5 +382,150 @@ impl SiemCompressor {
             estimated_siem_savings_pct: byte_reduction_ratio * 100.0,
         };
         Ok((subgraph, metrics))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bulkhead_protocol::TAINT_I_SIGNED;
+
+    use super::*;
+
+    fn sample_edge(ts_ns: u64, obj_id: u64, op: CausalOpCode, epoch: u64) -> CausalEdge {
+        CausalEdge {
+            ts_ns,
+            cgroup_id: 10,
+            pid_tgid: (300u64 << 32) | 300u64,
+            parent_pid_tgid: (1u64 << 32) | 1u64,
+            obj_id,
+            lineage_epoch: epoch,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            op_code: op.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        }
+    }
+
+    #[test]
+    fn compressor_empty_single_identical_distinct_and_ratio_bounds() {
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let vk = sk.verifying_key();
+
+        // 1. Empty streaming compressor (0 events -> NO divide-by-zero NaN!)
+        let mut comp = SiemCompressor::new("spiffe://node");
+        let (sg0, m0) = comp.flush_subgraph(Some(&sk)).expect("flush empty");
+        sg0.verify(&vk).expect("verify empty sg");
+        assert_eq!(m0.raw_events_ingested, 0);
+        assert_eq!(m0.compressed_edges_emitted, 0);
+        assert_eq!(m0.event_reduction_ratio, 0.0);
+        assert_eq!(m0.byte_reduction_ratio, 0.0);
+        assert_eq!(m0.estimated_siem_savings_pct, 0.0);
+        assert!(!m0.event_reduction_ratio.is_nan());
+        assert!(!m0.byte_reduction_ratio.is_nan());
+        assert_eq!(sg0.window_start_ms, 0);
+        assert_eq!(sg0.window_end_ms, 0);
+
+        // 2. Empty CausalGraph compression (0 events -> NO divide-by-zero NaN!)
+        let empty_graph = CausalGraph::default();
+        let (gsg0, gm0) = SiemCompressor::compress_graph(&empty_graph, "spiffe://node", Some(&sk))
+            .expect("compress empty graph");
+        gsg0.verify(&vk).expect("verify empty graph sg");
+        assert_eq!(gm0.raw_events_ingested, 0);
+        assert_eq!(gm0.event_reduction_ratio, 0.0);
+        assert_eq!(gm0.byte_reduction_ratio, 0.0);
+        assert_eq!(gm0.estimated_siem_savings_pct, 0.0);
+
+        // 3. 1-event stream + 1-event graph (ratios clamped strictly in [0.0, 1.0])
+        comp.record_edge(
+            &sample_edge(0, 1, CausalOpCode::Open, 0),
+            "/app/svc",
+            "FILE",
+            "file:/etc/cfg",
+            Some(true),
+            false,
+        );
+        let (sg1, m1) = comp.flush_subgraph(None).expect("flush 1");
+        assert_eq!(m1.raw_events_ingested, 1);
+        assert_eq!(m1.compressed_edges_emitted, 1);
+        assert_eq!(m1.event_reduction_ratio, 0.0);
+        assert!((0.0..=1.0).contains(&m1.byte_reduction_ratio));
+        assert!((0.0..=100.0).contains(&m1.estimated_siem_savings_pct));
+        assert_eq!(sg1.edges.len(), 1);
+
+        // Second flush right after reset is cleanly empty
+        let (_sg_reset, m_reset) = comp.flush_subgraph(None).expect("flush after reset");
+        assert_eq!(m_reset.raw_events_ingested, 0);
+        assert_eq!(m_reset.event_reduction_ratio, 0.0);
+
+        // 4. 500 identical-pattern events collapse to 1 edge with ratio in [0.0, 1.0]
+        //    (including out-of-order timestamps 0 and u64::MAX)
+        for i in 0..500u64 {
+            let ts = match i {
+                0 => u64::MAX,
+                1 => 0,
+                _ => i * 1_000_000,
+            };
+            comp.record_edge(
+                &sample_edge(ts, 42, CausalOpCode::Tls, 0),
+                "/app/svc",
+                "SOCKET",
+                "tls://db:5432",
+                Some(true),
+                false,
+            );
+        }
+        let (sg_ident, m_ident) = comp.flush_subgraph(None).expect("flush identical");
+        assert_eq!(m_ident.raw_events_ingested, 500);
+        assert_eq!(m_ident.compressed_edges_emitted, 1);
+        assert_eq!(sg_ident.edges[0].count, 500);
+        assert_eq!(sg_ident.window_start_ms, 0);
+        assert_eq!(sg_ident.window_end_ms, u64::MAX / 1_000_000);
+        assert!((0.99..=1.0).contains(&m_ident.event_reduction_ratio));
+        assert!((0.0..=1.0).contains(&m_ident.byte_reduction_ratio));
+
+        // 5. All-distinct events -> 0.0 event reduction ratio, all preserved
+        for i in 0..50u64 {
+            comp.record_edge(
+                &sample_edge(1_000_000 + i * 1_000_000, i, CausalOpCode::Connect, 0),
+                "/app/svc",
+                "SOCKET",
+                &format!("tcp://peer-{i}:443"),
+                Some(true),
+                false,
+            );
+        }
+        let (sg_dist, m_dist) = comp.flush_subgraph(None).expect("flush distinct");
+        assert_eq!(m_dist.raw_events_ingested, 50);
+        assert_eq!(m_dist.compressed_edges_emitted, 50);
+        assert_eq!(m_dist.event_reduction_ratio, 0.0);
+        assert!((0.0..=1.0).contains(&m_dist.byte_reduction_ratio));
+        assert_eq!(sg_dist.edges.len(), 50);
+
+        // 6. High-signal CANARY/MEMFD/BPF without taint + protected sink + zero->nonzero epoch update
+        comp.record_edge(
+            &sample_edge(1_000_000, 1, CausalOpCode::Open, 0),
+            "/app/svc",
+            "SINK",
+            "http://169.254.169.254/latest/meta-data/",
+            Some(true),
+            false,
+        );
+        comp.record_edge(
+            &sample_edge(2_000_000, 2, CausalOpCode::Canary, 0xABCD),
+            "/app/svc",
+            "CANARY",
+            "canary:imds",
+            None,
+            true,
+        );
+        let (sg_hs, m_hs) = comp.flush_subgraph(None).expect("flush high signal");
+        assert_eq!(m_hs.high_signal_edges_preserved, 1);
+        assert!(sg_hs.nodes.iter().any(|n| n.is_protected_sink));
+        assert!(sg_hs
+            .nodes
+            .iter()
+            .any(|n| n.label == "/app/svc" && n.epoch_prefix == "000000000000abcd"));
     }
 }

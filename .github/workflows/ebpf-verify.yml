@@ -69,7 +69,7 @@ jobs:
               -c "${src}" -o "${obj}"
 
             echo "==> Validating ELF machine, sections, and BTF metadata for ${obj}"
-            llvm-readelf -h "${obj}" | grep -q "Linux BPF"
+            llvm-readelf -h "${obj}" | grep -qE "Linux BPF|EM_BPF"
             llvm-readelf -S "${obj}" | grep -q "\.BTF"
             llvm-readelf -S "${obj}" | grep -q "\.maps\|maps" || true
 
@@ -82,3 +82,6 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Run Static Verifier & 64-Byte Wire-Contract ABI Audit
+        run: python3 bpf/verifier_audit.py
