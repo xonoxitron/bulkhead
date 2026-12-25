@@ -1,0 +1,135 @@
+# BULKHEAD
+
+> Verifier-safe Linux eBPF CO-RE + Rust host containment daemon and CLI (`bulkheadd` / `bulkhead`) that stops sub-30-second autonomous intrusions, fileless JIT-LLM malware, and silent persistence with 64-byte lock-free causal flight recording, sub-200ms collateral-capped Airlock Dinic min-cut + Shared-Daemon Split-Isolation, live `/proc`/ELF RAM-KEV reachability profiling, opt-in post-disclosure `.bee` OCI shielding (`ttl_days <= 14`), 60%–80%+ OCSF SIEM compression, and atomic `<24h` EU CRA (`EU-2024-2847`) signed forensics — with zero Ring-0 kernel modules, zero runtime LLMs in any blocking fast path, `#![forbid(unsafe_code)]` across all 8 Rust crates, `<5%` steady-state CPU, and `<150 MB` cgroup-capped RSS.
+
+BULKHEAD is part of Matteo Pisani's (`@xonoxitron`) Apache-2.0 deterministic AI-security stack alongside IRONFORGE (build/merge control plane) and CAPLOCK (cross-OS L7 capability & IFC mesh). It runs 100% standalone on Linux `5.7+` (`CONFIG_BPF_LSM=y` + BTF CO-RE) and composes natively over open wire contracts (`BuildTrustBundle/v1`, 16-byte `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`, `ObservedEdgeV1` / OCSF v1.3.0).
+
+## Architecture & Invariants
+
+- **Strict Rust Safety:** Every workspace crate (`8/8`) enforces `#![forbid(unsafe_code)]`, zero panics in library paths, `cargo clippy --workspace --all-targets -- -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
+- **Zero Ring-0 Kernel Modules / Zero Dynamic BPF:** No out-of-tree `.ko` drivers and no runtime/JIT-synthesized BPF bytecode. Only static, loop-free eBPF CO-RE templates under `bpf/` (`<4,096` verified instructions, `<=512 B` stack, valid `.BTF`) are permitted (`bpf/verifier_audit.py` enforces 35 static/ABI checks).
+- **Zero Runtime LLMs in Fast Paths:** All telemetry ingest, DAG updates, 3-signal JIT-LLM detection, Dinic min-cut, shadow-replay verification, and watchdog decisions are 100% deterministic Rust/eBPF.
+- **Hard Resource & Latency SLAs:** `<5%` steady-state CPU, `<150 MB` RSS (`<=80 MB` bounded arena DAG with ancestor-pinned untrusted roots), `70%` ringbuf fill-ratio per-cgroup backpressure (zero silent event drops), `<5 ms` Phase A soft-fence, `<180 ms` p50 Phase B Airlock Dinic min-cut, `<50 ms` `KillSignal/v1` global revocation, `<10 ms` authenticated-cohort `.bee` watchdog detach.
+- **Zero Attacker-Controllable Outage Levers (RT-1 through RT-12):**
+  - **RT-1 Shared-Daemon Split-Isolation:** Multi-tenant pools (`shared_daemon_profile.immutable_pools`) receive $w(e) = \infty$ and are never severed; cuts exceeding collateral cap $B_{\max}$ (default `0.05` / `1%` Helm) degrade to per-stream `BPF_SOCK_OPS` reset + signed `KillSignal/v1`.
+  - **RT-2 RingBuf Flooding & Eviction Blinding:** 70% watermark per-cgroup pacing + ancestor pinning (`FORK`/`EXEC`/`CONNECT`/`CANARY` never dropped).
+  - **RT-5 & RT-6 Authenticated-Cohort `.bee` Isolation:** Both the dual-oracle shadow gate (`10,000–50,000` samples, `0.00%` benign divergence, `<5.0%` CPU delta) and the `<10 ms` local watchdog evaluate strictly authenticated internal SPIFFE cohorts and exclude expected `.bee` deny codes (`403`) from SLA error budgets.
+  - **RT-8 CoW/Pipe Inode Taint Scoping:** `BPF_MAP_TYPE_INODE_STORAGE` propagates taint only across per-task tmpfs/overlayfs CoW overlays and pipes (`writer_cgroup_id`-scoped), never poisoning shared host inodes.
+  - **Strict Post-Disclosure `.bee` Policy (RT-10):** Public CVE / CISA KEV advisories only, Ed25519 + BLAKE3 verified, static-template predicates only, mandatory `ttl_days <= 14` (`1,209,600 s`). Global 0-day vaccination quorums and fake-state shadow twins are permanently excluded.
+
+## Crates & Code Map
+
+All 8 crates live under `crates/` in the Cargo workspace (`Cargo.toml`, Rust edition 2021, MSRV `1.82`, `212` passing workspace tests):
+
+- [`crates/bulkhead-protocol`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-protocol/src/lib.rs) (`crates/bulkhead-protocol`, 32 tests): Canonical wire ABI and cryptographic envelopes.
+  - Entrypoints: `CausalEdge` (64B `#[repr(C, align(8))]`), `CausalOpCode`, `CausalEdgeFlags`, `LineageTaintV1` (16B / 32-hex + SipHash-2-4 `MAC12`), `BuildTrustBundleStatement`, `verify_build_trust_bundle`, `verify_build_trust_bundle_with_key`, `sign_build_trust_bundle`, `dsse_pae`, `KillSignalV1`, `ContainmentTriggerV1`, `EpochRevocationFrameV1` (92B), `NdjsonCodec` (64 KiB cap), `UdsAck`, `OcsfSecurityFinding`, `CausalSubgraph`, `ObservedEdgeV1`, `sign_observed_edges_dsse`, `verify_observed_edges_dsse`, `EuCraIncidentBundleV1`, `BeeShieldManifest`, `canonicalize_jcs`, `sign_domain_jcs`, `verify_domain_jcs`.
+- [`crates/bulkhead-graph`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-graph/src/lib.rs) (`crates/bulkhead-graph`, 14 tests): Bounded arena causal DAG, backpressure, and SIEM compression.
+  - Entrypoints: `CausalGraph`, `GraphConfig` (`DEFAULT_ARENA_MAX_MB = 80`), `EdgeEnrichment`, `is_well_known_protected_sink`, `BackpressureController` (`DEFAULT_RINGBUF_BACKPRESSURE_PCT = 70`), `BackpressureDecision`, `SiemCompressor`, `CompressionMetrics`, `ExpectedEdgeMatcher`, `EdgeClassification`.
+- [`crates/bulkhead-mincut`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-mincut/src/lib.rs) (`crates/bulkhead-mincut`, 36 tests): Collateral-capped Airlock Dinic max-flow / min-cut containment and shadow simulation.
+  - Entrypoints: `DinicNetwork`, `DinicResult`, `CutEdge`, `AirlockPlanner`, `AirlockConfig` (`DEFAULT_MAX_COLLATERAL_RATIO = 0.05`, `DEFAULT_SOFT_FENCE_SLA_MS = 5`, `DEFAULT_MINCUT_SLA_MS = 180`, `DEFAULT_KILLSIGNAL_SLA_MS = 50`), `ContainmentRequest`, `ContainmentPlan`, `SoftFenceAction`, `SplitIsolationAction`, `simulate_shadow_containment`, `simulate_shadow_auto`, `ShadowSimulationReport`.
+- [`crates/bulkhead-sniffer`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-sniffer/src/lib.rs) (`crates/bulkhead-sniffer`, 39 tests): 3-signal Host JIT-LLM Sniffer (`HONESTCUE`/`PROMPTSTEAL`/`PROMPTFLUX`), passive `CHeaT` canaries, and `ActPlane` taint engine.
+  - Entrypoints: `SnifferEngine`, `SnifferConfig`, `StreamAnalysisOutcome`, `JitLlmSniffer`, `InferenceObservation`, `SseChunkObservation`, `WeightMmapObservation`, `CanaryMonitor`, `CanarySpec`, `CanaryTrip`, `SnifferAlert`, `AlertKind`.
+- [`crates/bulkhead-forensics`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-forensics/src/lib.rs) (`crates/bulkhead-forensics`, 36 tests): Atomic pre-prune `/proc` + `memfd` capture, `SecRespond` 9-vector persistence hunter, and signed EU CRA `<24h` `.tar.gz` bundles.
+  - Entrypoints: `ProcInspector`, `ProcessForensicSnapshot`, `parse_and_redact_environ` (redacts secrets, preserves `CAPLOCK_LINEAGE`), `PersistenceHunter`, `PersistenceBaseline`, `PersistenceScanReport`, `ForensicBundleBuilder`, `BuiltForensicBundle`, `verify_forensic_bundle`, `verify_forensic_bundle_bytes`, `extract_and_verify_forensic_bundle`, `compute_merkle_root`, `sign_ocsf_finding_dsse`, `verify_ocsf_finding_dsse`.
+- [`crates/bulkhead-kev`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-kev/src/lib.rs) (`crates/bulkhead-kev`, 33 tests): Live `/proc` + `goblin` ELF RAM-KEV reachability profiler and post-disclosure `.bee` OCI admission, shadow gate, and watchdog.
+  - Entrypoints: `RamKevProfiler`, `KevCatalog`, `RamKevReport`, `KevReachabilityStatus` (`ReachableInRam`, `LoadedSymbolUnused`, `OnDiskNotMapped`, `UntrustedElfBuildId`), `inspect_elf_file`, `BeeAdmissionVerifier`, `BeeStaticTemplateSpec`, `BeePredicateEvaluator` (`BEE_SCAN_SLOTS = 8`, `BEE_MAX_MAP_ENTRIES = 64`), `build_bee_capsule_tar`, `ShadowGateEvaluator`, `TrafficCohort`, `AuthCohortWatchdog`, `BeeWatchdogCtrl`, `WatchdogDetachEvent`.
+- [`crates/bulkhead-daemon`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-daemon/src/lib.rs) (`crates/bulkhead-daemon`, 15 tests, binary `bulkheadd`): Async Tokio daemon runtime, Helm ConfigMap TOML loader, bounded 64 KiB UDS bridges, and replay scenarios.
+  - Entrypoints: `BulkheadDaemon`, `DaemonConfig`, `DaemonMode` (`Observe`, `Enforce`), `load_build_trust_bundle_file`, `spawn_trigger_server`, `send_kill_signal_uds`, `send_containment_trigger_uds`, `read_ndjson_line_bounded`, `build_27s_breakout_graph`, `build_default_kev_catalog`.
+- [`crates/bulkhead-cli`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-cli/src/main.rs) (`crates/bulkhead-cli`, 7 tests, binary `bulkhead`): Operator CLI wrapping all 7 library crates with global `--json` output.
+
+## Linux eBPF CO-RE Layer
+
+All kernel programs live in [`bpf/`](https://github.com/xonoxitron/bulkhead/blob/main/bpf/README.md) (dual-licensed `Apache-2.0 OR GPL-2.0`, compiled with `clang -target bpf -O2 -g -Wall -Werror`, validated via [`bpf/verifier_audit.py`](https://github.com/xonoxitron/bulkhead/blob/main/bpf/verifier_audit.py)):
+
+- [`bpf/include/bulkhead_common.h`](https://github.com/xonoxitron/bulkhead/blob/main/bpf/include/bulkhead_common.h): Single source of truth for 64-byte `struct causal_edge` (`_Static_assert` verified for size/alignment/offsets), `struct task_taint_ctx` (40B), `struct inode_taint_ctx` (24B), `struct cgroup_backpressure_cfg` (32B), `struct bpfence_rule_param` (40B), `struct bee_shield_param` (48B), `struct bee_watchdog_ctrl` (24B), `struct siphash_key_cfg` (24B), inline loop-free 15-byte `bulkhead_siphash24_mac12`, pinned 4 MiB `bulkhead_events` (`BPF_MAP_TYPE_RINGBUF`), and `bulkhead_task_taint` (`BPF_MAP_TYPE_TASK_STORAGE`).
+- [`bpf/agentsight_tls.bpf.c`](https://github.com/xonoxitron/bulkhead/blob/main/bpf/agentsight_tls.bpf.c) (`948` insns): `SEC("uprobe/SSL_write")`, `SEC("uprobe/SSL_read")`, `SEC("uretprobe/SSL_read")`. Scans 256B TLS plaintext headers in per-CPU scratch (`agentsight_scan_scratch`), parses 32-hex `X-Caplock-Lineage`, verifies SipHash-2-4 `MAC12` against `bulkhead_siphash_key`, monotonically joins `(C, I)` taint into `bulkhead_task_taint`, and emits `BULKHEAD_OP_TLS`.
+- [`bpf/actplane_lsm.bpf.c`](https://github.com/xonoxitron/bulkhead/blob/main/bpf/actplane_lsm.bpf.c) (`1,271` insns): `SEC("lsm/task_alloc")`, `SEC("lsm/bprm_check_security")`, `SEC("lsm/file_open")`, `SEC("lsm/socket_connect")`, `SEC("lsm/mmap_file")`. Propagates kernel `(C, I)` taint across forks/execs/CoW/pipes (`bulkhead_inode_taint`), monitors passive `CHeaT` canaries (`bulkhead_canary_inodes`), tracks `memfd`/`PROT_EXEC`, and enforces 70% watermark per-cgroup backpressure (`bulkhead_cgroup_bp`).
+- [`bpf/bpfence_fsm.bpf.c`](https://github.com/xonoxitron/bulkhead/blob/main/bpf/bpfence_fsm.bpf.c) (`1,012` insns): `SEC("lsm/socket_connect")`, `SEC("lsm/file_open")`. Enforces deterministic soft-fence/min-cut rules (`bulkhead_fence_rules`), protects `w = ∞` shared pools (`bulkhead_immutable_pools`) with Split-Isolation, blocks IMDS `169.254.169.254` and protected secret inodes (`bulkhead_protected_inodes`) on Hard Context Split violations, and evaluates bounded (`<=8` slot) static `.bee` predicates (`bulkhead_bee_shields`) gated by instant atomic disable (`bulkhead_bee_watchdog`).
+
+## Wire Protocols & Cross-Repo Interop
+
+Normative reference: [`docs/protocols/AIRLOCK_MINCUT_AND_BEE.md`](https://github.com/xonoxitron/bulkhead/blob/main/docs/protocols/AIRLOCK_MINCUT_AND_BEE.md). Do not alter canonical URI namespaces or domain separators.
+
+### 1. Fixed 64-Byte `CausalEdge` Kernel RingBuf ABI (`#[repr(C, align(8))]`)
+- `0..8`: `ts_ns: u64` (monotonic `ktime_ns`)
+- `8..16`: `cgroup_id: u64` (cgroup v2 container/pod anchor)
+- `16..24`: `pid_tgid: u64` (`(tgid << 32) | pid`)
+- `24..32`: `parent_pid_tgid: u64` (causal parent)
+- `32..40`: `obj_id: u64` (`sock_cookie | (dev<<32 | ino) | memfd_id`)
+- `40..48`: `lineage_epoch: u64` (bytes `0..8` of `X-Caplock-Lineage`)
+- `48..52`: `taint_c: u32` (bytes `8..12`, 32 confidentiality bits: `PII=0x01`, `IAM_CREDS=0x02`, `KMS_KEYS=0x04`, `PROD_DB=0x08`, `SSH_KEYS=0x10`, `FIN_LEDGER=0x20`, `PROPRIETARY_SRC=0x40`, `HEALTH_PHI=0x80`)
+- `52..54`: `taint_i: u16` (bytes `12..14`, integrity lattice: `ROOT=0x0001`, `SIGNED=0x0002`, `INT_DB=0x0004`, `UNTRUSTED=0x0008`, `TAINT_I_VIOLATION=0x8000`)
+- `54..55`: `op_code: u8` (`1=FORK`, `2=EXEC`, `3=OPEN`, `4=MMAP_X`, `5=MEMFD`, `6=CONNECT`, `7=TLS`, `8=BPF`, `9=CANARY`)
+- `55..56`: `flags: u8` (`0x01=SHARED_DAEMON`, `0x02=ANON_EXEC`, `0x04=SOFT_FENCED`, `0x08=BACKPRESSURE`)
+- `56..58`: `lineage_flags: u16` (bytes `14..16` of `X-Caplock-Lineage`: `(mac12 << 4) | cap_bits`)
+- `58..64`: `_reserved: [u8; 6]` (explicit zero padding)
+
+### 2. Fixed 16-Byte `X-Caplock-Lineage` (`LineageTaint/v1`)
+- Wire encoding: exact 32-char lowercase hex in HTTP/gRPC/MCP `X-Caplock-Lineage`, W3C `baggage: caplock-lineage=<32-hex>`, env `CAPLOCK_LINEAGE=<32-hex>`, or `/run/bulkhead/lineage.sock`.
+- Big-endian layout: `epoch_prefix: u64` (`0..8`) || `taint_c: u32` (`8..12`) || `taint_i: u16` (`12..14`) || `flags: u16` (`14..16`, low 4 bits `OOB_SEAL=0x1`, `EBDP_OK=0x2`, `SANDBOXED=0x4`, `CANARY_ON=0x8`; upper 12 bits `MAC12` = truncated SipHash-2-4 over 15 bytes `bytes[0..14] || (flags & 0x0F)` keyed by 16-byte node-local SPIFFE session secret).
+- Hard Context Split invariant: `taint_c != 0 && (taint_i & 0x0008) != 0` sets `TAINT_I_VIOLATION (0x8000)`.
+
+### 3. Bidirectional UDS NDJSON Control Plane (`AF_UNIX SOCK_STREAM`, max `65,536` bytes/frame)
+- Inbound (`CAPLOCK` -> `BULKHEAD`): `/run/bulkhead/trigger.sock` (`BULKHEAD_TRIGGER_SOCK`) accepts `\n`-delimited `ContainmentTriggerV1` (`schema: "containment_trigger/v1"`, domain sep `b"containment_trigger/v1\0"`, RFC 8785 JCS + Ed25519 `verify_strict`, 30s freshness window, reasons `CHEAT_CANARY_HIT | EBDP_SUBSTITUTION | MANIFEST_DRIFT | TAINT_VIOLATION`) and replies with `UdsAck`.
+- Outbound (`BULKHEAD` -> `CAPLOCK`): `/run/caplock/control.sock` (`CAPLOCK_CONTROL_SOCK`) emits `\n`-delimited `KillSignalV1` (`schema: "killsignal/v1"`, domain sep `b"killsignal/v1\0"`, reasons `AIRLOCK_MINCUT | JIT_LLM_EXEC | CHEAT_CANARY | ACTPLANE_TAINT_EXFIL | BACKPRESSURE_FLOOD`).
+- Binary fast revocation frame: 92-byte `EpochRevocationFrameV1` (`28 B` header + `64 B` Ed25519 signature).
+
+### 4. IRONFORGE, OCSF, EU CRA & `.bee` Contracts
+- `BuildTrustBundle/v1`: `in-toto` Statement v1 (`https://in-toto.io/Statement/v1`), `predicateType: "https://ironforge.dev/BuildTrustBundle/v1"`, DSSE v1.0 PAE (`application/vnd.in-toto+json`), Ed25519 `verify_strict`; BULKHEAD consumes `predicate.bulkhead_handoff` (`elf_build_ids`, `shared_daemon_profile`, `expected_service_edges`, `kev_symbol_map`).
+- OCSF v1.3.0 & Feedback: `ObservedEdgeV1` (`ocsf.bulkhead.observed_edge/v1`, DSSE predicate `https://bulkhead.dev/ObservedEdges/v1`), `OcsfSecurityFinding` (`ocsf.bulkhead.security_finding/v1`, DSSE predicate `https://bulkhead.dev/OcsfSecurityFinding/v1`), `CausalSubgraph` (`b"ocsf.causal_subgraph/v1\0"`).
+- EU CRA Forensics: `EuCraIncidentBundleV1` (`bulkhead.eu_cra.incident_bundle/v1`, `EU-2024-2847`, `<=24h` early warning) inside `.tar.gz` with RFC 6962 BLAKE3 Merkle `manifest.json` (`b"bulkhead.forensic.manifest/v1\0"`).
+- `.bee` Shield OCI Contract: media type `application/vnd.bulkhead.bee.v1+tar`, manifest `bulkhead.bee.manifest/v1` (`b"bulkhead.bee.manifest/v1\0"`), template `bulkhead.bee.template/v1`, `ttl_days <= 14`, watchdog detach `bulkhead.bee.watchdog_detach/v1`.
+
+## CLI & Daemon Reference
+
+- **`bulkhead` CLI** (global `--json` flag on every subcommand):
+  - `bulkhead demo [--out-bundle <path>]` — Self-contained 7-layer 27-Second Cyberpandemic Breakout live execution (`~74 ms`).
+  - `bulkhead watch [--live-proc] [--replay <ndjson>] [--shadow-sim] [--ram-kev] [--bundle <dsse.json>] [--ironforge-pubkey <hex|path>] [--mode observe|enforce] [--max-collateral 0.05]` — Live causal view, SIEM compression, shadow min-cut & RAM-KEV.
+  - `bulkhead ram-kev [--self | --pid <u32> | --all] [--catalog <json>] [--bundle <dsse.json>] [--proc-root /proc] [--sysroot <dir>]` — Live Linux `/proc` + `goblin` ELF reachability audit.
+  - `bulkhead mincut-sim [--builtin-27s-breakout | --graph <ndjson>] [--max-collateral 0.05]` — Airlock Dinic min-cut vs Naive Process-Kill vs Host Quarantine comparison.
+  - `bulkhead forensics-snap [--out <tar.gz>] [--root /] [--proc-root /proc] [--pid <u32>] [--sign-key <hex|path>]` — Atomic pre-prune `/proc`, `memfd`, persistence hunt & signed EU CRA `.tar.gz` capture.
+  - `bulkhead forensics-verify <bundle> --pubkey <hex|path> [--extract-to <dir>]` — Verifies Ed25519, DSSE PAE, and BLAKE3 Merkle archive integrity.
+  - `bulkhead shield verify <manifest.json> --payload <template.json> --pubkey <hex|path> [--now <unix_s>]` & `bulkhead shield shadow-test [--auth-samples 10000] [--unauth-flood 10000]` — Post-disclosure `.bee` admission & RT-5/RT-6 proof.
+  - `bulkhead serve [--trigger-sock <path>] [--caplock-sock <path>] [--bundle <dsse.json>] [--ironforge-pubkey <hex|path>] [--node-key <hex|path>] [--caplock-pubkey <hex|path>] [--lineage-key <32-hex>] [--mode enforce|observe] [--observed-edges-out <ndjson>]` — Live async UDS containment server.
+  - `bulkhead doctor` — Linux kernel, BTF CO-RE, BPF LSM, and cgroup v2 readiness diagnostics.
+- **`bulkheadd` Daemon** ([`crates/bulkhead-daemon/src/main.rs`](https://github.com/xonoxitron/bulkhead/blob/main/crates/bulkhead-daemon/src/main.rs)): Precedence `CLI flags > --config <bulkhead.toml> > env (BULKHEAD_MODE, BULKHEAD_SHADOW_SIM, BULKHEAD_RAM_KEV, BULKHEAD_MAX_BLAST_PCT, BULKHEAD_TRIGGER_SOCK, CAPLOCK_CONTROL_SOCK) > safe observe defaults`.
+- **Kubernetes & Docker:** [`deploy/helm/bulkhead/Chart.yaml`](https://github.com/xonoxitron/bulkhead/blob/main/deploy/helm/bulkhead/Chart.yaml), [`deploy/helm/bulkhead/values.yaml`](https://github.com/xonoxitron/bulkhead/blob/main/deploy/helm/bulkhead/values.yaml), [`Dockerfile`](https://github.com/xonoxitron/bulkhead/blob/main/Dockerfile), [`docker-compose.yml`](https://github.com/xonoxitron/bulkhead/blob/main/docker-compose.yml) (`privileged: false`, `readOnlyRootFilesystem: true`, `CAP_BPF`/`CAP_PERFMON`/`CAP_SYS_PTRACE`, `150Mi` limit).
+
+## Documentation
+
+- [README.md](https://github.com/xonoxitron/bulkhead/blob/main/README.md) (`README.md`): Overview, measured benchmarks, live `bulkhead demo` output, quickstart, crate table, and ecosystem map.
+- [ARCHITECTURE.md](https://github.com/xonoxitron/bulkhead/blob/main/ARCHITECTURE.md) (`ARCHITECTURE.md`): TCB boundaries, data/control flow diagrams, 8-crate breakdown, and latency/CPU/RSS budgets.
+- [THREAT_MODEL.md](https://github.com/xonoxitron/bulkhead/blob/main/THREAT_MODEL.md) (`THREAT_MODEL.md`): Adaptive red-team hardening matrix (`RT-1` through `RT-12`), excised anti-patterns, and coverage boundaries.
+- [docs/protocols/AIRLOCK_MINCUT_AND_BEE.md](https://github.com/xonoxitron/bulkhead/blob/main/docs/protocols/AIRLOCK_MINCUT_AND_BEE.md) (`docs/protocols/AIRLOCK_MINCUT_AND_BEE.md`): Formal wire ABI, mathematical min-cut formulation, and `.bee` admission gates.
+- [docs/GETTING_STARTED.md](https://github.com/xonoxitron/bulkhead/blob/main/docs/GETTING_STARTED.md) (`docs/GETTING_STARTED.md`): Native Rust development, Docker CO-RE builds, observe-only onboarding, and Helm rollout.
+- [SECURITY.md](https://github.com/xonoxitron/bulkhead/blob/main/SECURITY.md) (`SECURITY.md`): Vulnerability scope, GitHub Private Vulnerability Reporting, and EU CRA disclosure SLAs.
+- [CHANGELOG.md](https://github.com/xonoxitron/bulkhead/blob/main/CHANGELOG.md) (`CHANGELOG.md`): Release history and hardening summary.
+- [examples/27s_breakout_edges.ndjson](https://github.com/xonoxitron/bulkhead/blob/main/examples/27s_breakout_edges.ndjson) & [examples/sample_kev_catalog.json](https://github.com/xonoxitron/bulkhead/blob/main/examples/sample_kev_catalog.json): Ready-to-run replay and RAM-KEV fixtures.
+
+## Build, Test & Verification Commands
+
+```bash
+# Formatting, strict lints, and rustdoc gate (zero warnings)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# Full native Rust workspace test suite (212 tests, zero clang required)
+cargo test --workspace
+
+# Static eBPF CO-RE verifier & 64-byte wire-ABI audit (35/35 checks)
+python3 bpf/verifier_audit.py && make -C bpf clean
+
+# Release binaries (bulkhead CLI + bulkheadd daemon)
+cargo build --release -p bulkhead-cli -p bulkhead-daemon
+
+# Optional container CO-RE build & Helm validation
+docker build -t bulkhead:local .
+helm lint deploy/helm/bulkhead
+```
+
+## Ecosystem
+
+- [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge): Deterministic Rust + Datalog CI/CD security control plane producing signed `BuildTrustBundle/v1` and `IntentSeal/v1` consumed by BULKHEAD.
+- [xonoxitron/caplock](https://github.com/xonoxitron/caplock): Cross-OS Rust cryptographic capability & FIDES `(C,I)` taint mesh exchanging `X-Caplock-Lineage`, `ContainmentTrigger/v1`, and `KillSignal/v1` with BULKHEAD.
+- [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead): This repository — Linux eBPF CO-RE causal flight recorder, sub-200ms Airlock min-cut, live RAM-KEV, and atomic EU CRA forensics.

@@ -1,20 +1,20 @@
-# Default repository owners
-* @bulkhead-sec/maintainers
+# Default repository owner
+* @xonoxitron
 
 # Kernel eBPF CO-RE templates & verifier gates require kernel security review
-/bpf/ @bulkhead-sec/kernel-security
-/.github/workflows/ebpf-verify.yml @bulkhead-sec/kernel-security
+/bpf/ @xonoxitron
+/.github/workflows/ebpf-verify.yml @xonoxitron
 
 # Canonical wire contracts & interop specs
-/crates/bulkhead-protocol/ @bulkhead-sec/protocol-reviewers
-/docs/protocols/ @bulkhead-sec/protocol-reviewers
+/crates/bulkhead-protocol/ @xonoxitron
+/docs/protocols/ @xonoxitron
 
 # Containment, KEV/.bee loader, and threat model
-/crates/bulkhead-mincut/ @bulkhead-sec/containment-reviewers
-/crates/bulkhead-kev/ @bulkhead-sec/containment-reviewers
-/THREAT_MODEL.md @bulkhead-sec/security-team
-/SECURITY.md @bulkhead-sec/security-team
+/crates/bulkhead-mincut/ @xonoxitron
+/crates/bulkhead-kev/ @xonoxitron
+/THREAT_MODEL.md @xonoxitron
+/SECURITY.md @xonoxitron
 
 # Cloud-native deployment manifests
-/deploy/helm/ @bulkhead-sec/platform-infra
-/Dockerfile @bulkhead-sec/platform-infra
+/deploy/helm/ @xonoxitron
+/Dockerfile @xonoxitron

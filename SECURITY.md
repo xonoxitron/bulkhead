@@ -29,8 +29,8 @@ Because **BULKHEAD** operates at the Linux host/kernel containment boundary, we 
 
 Instead, report privately via one of the following channels:
 
-- **GitHub Security Advisories:** Use the *"Report a vulnerability"* button in the repository's **Security** tab.
-- **Encrypted Email:** Send details to `security@bulkhead-sec.org` with a minimal reproduction, affected crate or BPF template, kernel version (`uname -a`), and impact assessment.
+1. **GitHub Private Vulnerability Reporting** *(preferred)*: Submit an advisory at [`https://github.com/xonoxitron/bulkhead/security/advisories/new`](https://github.com/xonoxitron/bulkhead/security/advisories/new) with a minimal reproduction, affected crate or BPF template, kernel version (`uname -a`), and impact assessment.
+2. **Direct Maintainer Contact:** Contact [`@xonoxitron`](https://github.com/xonoxitron) privately via GitHub if GitHub Security Advisories are unavailable.
 
 ### Response SLAs
 

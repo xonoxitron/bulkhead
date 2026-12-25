@@ -71,6 +71,7 @@ COPY --from=rust-builder /src/target/release/bulkhead /usr/local/bin/bulkhead
 
 LABEL org.opencontainers.image.title="BULKHEAD" \
       org.opencontainers.image.description="eBPF CO-RE Causal Flight Recorder & Sub-200ms Min-Cut Containment Daemon" \
+      org.opencontainers.image.source="https://github.com/xonoxitron/bulkhead" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV BULKHEAD_BPF_DIR=/opt/bulkhead/bpf \

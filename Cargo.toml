@@ -16,9 +16,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
-repository = "https://github.com/bulkhead-sec/bulkhead"
-homepage = "https://github.com/bulkhead-sec/bulkhead"
-authors = ["BULKHEAD Authors"]
+repository = "https://github.com/xonoxitron/bulkhead"
+homepage = "https://github.com/xonoxitron/bulkhead"
+authors = ["Matteo Pisani (@xonoxitron)"]
 keywords = ["ebpf", "security", "containment", "min-cut", "ocsf"]
 categories = ["command-line-utilities", "network-programming", "os::linux-apis"]
 

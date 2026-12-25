@@ -9,6 +9,9 @@ This guide covers building and testing **BULKHEAD** natively in Rust, compiling 
 All 8 Rust crates—including live Linux `/proc` & ELF RAM-KEV inspection, Dinic min-cut, 3-signal JIT-LLM sniffer, atomic persistence forensics, `.bee` shadow-replay verifier, daemon IPC, and CLI—compile and run natively on Linux:
 
 ```bash
+# Clone the repository
+git clone https://github.com/xonoxitron/bulkhead.git && cd bulkhead
+
 # Check workspace compilation
 cargo check --workspace
 

@@ -3,9 +3,10 @@
 </p>
 
 <p align="center">
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20eBPF%20CO--RE-FFB300?style=flat-square&logo=githubactions&logoColor=0E1116&labelColor=0E1116" alt="CI Status"/></a>
+  <a href="https://github.com/xonoxitron/bulkhead/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/bulkhead/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI&labelColor=0E1116" alt="CI Status"/></a>
+  <a href="https://github.com/xonoxitron/bulkhead/actions/workflows/ebpf-verify.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/bulkhead/ebpf-verify.yml?branch=main&style=flat-square&logo=linux&logoColor=white&label=eBPF%20CO-RE&labelColor=0E1116" alt="eBPF CO-RE Verify"/></a>
+  <a href="https://github.com/xonoxitron/bulkhead/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Version-v0.1.0-FFB300?style=flat-square&labelColor=0E1116" alt="Version v0.1.0"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-FFB300?style=flat-square&labelColor=0E1116" alt="Apache-2.0 License"/></a>
-  <a href=".github/workflows/ebpf-verify.yml"><img src="https://img.shields.io/badge/Kernel-eBPF%20CO--RE%20(Linux%205.7%2B)-FF3D00?style=flat-square&logo=linux&logoColor=FFFFFF&labelColor=0E1116" alt="eBPF CO-RE"/></a>
   <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Ring--0%20SPOF-Zero%20Kernel%20Modules-FFB300?style=flat-square&labelColor=0E1116" alt="Zero Ring-0 SPOF"/></a>
   <a href="docs/protocols/AIRLOCK_MINCUT_AND_BEE.md"><img src="https://img.shields.io/badge/Containment-Sub--200ms%20Dinic%20Min--Cut-FF3D00?style=flat-square&labelColor=0E1116" alt="Sub-200ms Min-Cut"/></a>
   <a href="THREAT_MODEL.md"><img src="https://img.shields.io/badge/Runtime%20LLMs-0%25%20In%20Fast%20Path-FFB300?style=flat-square&labelColor=0E1116" alt="Zero Runtime LLMs"/></a>
@@ -226,14 +227,35 @@ The DaemonSet runs with a **read-only root filesystem**, `privileged: false`, an
 
 ---
 
+## `xonoxitron` Deterministic AI-Security Stack
+
+**IRONFORGE**, **CAPLOCK**, and **BULKHEAD** each run **100% standalone** on Day 1 and compose seamlessly across the full autonomous-software lifecycle over four open Apache-2.0 wire contracts (`IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, and `KillSignal/v1` / `OCSF ObservedEdge`):
+
+| Repository | Plane | License | Core Role |
+| :--- | :--- | :---: | :--- |
+| 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) | Build & Merge Control Plane | Apache-2.0 | Hermetic TR39/MCP `context.lock`, cumulative $N$-PR Datalog boundary ledger, Mutant-PoC ProofLock, RFC 9591 FROST `IntentSeal/v1`, and signed EU CRA 2027 `BuildTrustBundle/v1` |
+| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | Cross-OS L7 Authority & IFC Mesh | Apache-2.0 | `3 µs` offline Biscuit capability tokens, `FIDES` `(C,I)` dynamic taint gate, `<50 ms` recursive epoch revocation, `CHeaT` tripwires, and keyless LLM inference broker |
+| ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | Linux eBPF Host Containment Plane | Apache-2.0 | Verifier-safe eBPF CO-RE 64B causal flight recorder, sub-200ms Airlock Dinic min-cut, live RAM-KEV ELF reachability, JIT-LLM malware sniffer, and `<24h` atomic EU CRA forensics |
+
+Related security & bare-metal projects by [`@xonoxitron`](https://github.com/xonoxitron): [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) · [`boresight`](https://github.com/xonoxitron/boresight) · [`metamorph`](https://github.com/xonoxitron/metamorph) · [`asmie`](https://github.com/xonoxitron/asmie) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio)
+
+---
+
 ## Documentation & Governance
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — TCB boundaries, memory/CPU budgets, kernel fallback paths, and 4-protocol interop
 - [THREAT_MODEL.md](THREAT_MODEL.md) — Adaptive red-team matrix (RT-1 through RT-12), excised anti-patterns, and residual risks
 - [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) — Local development, Docker multi-stage CO-RE builds, and K8s rollout
 - [docs/protocols/AIRLOCK_MINCUT_AND_BEE.md](docs/protocols/AIRLOCK_MINCUT_AND_BEE.md) — Formal wire & mathematical specification for Dinic min-cut, 64B `CausalEdge`, 16B `X-Caplock-Lineage`, and `.bee` shields
+- [llms.txt](llms.txt) — Machine-readable coding-agent & LLM repository index (`llmstxt.org` specification)
 - [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
+
+## Keywords
+
+Linux eBPF CO-RE · BPF LSM · runtime security · EDR alternative · causal flight recorder · Dinic min-cut containment · shared-daemon split isolation · live RAM-KEV · CISA KEV reachability · JIT-LLM malware detection · SIEM compression · OCSF · atomic container forensics · EU CRA 24h reporting · Kubernetes DaemonSet · zero kernel modules · Rust security
 
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). Static eBPF CO-RE kernel programs under `bpf/` are dual-licensed Apache-2.0 / GPL-2.0 for Linux kernel helper compatibility.
+
+Created by **Matteo Pisani ([@xonoxitron](https://github.com/xonoxitron))**.

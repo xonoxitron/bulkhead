@@ -4,7 +4,9 @@ description: BULKHEAD — Verifier-safe Linux eBPF CO-RE Causal Flight Recorder 
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-home: https://github.com/bulkhead-sec/bulkhead
+home: https://github.com/xonoxitron/bulkhead
+sources:
+  - https://github.com/xonoxitron/bulkhead
 keywords:
   - ebpf
   - security
@@ -13,5 +15,5 @@ keywords:
   - ocsf
   - kev
 maintainers:
-  - name: BULKHEAD Maintainers
-    email: maintainers@bulkhead-sec.org
+  - name: "Matteo Pisani (@xonoxitron)"
+    url: https://github.com/xonoxitron
