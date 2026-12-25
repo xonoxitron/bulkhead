@@ -1,0 +1,85 @@
+{
+  "advisories": [
+    {
+      "cve_id": "CVE-2024-2961",
+      "kev_catalog_entry": true,
+      "purl": "pkg:deb/ubuntu/glibc@2.39",
+      "library_patterns": ["libc.so"],
+      "vulnerable_symbols": ["iconv_open", "iconv"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2026-41022",
+      "kev_catalog_entry": true,
+      "purl": "pkg:deb/debian/openssl@3.0.11",
+      "library_patterns": ["libssl.so"],
+      "vulnerable_symbols": ["SSL_do_handshake"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2026-41023",
+      "kev_catalog_entry": true,
+      "purl": "pkg:deb/debian/openssl@3.0.11",
+      "library_patterns": ["libssl.so"],
+      "vulnerable_symbols": ["SSL_legacy_unused_cipher"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2023-38545",
+      "kev_catalog_entry": true,
+      "purl": "pkg:deb/debian/curl@8.3.0",
+      "library_patterns": ["libcurl.so"],
+      "vulnerable_symbols": ["curl_easy_perform"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2023-45853",
+      "kev_catalog_entry": false,
+      "purl": "pkg:deb/debian/zlib@1.3.0",
+      "library_patterns": ["libz.so"],
+      "vulnerable_symbols": ["zipOpenNewFileInZip4_64"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2024-25062",
+      "kev_catalog_entry": false,
+      "purl": "pkg:deb/debian/libxml2@2.12.4",
+      "library_patterns": ["libxml2.so"],
+      "vulnerable_symbols": ["xmlValidateDocument"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2024-3094",
+      "kev_catalog_entry": true,
+      "purl": "pkg:deb/debian/xz-utils@5.6.0",
+      "library_patterns": ["liblzma.so"],
+      "vulnerable_symbols": ["lzma_stream_decoder"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2023-4863",
+      "kev_catalog_entry": true,
+      "purl": "pkg:deb/debian/libwebp@1.3.1",
+      "library_patterns": ["libwebp.so"],
+      "vulnerable_symbols": ["WebPDecodeRGBA"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2024-45490",
+      "kev_catalog_entry": false,
+      "purl": "pkg:deb/debian/expat@2.6.2",
+      "library_patterns": ["libexpat.so"],
+      "vulnerable_symbols": ["XML_ParseBuffer"],
+      "affected_build_ids": []
+    },
+    {
+      "cve_id": "CVE-2024-28182",
+      "kev_catalog_entry": false,
+      "purl": "pkg:deb/debian/nghttp2@1.60.0",
+      "library_patterns": ["libnghttp2.so"],
+      "vulnerable_symbols": ["nghttp2_session_mem_recv2"],
+      "affected_build_ids": []
+    }
+  ],
+  "trusted_elf_build_ids": []
+}

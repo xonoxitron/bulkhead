@@ -1,0 +1,36 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "bulkhead.fullname" . }}
+  labels:
+    {{- include "bulkhead.labels" . | nindent 4 }}
+rules:
+  # Read-only pod/namespace/node metadata for cgroup-to-SPIFFE/workload enrichment
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes", "services"]
+    verbs: ["get", "list", "watch"]
+  # Read-only workload metadata for BuildTrustBundle/v1 and shared-daemon mapping
+  - apiGroups: ["apps"]
+    resources: ["deployments", "daemonsets", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  # Emit containment & RAM-KEV Kubernetes events
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "bulkhead.fullname" . }}
+  labels:
+    {{- include "bulkhead.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "bulkhead.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "bulkhead.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

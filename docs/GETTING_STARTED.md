@@ -1,0 +1,91 @@
+# Getting Started with BULKHEAD
+
+This guide covers building and testing **BULKHEAD** natively in Rust, compiling static eBPF CO-RE objects via Docker, running observe-only discovery, and deploying to Kubernetes with Helm.
+
+---
+
+## 1. Local Native Development (Zero `clang` Required)
+
+All 8 Rust crates—including live Linux `/proc` & ELF RAM-KEV inspection, Dinic min-cut, 3-signal JIT-LLM sniffer, atomic persistence forensics, `.bee` shadow-replay verifier, daemon IPC, and CLI—compile and run natively on Linux:
+
+```bash
+# Check workspace compilation
+cargo check --workspace
+
+# Run formatting, strict clippy lints, and all tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## 2. Building Static eBPF CO-RE Objects + Container Image
+
+If `clang`, `llvm`, and `libbpf-dev` are not installed on your workstation, build the complete multi-stage container image with Docker:
+
+```bash
+docker build -t bulkhead:local .
+```
+
+The `bpf-builder` stage automatically compiles any `bpf/*.bpf.c` CO-RE templates targeting the host architecture (`x86_64` or `arm64`), verifies ELF `Linux BPF` headers and `.BTF` metadata, and bundles the resulting `.bpf.o` files with stripped `bulkheadd` and `bulkhead` binaries.
+
+Run locally with Docker Compose in observe-only mode (`privileged: false`, read-only rootfs, `150 MB` cgroup memory limit):
+
+```bash
+docker compose up --build
+```
+
+---
+
+## 3. `<5-Minute` Observe-Only Onboarding
+
+Start with zero-disruption observation and shadow min-cut simulation:
+
+```bash
+# Run the self-contained 7-layer 27-Second Cyberpandemic Breakout live replay
+bulkhead demo
+
+# Observe causal telemetry, simulate min-cut blast radii, and profile live RAM-KEV exposure
+bulkhead watch --replay examples/27s_breakout_edges.ndjson --shadow-sim --ram-kev
+bulkhead watch --live-proc --ram-kev
+
+# Audit live running ELF processes and loaded shared objects for RAM-reachable KEVs
+bulkhead ram-kev --self --catalog examples/sample_kev_catalog.json
+bulkhead ram-kev --all
+
+# Simulate collateral-capped Airlock Dinic min-cut vs Naive Process-Kill vs Host Quarantine
+bulkhead mincut-sim --builtin-27s-breakout --max-collateral 0.05
+
+# Run host readiness & capability diagnostics (Linux BTF, BPF LSM, cgroup v2)
+bulkhead doctor
+```
+
+---
+
+## 4. Kubernetes Helm Deployment
+
+Install the least-privilege DaemonSet across EKS, AKS, GKE, or bare-metal Linux 5.7+ clusters:
+
+```bash
+helm install bulkhead ./deploy/helm/bulkhead \
+  --namespace bulkhead-system \
+  --create-namespace \
+  --set daemon.mode=observe \
+  --set daemon.shadowSim=true \
+  --set daemon.ramKev=true
+```
+
+### Validating the Helm Chart Locally
+
+```bash
+helm lint deploy/helm/bulkhead
+helm template bulkhead deploy/helm/bulkhead
+```
+
+### Graduating to Active Containment (`enforce` mode)
+
+1. Run `--mode observe --shadow-sim` for 24–72 hours to verify `shared_daemon_profile` immutable pools and SIEM compression ratio (`60%–80%`).
+2. Load `IRONFORGE`'s signed `BuildTrustBundle/v1` to pre-seed expected service edges, ELF Build-IDs, and immutable shared pools.
+3. Connect `CAPLOCK`'s Unix sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`) so Shared-Daemon Split-Isolation dispatches `<50 ms` `KillSignal/v1` revocations.
+4. Upgrade Helm values to `daemon.mode=enforce` with `daemon.maxBlastPct=1.0`.

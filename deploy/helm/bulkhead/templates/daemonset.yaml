@@ -1,0 +1,131 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "bulkhead.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bulkhead.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "bulkhead.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bulkhead.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "bulkhead.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.priorityClassName }}
+      priorityClassName: {{ .Values.priorityClassName }}
+      {{- end }}
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: bulkheadd
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config"
+            - "/etc/bulkhead/bulkhead.toml"
+            - "--mode"
+            - {{ .Values.daemon.mode | quote }}
+            {{- if .Values.daemon.shadowSim }}
+            - "--shadow-sim"
+            {{- end }}
+            {{- if .Values.daemon.ramKev }}
+            - "--ram-kev"
+            {{- end }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.daemon.logLevel | quote }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/bulkhead
+              readOnly: true
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+            - name: btf-vmlinux
+              mountPath: /sys/kernel/btf/vmlinux
+              readOnly: true
+            - name: host-proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: run-bulkhead
+              mountPath: /run/bulkhead
+            - name: run-caplock
+              mountPath: /run/caplock
+            - name: forensics-staging
+              mountPath: /var/lib/bulkhead/forensics
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "bulkhead.fullname" . }}-config
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        - name: btf-vmlinux
+          hostPath:
+            path: /sys/kernel/btf/vmlinux
+            type: File
+        - name: host-proc
+          hostPath:
+            path: /proc
+            type: Directory
+        - name: run-bulkhead
+          hostPath:
+            path: /run/bulkhead
+            type: DirectoryOrCreate
+        - name: run-caplock
+          hostPath:
+            path: /run/caplock
+            type: DirectoryOrCreate
+        - name: forensics-staging
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

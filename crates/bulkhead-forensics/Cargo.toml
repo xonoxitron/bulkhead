@@ -1,0 +1,31 @@
+[package]
+name = "bulkhead-forensics"
+description = "Atomic pre-prune persistence forensics: CoW overlayfs diff, memfd/PROT_EXEC capture, cron/systemd/ld.so.preload/eBPF audit, and <24h EU CRA signed bundles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bulkhead-graph.workspace = true
+bulkhead-protocol.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

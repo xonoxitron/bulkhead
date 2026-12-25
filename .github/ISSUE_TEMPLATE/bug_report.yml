@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a bug in BULKHEAD (Rust daemon, CLI, Dinic min-cut, RAM-KEV, forensics, or eBPF CO-RE templates)
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **BULKHEAD**.
+        **For security vulnerabilities or containment bypasses, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.**
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - bulkhead-protocol
+        - bulkhead-graph
+        - bulkhead-mincut
+        - bulkhead-sniffer
+        - bulkhead-forensics
+        - bulkhead-kev
+        - bulkhead-daemon (bulkheadd)
+        - bulkhead-cli (bulkhead)
+        - bpf/ (eBPF CO-RE templates)
+        - Helm chart / Docker
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Clear, concise description of the unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Commands, input fixtures, or kernel hook conditions needed to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host & Kernel Environment
+      description: Output of `uname -a`, `rustc --version`, `bpftool --version`, and Kubernetes/container runtime details if applicable.
+      placeholder: |
+        - OS / Kernel: Linux 6.8.0 x86_64
+        - BPF LSM enabled (`cat /sys/kernel/security/lsm`):
+        - BULKHEAD version / commit:
+    validations:
+      required: true

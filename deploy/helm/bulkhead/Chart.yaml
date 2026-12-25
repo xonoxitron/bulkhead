@@ -1,0 +1,17 @@
+apiVersion: v2
+name: bulkhead
+description: BULKHEAD — Verifier-safe Linux eBPF CO-RE Causal Flight Recorder & Sub-200ms Min-Cut Containment DaemonSet (zero Ring-0 kernel modules).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/bulkhead-sec/bulkhead
+keywords:
+  - ebpf
+  - security
+  - runtime-containment
+  - min-cut
+  - ocsf
+  - kev
+maintainers:
+  - name: BULKHEAD Maintainers
+    email: maintainers@bulkhead-sec.org

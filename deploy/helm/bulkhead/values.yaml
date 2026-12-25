@@ -1,0 +1,77 @@
+image:
+  repository: ghcr.io/bulkhead-sec/bulkhead
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: true
+  annotations: {}
+  name: ""
+
+rbac:
+  create: true
+
+daemon:
+  # observe | enforce
+  mode: "observe"
+  shadowSim: true
+  ramKev: true
+  maxBlastPct: 1.0
+  ringbufBackpressurePct: 70
+  arenaMaxMb: 80
+  beeShieldsEnabled: false
+  beeMaxTtlDays: 14
+  logLevel: "info"
+  triggerSocketPath: "/run/bulkhead/trigger.sock"
+  caplockControlSocketPath: "/run/caplock/control.sock"
+  ocsfExportEndpoint: ""
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "9464"
+  prometheus.io/path: "/metrics"
+
+podLabels: {}
+
+priorityClassName: "system-node-critical"
+
+# Strictly non-privileged: zero Ring-0 kernel modules, read-only rootfs, least-privilege capabilities.
+securityContext:
+  privileged: false
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+    add:
+      - BPF
+      - PERFMON
+      - SYS_PTRACE
+
+# Hard node resource guardrails aligned with <5% CPU and <150 MB RSS SLA
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 150Mi
+
+nodeSelector:
+  kubernetes.io/os: linux
+
+tolerations:
+  - operator: Exists
+    effect: NoSchedule
+  - operator: Exists
+    effect: NoExecute
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1

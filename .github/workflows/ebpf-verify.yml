@@ -1,0 +1,84 @@
+name: eBPF CO-RE Verify
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bpf/**"
+      - "crates/bulkhead-protocol/**"
+      - "Makefile"
+      - "Dockerfile"
+      - ".github/workflows/ebpf-verify.yml"
+  pull_request:
+    paths:
+      - "bpf/**"
+      - "crates/bulkhead-protocol/**"
+      - "Makefile"
+      - "Dockerfile"
+      - ".github/workflows/ebpf-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-validate-bpf:
+    name: Compile CO-RE BPF & Validate ELF/BTF
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install eBPF CO-RE Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            llvm \
+            lld \
+            libbpf-dev \
+            libelf-dev \
+            zlib1g-dev \
+            bpftool \
+            linux-headers-generic \
+            make
+
+      - name: Generate vmlinux.h (BTF) if available
+        run: |
+          if [ -f /sys/kernel/btf/vmlinux ]; then
+            bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
+          fi
+
+      - name: Build & Validate Static eBPF CO-RE Objects
+        run: |
+          shopt -s nullglob
+          BPF_SRCS=(bpf/*.bpf.c)
+          if [ ${#BPF_SRCS[@]} -eq 0 ]; then
+            echo "No bpf/*.bpf.c sources present yet; toolchain verification succeeded."
+            clang --version
+            bpftool --version
+            exit 0
+          fi
+
+          for src in "${BPF_SRCS[@]}"; do
+            obj="${src%.c}.o"
+            echo "==> Compiling ${src} -> ${obj}"
+            clang -target bpf -O2 -g -Wall -Werror \
+              -D__TARGET_ARCH_x86 \
+              -I/usr/include/x86_64-linux-gnu \
+              -Ibpf \
+              -c "${src}" -o "${obj}"
+
+            echo "==> Validating ELF machine, sections, and BTF metadata for ${obj}"
+            llvm-readelf -h "${obj}" | grep -q "Linux BPF"
+            llvm-readelf -S "${obj}" | grep -q "\.BTF"
+            llvm-readelf -S "${obj}" | grep -q "\.maps\|maps" || true
+
+            echo "==> Checking license section and instruction count (<4096 static template cap)"
+            llvm-readelf -S "${obj}" | grep -q "license"
+            INSN_COUNT=$(llvm-objdump -d "${obj}" | grep -cE '^[[:space:]]+[0-9]+:' || true)
+            echo "    Instructions in ${obj}: ${INSN_COUNT}"
+            if [ "${INSN_COUNT}" -gt 4096 ]; then
+              echo "ERROR: ${obj} exceeds 4096-instruction static TCB cap (${INSN_COUNT})"
+              exit 1
+            fi
+          done

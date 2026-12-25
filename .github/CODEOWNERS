@@ -1,0 +1,20 @@
+# Default repository owners
+* @bulkhead-sec/maintainers
+
+# Kernel eBPF CO-RE templates & verifier gates require kernel security review
+/bpf/ @bulkhead-sec/kernel-security
+/.github/workflows/ebpf-verify.yml @bulkhead-sec/kernel-security
+
+# Canonical wire contracts & interop specs
+/crates/bulkhead-protocol/ @bulkhead-sec/protocol-reviewers
+/docs/protocols/ @bulkhead-sec/protocol-reviewers
+
+# Containment, KEV/.bee loader, and threat model
+/crates/bulkhead-mincut/ @bulkhead-sec/containment-reviewers
+/crates/bulkhead-kev/ @bulkhead-sec/containment-reviewers
+/THREAT_MODEL.md @bulkhead-sec/security-team
+/SECURITY.md @bulkhead-sec/security-team
+
+# Cloud-native deployment manifests
+/deploy/helm/ @bulkhead-sec/platform-infra
+/Dockerfile @bulkhead-sec/platform-infra

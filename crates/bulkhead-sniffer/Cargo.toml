@@ -1,0 +1,28 @@
+[package]
+name = "bulkhead-sniffer"
+description = "3-signal behavioral Host JIT-LLM Sniffer (HONESTCUE/PROMPTSTEAL/PROMPTFLUX) and passive 200-LoC CHeaT host canary tripwire."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+bulkhead-graph.workspace = true
+bulkhead-protocol.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

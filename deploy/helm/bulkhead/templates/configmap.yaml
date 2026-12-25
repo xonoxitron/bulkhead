@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bulkhead.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bulkhead.labels" . | nindent 4 }}
+data:
+  bulkhead.toml: |
+    [daemon]
+    mode = {{ .Values.daemon.mode | quote }}
+    shadow_sim = {{ .Values.daemon.shadowSim }}
+    ram_kev = {{ .Values.daemon.ramKev }}
+    max_blast_pct = {{ .Values.daemon.maxBlastPct }}
+    ringbuf_backpressure_pct = {{ .Values.daemon.ringbufBackpressurePct }}
+    arena_max_mb = {{ .Values.daemon.arenaMaxMb }}
+
+    [ipc]
+    trigger_socket = {{ .Values.daemon.triggerSocketPath | quote }}
+    caplock_control_socket = {{ .Values.daemon.caplockControlSocketPath | quote }}
+
+    [shields]
+    post_disclosure_bee_enabled = {{ .Values.daemon.beeShieldsEnabled }}
+    max_ttl_days = {{ .Values.daemon.beeMaxTtlDays }}
+    require_auth_cohort_shadow = true
+    auth_cohort_watchdog_ms = 10
+
+    [telemetry]
+    ocsf_export_endpoint = {{ .Values.daemon.ocsfExportEndpoint | quote }}
+    siem_compression_enabled = true

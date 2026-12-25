@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-labelledby="bulkhead-title bulkhead-desc">
+  <title id="bulkhead-title">BULKHEAD — eBPF Causal Flight Recorder &amp; Sub-200ms Min-Cut Containment</title>
+  <desc id="bulkhead-desc">Naval watertight bulkhead doors sealing a causal provenance DAG along a crimson min-cut boundary on a dark titanium slate background.</desc>
+  <defs>
+    <linearGradient id="bg-slate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131820"/>
+      <stop offset="55%" stop-color="#0E1116"/>
+      <stop offset="100%" stop-color="#090C10"/>
+    </linearGradient>
+    <linearGradient id="steel-plate" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#252D3A"/>
+      <stop offset="50%" stop-color="#181E27"/>
+      <stop offset="100%" stop-color="#11161D"/>
+    </linearGradient>
+    <linearGradient id="amber-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFB300"/>
+      <stop offset="100%" stop-color="#FF7A00"/>
+    </linearGradient>
+    <linearGradient id="crimson-cut" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF3D00" stop-opacity="0.15"/>
+      <stop offset="25%" stop-color="#FF3D00" stop-opacity="1"/>
+      <stop offset="75%" stop-color="#FF3D00" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#FF3D00" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="accent-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFB300"/>
+      <stop offset="65%" stop-color="#FF3D00"/>
+      <stop offset="100%" stop-color="#FF3D00" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid-pattern" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#18202B" stroke-width="1"/>
+    </pattern>
+    <pattern id="hazard-stripe" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="16" fill="#FFB300" fill-opacity="0.85"/>
+      <rect x="8" width="8" height="16" fill="#0E1116"/>
+    </pattern>
+    <filter id="glow-crimson" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glow-amber" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Base Titanium Card -->
+  <rect x="2" y="2" width="1196" height="316" rx="16" fill="url(#bg-slate)" stroke="#262F3D" stroke-width="2"/>
+  <rect x="10" y="10" width="1180" height="300" rx="12" fill="url(#grid-pattern)" opacity="0.65"/>
+
+  <!-- Top & Bottom Hazard Trim Bars -->
+  <rect x="28" y="10" width="96" height="6" rx="2" fill="url(#hazard-stripe)"/>
+  <rect x="1076" y="304" width="96" height="6" rx="2" fill="url(#hazard-stripe)"/>
+  <line x1="136" y1="13" x2="1172" y2="13" stroke="#222A36" stroke-width="1"/>
+  <line x1="28" y1="307" x2="1064" y2="307" stroke="#222A36" stroke-width="1"/>
+
+  <!-- Corner Hull Rivets -->
+  <g fill="#2E3847" stroke="#11161D" stroke-width="1">
+    <circle cx="24" cy="24" r="3.5"/>
+    <circle cx="1176" cy="24" r="3.5"/>
+    <circle cx="24" cy="296" r="3.5"/>
+    <circle cx="1176" cy="296" r="3.5"/>
+  </g>
+
+  <!-- LEFT EMBLEM: Naval Watertight Bulkhead & Causal Min-Cut Motif -->
+  <g transform="translate(54, 36)">
+    <!-- Outer Armored Octagonal Bulkhead Frame -->
+    <polygon points="62,6 186,6 242,62 242,186 186,242 62,242 6,186 6,62"
+             fill="url(#steel-plate)" stroke="#384456" stroke-width="2.5"/>
+    <polygon points="70,18 178,18 230,70 230,178 178,230 70,230 18,178 18,70"
+             fill="#0B0E13" stroke="#232B37" stroke-width="1.5"/>
+
+    <!-- Perimeter Hull Bolts -->
+    <g fill="#FFB300" opacity="0.75">
+      <circle cx="124" cy="12" r="2.5"/>
+      <circle cx="124" cy="236" r="2.5"/>
+      <circle cx="12" cy="124" r="2.5"/>
+      <circle cx="236" cy="124" r="2.5"/>
+      <circle cx="44" cy="44" r="2.2"/>
+      <circle cx="204" cy="44" r="2.2"/>
+      <circle cx="44" cy="204" r="2.2"/>
+      <circle cx="204" cy="204" r="2.2"/>
+    </g>
+
+    <!-- Left Watertight Door Leaf (Healthy Compartment) -->
+    <path d="M 30,76 L 76,30 L 116,30 L 116,104 L 106,114 L 106,134 L 116,144 L 116,218 L 76,218 L 30,172 Z"
+          fill="#151B24" stroke="#2E394A" stroke-width="1.5"/>
+    <!-- Left Door Structural Ribs -->
+    <line x1="40" y1="88" x2="96" y2="88" stroke="#1E2734" stroke-width="1.5"/>
+    <line x1="40" y1="160" x2="96" y2="160" stroke="#1E2734" stroke-width="1.5"/>
+
+    <!-- Right Watertight Door Leaf (Quarantined Compartment) -->
+    <path d="M 132,30 L 172,30 L 218,76 L 218,172 L 172,218 L 132,218 L 132,144 L 142,134 L 142,114 L 132,104 Z"
+          fill="#1A1214" stroke="#5E231D" stroke-width="1.5"/>
+    <!-- Right Door Hazard Ribs -->
+    <line x1="152" y1="88" x2="208" y2="88" stroke="#3B1815" stroke-width="1.5"/>
+    <line x1="152" y1="160" x2="208" y2="160" stroke="#3B1815" stroke-width="1.5"/>
+
+    <!-- Causal Provenance DAG Edges -->
+    <!-- Healthy Left Compartment Edges (Amber) -->
+    <g stroke="#FFB300" stroke-width="2.2" fill="none" stroke-linecap="round">
+      <line x1="58" y1="124" x2="92" y2="74"/>
+      <line x1="58" y1="124" x2="92" y2="174"/>
+      <line x1="92" y1="74" x2="92" y2="174" stroke-opacity="0.45" stroke-dasharray="4 3"/>
+    </g>
+
+    <!-- Severed Cross-Compartment Edges (Cut by Min-Cut Line) -->
+    <g stroke="#FF3D00" stroke-width="2" stroke-dasharray="5 4" opacity="0.85">
+      <line x1="92" y1="74" x2="160" y2="96"/>
+      <line x1="92" y1="174" x2="160" y2="152"/>
+    </g>
+
+    <!-- Quarantined Right Compartment Edges -->
+    <g stroke="#FF3D00" stroke-width="2" opacity="0.65">
+      <line x1="160" y1="96" x2="196" y2="124"/>
+      <line x1="160" y1="152" x2="196" y2="124"/>
+    </g>
+
+    <!-- Crimson Min-Cut Containment Seam (Vertical Cut Plane) -->
+    <line x1="124" y1="22" x2="124" y2="226" stroke="url(#crimson-cut)" stroke-width="4" filter="url(#glow-crimson)"/>
+    <line x1="124" y1="26" x2="124" y2="222" stroke="#FFE5DE" stroke-width="1" stroke-dasharray="6 4" opacity="0.8"/>
+
+    <!-- Cut Interception Diamonds -->
+    <g fill="#FF3D00" stroke="#0E1116" stroke-width="1.5" filter="url(#glow-crimson)">
+      <polygon points="124,78 130,84 124,90 118,84"/>
+      <polygon points="124,158 130,164 124,170 118,164"/>
+    </g>
+
+    <!-- Healthy Nodes (Amber Core) -->
+    <g filter="url(#glow-amber)">
+      <circle cx="58" cy="124" r="8" fill="#0E1116" stroke="#FFB300" stroke-width="2.5"/>
+      <circle cx="58" cy="124" r="3" fill="#FFB300"/>
+      <circle cx="92" cy="74" r="7" fill="#0E1116" stroke="#FFB300" stroke-width="2.2"/>
+      <circle cx="92" cy="74" r="2.5" fill="#FFB300"/>
+      <circle cx="92" cy="174" r="7" fill="#0E1116" stroke="#FFB300" stroke-width="2.2"/>
+      <circle cx="92" cy="174" r="2.5" fill="#FFB300"/>
+    </g>
+
+    <!-- Isolated Sink / Threat Nodes (Crimson Core) -->
+    <g filter="url(#glow-crimson)">
+      <circle cx="160" cy="96" r="7" fill="#1F0C0A" stroke="#FF3D00" stroke-width="2.2"/>
+      <circle cx="160" cy="152" r="7" fill="#1F0C0A" stroke="#FF3D00" stroke-width="2.2"/>
+      <circle cx="196" cy="124" r="9" fill="#FF3D00" fill-opacity="0.22" stroke="#FF3D00" stroke-width="2.5"/>
+      <path d="M 192,120 L 200,128 M 200,120 L 192,128" stroke="#FF8A65" stroke-width="2" stroke-linecap="round"/>
+    </g>
+
+    <!-- Top & Bottom Bulkhead Seal Clamps -->
+    <rect x="108" y="18" width="32" height="10" rx="2" fill="#252D3A" stroke="#FFB300" stroke-width="1.2"/>
+    <rect x="108" y="220" width="32" height="10" rx="2" fill="#252D3A" stroke="#FFB300" stroke-width="1.2"/>
+  </g>
+
+  <!-- RIGHT TYPOGRAPHY & TELEMETRY STRIP -->
+  <g transform="translate(342, 62)">
+    <!-- Eyebrow Spec Tag -->
+    <rect x="0" y="0" width="444" height="26" rx="4" fill="#1A1710" stroke="#FFB300" stroke-opacity="0.45" stroke-width="1"/>
+    <circle cx="14" cy="13" r="4" fill="#FFB300"/>
+    <text x="27" y="17.5" fill="#FFB300" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700" letter-spacing="1.4">
+      LINUX eBPF CO-RE  ·  ZERO RING-0 SPOF  ·  &lt;5% CPU SLA
+    </text>
+
+    <!-- Main Brand Wordmark -->
+    <text x="-2" y="96" fill="#F2F6FA" font-family="'Inter', 'Space Grotesk', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="74" font-weight="900" letter-spacing="8">
+      BULKHEAD
+    </text>
+
+    <!-- Accent Gradient Rule -->
+    <rect x="0" y="112" width="760" height="3.5" rx="1.75" fill="url(#accent-bar)"/>
+
+    <!-- Primary Tagline -->
+    <text x="0" y="148" fill="#C7D1DD" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="500" letter-spacing="0.4">
+      eBPF Causal Flight Recorder &amp; Sub-200ms Min-Cut Containment
+    </text>
+
+    <!-- Deterministic Invariant Telemetry Pills -->
+    <g transform="translate(0, 174)" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5" font-weight="600">
+      <rect x="0" y="0" width="144" height="28" rx="5" fill="#161C25" stroke="#2D3746" stroke-width="1"/>
+      <text x="72" y="18" text-anchor="middle" fill="#FFB300">&lt;5ms SOFT-FENCE</text>
+
+      <rect x="156" y="0" width="166" height="28" rx="5" fill="#1F1312" stroke="#FF3D00" stroke-opacity="0.6" stroke-width="1"/>
+      <text x="239" y="18" text-anchor="middle" fill="#FF6E40">~180ms DINIC MIN-CUT</text>
+
+      <rect x="334" y="0" width="148" height="28" rx="5" fill="#161C25" stroke="#2D3746" stroke-width="1"/>
+      <text x="408" y="18" text-anchor="middle" fill="#DCE4EE">64B CAUSAL EDGE</text>
+
+      <rect x="494" y="0" width="148" height="28" rx="5" fill="#161C25" stroke="#2D3746" stroke-width="1"/>
+      <text x="568" y="18" text-anchor="middle" fill="#FFB300">60-80% SIEM CUT</text>
+
+      <rect x="654" y="0" width="152" height="28" rx="5" fill="#161C25" stroke="#2D3746" stroke-width="1"/>
+      <text x="730" y="18" text-anchor="middle" fill="#DCE4EE">.bee KEV SHIELDS</text>
+    </g>
+  </g>
+</svg>

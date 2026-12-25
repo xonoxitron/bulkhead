@@ -1,0 +1,95 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bulkhead-protocol",
+    "crates/bulkhead-graph",
+    "crates/bulkhead-mincut",
+    "crates/bulkhead-sniffer",
+    "crates/bulkhead-forensics",
+    "crates/bulkhead-kev",
+    "crates/bulkhead-daemon",
+    "crates/bulkhead-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+repository = "https://github.com/bulkhead-sec/bulkhead"
+homepage = "https://github.com/bulkhead-sec/bulkhead"
+authors = ["BULKHEAD Authors"]
+keywords = ["ebpf", "security", "containment", "min-cut", "ocsf"]
+categories = ["command-line-utilities", "network-programming", "os::linux-apis"]
+
+[workspace.dependencies]
+# Internal workspace crates
+bulkhead-protocol = { path = "crates/bulkhead-protocol", version = "0.1.0" }
+bulkhead-graph = { path = "crates/bulkhead-graph", version = "0.1.0" }
+bulkhead-mincut = { path = "crates/bulkhead-mincut", version = "0.1.0" }
+bulkhead-sniffer = { path = "crates/bulkhead-sniffer", version = "0.1.0" }
+bulkhead-forensics = { path = "crates/bulkhead-forensics", version = "0.1.0" }
+bulkhead-kev = { path = "crates/bulkhead-kev", version = "0.1.0" }
+bulkhead-daemon = { path = "crates/bulkhead-daemon", version = "0.1.0" }
+
+# Core serialization & RFC 8785 JCS
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ryu-js = "1.0"
+toml = "0.8"
+
+# Cryptography & hashing (aligned on rand_core 0.6 / digest 0.10)
+blake3 = "1.8"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.2", features = ["fast", "zeroize", "rand_core"] }
+siphasher = "1.0"
+rand = "0.8"
+rand_chacha = "0.3"
+subtle = "2.6"
+zeroize = "1.8"
+
+# Encoding, identifiers & time
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Error handling, CLI & terminal UX
+thiserror = "2.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+owo-colors = "4.4"
+
+# Async runtime, concurrency & observability
+tokio = { version = "1.48", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+parking_lot = "0.12"
+bytes = "1.11"
+bitflags = { version = "2.10", features = ["serde"] }
+
+# Systems, binary inspection, archiving & testing
+goblin = "0.10"
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
+regex = "1.12"
+flate2 = "1.0"
+tar = "0.4"
+walkdir = "2.5"
+libc = "0.2"
+tempfile = "3.10"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

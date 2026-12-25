@@ -1,0 +1,1244 @@
+//! Core [`BulkheadDaemon`] orchestrating all 6 BULKHEAD crates inside an async Tokio runtime:
+//! - `bulkhead-protocol`: `BuildTrustBundle/v1`, `ContainmentTriggerV1`, `KillSignalV1`, OCSF, EU CRA
+//! - `bulkhead-graph`: 80 MB bounded `CausalGraph`, 70% `BackpressureController`, `SiemCompressor`, `ExpectedEdgeMatcher`
+//! - `bulkhead-sniffer`: 3-signal Host JIT-LLM Sniffer, passive `CHeaT` canaries, `ActPlane` taint violations
+//! - `bulkhead-mincut`: Stage 1 `<5 ms` Soft-Fence + Stage 2 `<180 ms` collateral-capped Dinic Min-Cut + Split-Isolation
+//! - `bulkhead-forensics`: Live Linux `/proc` + `memfd` inspector, `SecRespond` persistence hunter, signed EU CRA `<24h` `.tar.gz`
+//! - `bulkhead-kev`: Live ELF/proc RAM-KEV profiler + authenticated-cohort `<10 ms` `.bee` watchdog
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use bulkhead_forensics::{
+    BuiltForensicBundle, ForensicBundleBuilder, PersistenceBaseline, PersistenceHunter,
+    ProcInspector, ProcessForensicSnapshot,
+};
+use bulkhead_graph::{
+    BackpressureConfig, BackpressureController, BackpressureDecision, BackpressureMetrics,
+    CausalGraph, CompressionMetrics, EdgeEnrichment, ExpectedEdgeMatcher, GraphConfig, GraphStats,
+    ObservationInput, SiemCompressor,
+};
+use bulkhead_kev::{
+    AuthCohortWatchdog, KevCatalog, RamKevProfiler, RamKevReport, WatchdogConfig,
+    WatchdogObservation, WatchdogVerdict,
+};
+use bulkhead_mincut::{
+    simulate_shadow_auto, AirlockConfig, AirlockPlanner, ContainmentPlan, ContainmentRequest,
+    ShadowSimulationReport,
+};
+use bulkhead_protocol::{
+    BeeShieldManifest, CausalEdge, CausalEdgeFlags, CausalOpCode, CausalSubgraph,
+    ContainmentTriggerV1, DsseEnvelope, KillSignalV1, KillTriggerReason, ObservedEdgeV1,
+    ObservedSinkKind, OcsfSecurityFinding, OcsfSeverityId, UdsAck, OCSF_CLASS_SECURITY_FINDING,
+    OCSF_SECURITY_FINDING_SCHEMA_V1, OCSF_VERSION, TAINT_I_SIGNED, TAINT_I_UNTRUSTED,
+    TAINT_I_VIOLATION,
+};
+use bulkhead_sniffer::{
+    AlertKind, EdgeContext, InferenceObservation, SnifferAlert, SnifferConfig, SnifferEngine,
+    SnifferStats, WeightMmapObservation,
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::config::{
+    load_build_trust_bundle_file, now_unix_ms, now_unix_secs, DaemonConfig, DaemonMode,
+    LoadedBuildTrustBundle,
+};
+use crate::error::DaemonError;
+use crate::scenarios::{build_default_kev_catalog, pack_pid_tgid};
+use crate::uds::{
+    bind_unix_listener, map_protocol_err_to_ack_code, run_trigger_accept_loop,
+    send_kill_signal_uds, spawn_trigger_server, TriggerServerHandle,
+};
+
+/// Hard upper bound on in-memory retained [`SnifferAlert`] records (protects `<150 MB` RSS SLA).
+pub const MAX_RETAINED_ALERTS: usize = 4_096;
+
+/// Hard upper bound on in-memory retained [`KillSignalV1`] audit records (protects `<150 MB` RSS SLA).
+pub const MAX_RETAINED_KILL_SIGNALS: usize = 4_096;
+
+/// Hard upper bound on retained soft-fenced PIDs and fenced epochs in daemon state.
+pub const MAX_RETAINED_FENCED_ENTRIES: usize = 16_384;
+
+/// Result of ingesting a single 64-byte [`CausalEdge`] through the full daemon pipeline.
+#[derive(Debug, Clone)]
+pub struct DaemonIngestReport {
+    /// 70%-watermark backpressure verdict.
+    pub backpressure: BackpressureDecision,
+    /// All alerts emitted by `SnifferEngine` (`CHeaT`, `ActPlane`, `JitLlmExecChain`).
+    pub alerts: Vec<SnifferAlert>,
+    /// Any Airlock containment plan triggered automatically in `Enforce` mode.
+    pub containment_plan: Option<ContainmentPlan>,
+    /// Signed `KillSignalV1` payloads generated for `CAPLOCK` revocation.
+    pub generated_kill_signals: Vec<KillSignalV1>,
+    /// Number of `KillSignalV1` frames successfully delivered over `caplock_sock`.
+    pub delivered_kill_signals: usize,
+}
+
+/// Outcome of handling an inbound signed [`ContainmentTriggerV1`] over `trigger.sock`.
+#[derive(Debug, Clone)]
+pub struct ContainmentExecution {
+    /// Full Two-Stage Fence-Then-Prune Airlock containment plan.
+    pub plan: ContainmentPlan,
+    /// Number of generated `KillSignalV1` frames delivered to `caplock_sock`.
+    pub delivered_kill_signals: usize,
+    /// Optional `UdsAck`s received back from `caplock_sock`.
+    pub caplock_acks: Vec<UdsAck>,
+}
+
+/// Summary of one live Linux `/proc` observation sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcObservationSummary {
+    /// Total live PIDs discovered under `proc_root`.
+    pub pids_discovered: usize,
+    /// Total readable PID snapshots captured.
+    pub snapshots_captured: usize,
+    /// Processes exhibiting fileless `memfd` or anonymous `PROT_EXEC` execution markers.
+    pub fileless_pids: Vec<u32>,
+    /// Processes carrying a `CAPLOCK_LINEAGE` environment variable.
+    pub lineage_attributed_pids: Vec<u32>,
+}
+
+/// JSON-serializable operational status snapshot of [`BulkheadDaemon`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatusSnapshot {
+    /// Operating mode (`observe` or `enforce`).
+    pub mode: DaemonMode,
+    /// Local node SPIFFE ID.
+    pub node_spiffe_id: String,
+    /// Node Ed25519 verifying public key hex (64 chars).
+    pub node_pubkey_hex: String,
+    /// Configured inbound trigger UDS path.
+    pub trigger_sock: String,
+    /// Configured outbound `CAPLOCK` control UDS path.
+    pub caplock_sock: String,
+    /// Loaded `BuildTrustBundle/v1` digest if present.
+    pub bundle_digest: Option<String>,
+    /// Whether the loaded bundle DSSE signature was verified against an `IRONFORGE` pubkey.
+    pub bundle_signature_verified: bool,
+    /// Live causal DAG telemetry.
+    pub graph_stats: GraphStats,
+    /// 70%-watermark ringbuf backpressure telemetry.
+    pub backpressure_metrics: BackpressureMetrics,
+    /// Unified sniffer counters (`JIT-LLM`, `CHeaT`, `ActPlane`).
+    pub sniffer_stats: SnifferStats,
+    /// Currently soft-fenced non-shared process PIDs.
+    pub soft_fenced_pids: Vec<u32>,
+    /// Currently fenced `X-Caplock-Lineage` epochs (`16-char lowercase hex`).
+    pub fenced_epochs: Vec<String>,
+    /// Total containment triggers verified and executed.
+    pub triggers_handled: u64,
+    /// Cumulative `KillSignalV1` payloads generated (ring retains up to [`MAX_RETAINED_KILL_SIGNALS`]).
+    pub kill_signals_generated: u64,
+    /// Total `KillSignalV1` payloads delivered over `caplock_sock`.
+    pub kill_signals_delivered: u64,
+    /// Cumulative sniffer alerts recorded (ring retains up to [`MAX_RETAINED_ALERTS`]).
+    pub alerts_recorded: u64,
+    /// Active `.bee` shield watchdogs by shield ID.
+    pub active_watchdogs: Vec<String>,
+}
+
+struct DaemonState {
+    graph: CausalGraph,
+    backpressure: BackpressureController,
+    compressor: SiemCompressor,
+    matcher: ExpectedEdgeMatcher,
+    sniffer: SnifferEngine,
+    planner: AirlockPlanner,
+    proc_inspector: ProcInspector,
+    persistence_hunter: PersistenceHunter,
+    persistence_baseline: Option<PersistenceBaseline>,
+    ram_kev_profiler: RamKevProfiler,
+    kev_catalog: KevCatalog,
+    watchdogs: BTreeMap<String, AuthCohortWatchdog>,
+    loaded_bundle: Option<LoadedBuildTrustBundle>,
+    soft_fenced_pids: BTreeSet<u32>,
+    soft_fenced_pid_order: VecDeque<u32>,
+    fenced_epochs: BTreeSet<String>,
+    fenced_epoch_order: VecDeque<String>,
+    alerts: VecDeque<SnifferAlert>,
+    total_alerts_recorded: u64,
+    emitted_kill_signals: VecDeque<KillSignalV1>,
+    total_kill_signals_generated: u64,
+    triggers_handled: u64,
+    kill_signals_delivered: u64,
+}
+
+impl DaemonState {
+    fn push_alert(&mut self, alert: SnifferAlert) {
+        self.total_alerts_recorded = self.total_alerts_recorded.saturating_add(1);
+        if self.alerts.len() >= MAX_RETAINED_ALERTS {
+            let _ = self.alerts.pop_front();
+        }
+        self.alerts.push_back(alert);
+    }
+
+    fn push_kill_signal(&mut self, ks: KillSignalV1) {
+        self.total_kill_signals_generated = self.total_kill_signals_generated.saturating_add(1);
+        if self.emitted_kill_signals.len() >= MAX_RETAINED_KILL_SIGNALS {
+            let _ = self.emitted_kill_signals.pop_front();
+        }
+        self.emitted_kill_signals.push_back(ks);
+    }
+
+    fn record_soft_fenced_pid(&mut self, pid: u32) {
+        if self.soft_fenced_pids.insert(pid) {
+            if self.soft_fenced_pid_order.len() >= MAX_RETAINED_FENCED_ENTRIES {
+                if let Some(evicted) = self.soft_fenced_pid_order.pop_front() {
+                    self.soft_fenced_pids.remove(&evicted);
+                }
+            }
+            self.soft_fenced_pid_order.push_back(pid);
+        }
+    }
+
+    fn record_fenced_epoch(&mut self, epoch: String) {
+        if self.fenced_epochs.insert(epoch.clone()) {
+            if self.fenced_epoch_order.len() >= MAX_RETAINED_FENCED_ENTRIES {
+                if let Some(evicted) = self.fenced_epoch_order.pop_front() {
+                    self.fenced_epochs.remove(&evicted);
+                }
+            }
+            self.fenced_epoch_order.push_back(epoch);
+        }
+    }
+}
+
+struct DaemonInner {
+    config: DaemonConfig,
+    state: Mutex<DaemonState>,
+}
+
+/// Async node-local **BULKHEAD** containment daemon orchestrating all 6 core crates.
+#[derive(Clone)]
+pub struct BulkheadDaemon {
+    inner: Arc<DaemonInner>,
+}
+
+impl std::fmt::Debug for BulkheadDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkheadDaemon")
+            .field("mode", &self.inner.config.mode)
+            .field("node_spiffe_id", &self.inner.config.node_spiffe_id)
+            .field("trigger_sock", &self.inner.config.trigger_sock)
+            .field("caplock_sock", &self.inner.config.caplock_sock)
+            .finish()
+    }
+}
+
+impl BulkheadDaemon {
+    /// Construct a new [`BulkheadDaemon`], loading any configured `BuildTrustBundle/v1` and
+    /// initializing all 6 core crates with bounded-memory guardrails.
+    pub fn new(config: DaemonConfig) -> Result<Self, DaemonError> {
+        config.validate()?;
+
+        let mut graph = CausalGraph::new(GraphConfig {
+            max_arena_bytes: config.arena_max_mb.saturating_mul(1024 * 1024),
+            ..GraphConfig::default()
+        });
+        let backpressure = BackpressureController::new(BackpressureConfig {
+            watermark_pct: config.ringbuf_backpressure_pct,
+            ..BackpressureConfig::default()
+        });
+        let compressor = SiemCompressor::new(&config.node_spiffe_id);
+        let mut matcher = ExpectedEdgeMatcher::new(&config.node_spiffe_id);
+
+        let mut sniffer_cfg = SnifferConfig::for_node(&config.node_spiffe_id);
+        sniffer_cfg.jit_llm.lineage_session_key = config.lineage_session_key;
+        let mut sniffer = SnifferEngine::new(sniffer_cfg);
+        let _ = sniffer.canary_monitor_mut().plant_default_suite();
+
+        let planner = AirlockPlanner::new(AirlockConfig {
+            max_collateral_ratio: config.max_collateral_ratio,
+            node_spiffe_id: config.node_spiffe_id.clone(),
+            default_target_spiffe_id: config.default_target_spiffe_id.clone(),
+            trigger_freshness_ms: config.trigger_freshness_ms,
+            ..AirlockConfig::default()
+        })?;
+
+        let proc_inspector = ProcInspector::with_proc_root(&config.proc_root);
+        let persistence_hunter = PersistenceHunter::with_root(&config.rootfs_root);
+        let ram_kev_profiler = RamKevProfiler::with_proc_root(&config.proc_root);
+        let mut kev_catalog = build_default_kev_catalog();
+
+        let mut loaded_bundle = None;
+        if let Some(ref bundle_path) = config.bundle_path {
+            let bundle =
+                load_build_trust_bundle_file(bundle_path, config.ironforge_verifying_key.as_ref())?;
+            let handoff = &bundle.statement.predicate.bulkhead_handoff;
+            graph.apply_bundle_handoff(handoff);
+            matcher.load_bundle(&bundle.statement);
+            sniffer.load_build_trust_bundle(&bundle.statement);
+            kev_catalog.merge_bulkhead_handoff(handoff);
+            info!(
+                bundle_digest = %bundle.bundle_digest,
+                verified = bundle.signature_verified,
+                expected_edges = handoff.expected_service_edges.len(),
+                immutable_pools = handoff.shared_daemon_profile.immutable_pools.len(),
+                elf_build_ids = handoff.elf_build_ids.len(),
+                kev_entries = handoff.kev_symbol_map.len(),
+                "loaded BuildTrustBundle/v1 into BULKHEAD daemon"
+            );
+            loaded_bundle = Some(bundle);
+        }
+
+        let state = DaemonState {
+            graph,
+            backpressure,
+            compressor,
+            matcher,
+            sniffer,
+            planner,
+            proc_inspector,
+            persistence_hunter,
+            persistence_baseline: None,
+            ram_kev_profiler,
+            kev_catalog,
+            watchdogs: BTreeMap::new(),
+            loaded_bundle,
+            soft_fenced_pids: BTreeSet::new(),
+            soft_fenced_pid_order: VecDeque::new(),
+            fenced_epochs: BTreeSet::new(),
+            fenced_epoch_order: VecDeque::new(),
+            alerts: VecDeque::new(),
+            total_alerts_recorded: 0,
+            emitted_kill_signals: VecDeque::new(),
+            total_kill_signals_generated: 0,
+            triggers_handled: 0,
+            kill_signals_delivered: 0,
+        };
+
+        Ok(Self {
+            inner: Arc::new(DaemonInner {
+                config,
+                state: Mutex::new(state),
+            }),
+        })
+    }
+
+    /// Borrow the immutable daemon configuration.
+    #[must_use]
+    pub fn config(&self) -> &DaemonConfig {
+        &self.inner.config
+    }
+
+    /// Dynamically load a `BuildTrustBundle/v1` statement across `CausalGraph`,
+    /// `ExpectedEdgeMatcher`, `SnifferEngine`, and `KevCatalog`.
+    pub fn apply_build_trust_bundle(&self, bundle: LoadedBuildTrustBundle) {
+        let mut st = self.inner.state.lock();
+        let handoff = &bundle.statement.predicate.bulkhead_handoff;
+        st.graph.apply_bundle_handoff(handoff);
+        st.matcher.load_bundle(&bundle.statement);
+        st.sniffer.load_build_trust_bundle(&bundle.statement);
+        st.kev_catalog.merge_bulkhead_handoff(handoff);
+        st.loaded_bundle = Some(bundle);
+    }
+
+    /// Replace or augment the daemon's RAM-KEV advisory catalog.
+    pub fn set_kev_catalog(&self, mut catalog: KevCatalog) {
+        let mut st = self.inner.state.lock();
+        if let Some(ref bundle) = st.loaded_bundle {
+            catalog.merge_bulkhead_handoff(&bundle.statement.predicate.bulkhead_handoff);
+        }
+        st.kev_catalog = catalog;
+    }
+
+    /// Update the simulated or measured eBPF ringbuf fill ratio (`0..=100%`) driving 70%
+    /// per-cgroup backpressure.
+    pub fn set_ringbuf_fill_pct(&self, pct: u8) {
+        let mut st = self.inner.state.lock();
+        st.backpressure.set_global_fill_pct(pct);
+    }
+
+    /// Capture an initial `SecRespond` persistence baseline on `rootfs_root`.
+    pub fn capture_persistence_baseline(&self) -> Result<PersistenceBaseline, DaemonError> {
+        let mut st = self.inner.state.lock();
+        let baseline = st.persistence_hunter.capture_baseline()?;
+        st.persistence_baseline = Some(baseline.clone());
+        Ok(baseline)
+    }
+
+    /// Ingest a 64-byte [`CausalEdge`] through 70% backpressure, `CausalGraph`, `SiemCompressor`,
+    /// `ExpectedEdgeMatcher`, and `SnifferEngine`, emitting signed `KillSignalV1`s over
+    /// `caplock_sock` whenever `Enforce` mode fires Airlock min-cut, JIT-LLM, `CHeaT` canary,
+    /// `ActPlane` taint violation, or backpressure flood containment!
+    pub async fn ingest_causal_edge(
+        &self,
+        edge: &CausalEdge,
+        enrichment: &EdgeEnrichment,
+        ctx: Option<&EdgeContext>,
+    ) -> Result<DaemonIngestReport, DaemonError> {
+        let (backpressure_decision, alerts, containment_plan, kill_signals) = {
+            let mut st = self.inner.state.lock();
+
+            let mut new_fenced_pids: Vec<u32> = Vec::new();
+            let mut new_fenced_epochs: Vec<String> = Vec::new();
+
+            let (bp_decision, outcome_alerts, plan_opt, generated_signals) = {
+                let DaemonState {
+                    ref mut graph,
+                    ref mut backpressure,
+                    ref mut compressor,
+                    ref mut matcher,
+                    ref mut sniffer,
+                    ref planner,
+                    ..
+                } = *st;
+
+                let outcome = sniffer.analyze_edge_with_graph(
+                    edge,
+                    enrichment,
+                    ctx,
+                    graph,
+                    Some(backpressure),
+                )?;
+
+                let bp_decision = outcome.backpressure.unwrap_or(BackpressureDecision::Accept);
+
+                // Feed SIEM compressor & ExpectedEdgeMatcher when edge was admitted.
+                if let Some(ref graph_out) = outcome.graph_outcome {
+                    let src_label = enrichment
+                        .proc_path
+                        .as_deref()
+                        .or_else(|| ctx.and_then(|c| c.proc_path.as_deref()))
+                        .unwrap_or("unknown");
+                    let dst_label = enrichment
+                        .sink_uri
+                        .as_deref()
+                        .or_else(|| ctx.and_then(|c| c.target_uri.as_deref()))
+                        .unwrap_or("obj");
+                    let dst_kind = graph
+                        .node(graph_out.dst_node)
+                        .map_or("OBJECT", |n| n.kind.as_ocsf_kind());
+
+                    let cls = matcher.classify(
+                        src_label,
+                        enrichment.elf_build_id.as_deref(),
+                        dst_label,
+                        graph_out.taint_c,
+                        graph_out.taint_i,
+                        edge.is_anon_exec(),
+                    );
+                    let matches_baseline =
+                        enrichment.matches_baseline.or(Some(cls.matches_baseline()));
+
+                    compressor.record_edge(
+                        edge,
+                        src_label,
+                        dst_kind,
+                        dst_label,
+                        matches_baseline,
+                        graph_out.ancestor_pinned,
+                    );
+
+                    if enrichment.sink_uri.is_some()
+                        || ctx.and_then(|c| c.target_uri.as_deref()).is_some()
+                    {
+                        let trace_id = ctx
+                            .and_then(|c| c.lineage_hex.as_deref())
+                            .filter(|h| h.len() == 32)
+                            .map_or_else(
+                                || format!("{:016x}{:016x}", edge.lineage_epoch, edge.pid_tgid),
+                                str::to_owned,
+                            );
+                        let sink_kind = infer_sink_kind(edge, dst_label);
+                        matcher.record_observation(&ObservationInput {
+                            trace_id: &trace_id,
+                            observed_at_ms: edge.ts_ns / 1_000_000,
+                            source_proc: src_label,
+                            source_elf_build_id: enrichment.elf_build_id.as_deref(),
+                            source_entry_hint: None,
+                            sink_uri: dst_label,
+                            sink_kind,
+                            lineage_hex: ctx.and_then(|c| c.lineage_hex.as_deref()),
+                            taint_c: graph_out.taint_c,
+                            taint_i: graph_out.taint_i,
+                            is_anon_exec: edge.is_anon_exec(),
+                            reproducer_ref: None,
+                        });
+                    }
+                }
+
+                let mut generated_signals = Vec::new();
+                let mut plan_opt = None;
+                let now_ms = now_unix_ms();
+
+                for alert in &outcome.alerts {
+                    let should_revoke = matches!(
+                        alert.kind,
+                        AlertKind::JitLlmExecChain
+                            | AlertKind::CheatCanaryTrip
+                            | AlertKind::ActPlaneTaintExfil
+                    ) || alert.severity >= OcsfSeverityId::Critical;
+
+                    if should_revoke {
+                        if plan_opt.is_none() {
+                            if let Some(src_nid) = graph.process_node_id(alert.pid_tgid) {
+                                let sinks = graph.protected_sinks();
+                                if !sinks.is_empty()
+                                    && sinks.iter().any(|&s| graph.has_path(src_nid, s))
+                                {
+                                    let req = ContainmentRequest {
+                                        compromised_sources: vec![src_nid],
+                                        protected_sinks: sinks,
+                                        compromised_epochs: if alert.lineage_epoch != 0 {
+                                            vec![alert.lineage_epoch]
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        kill_reason: Some(alert.kill_reason),
+                                        ocsf_sha256: alert.ocsf_sha256().ok(),
+                                        now_ms,
+                                        ..Default::default()
+                                    };
+                                    if let Ok(plan) = planner.plan_containment(
+                                        graph,
+                                        &req,
+                                        Some(&self.inner.config.node_signing_key),
+                                    ) {
+                                        if self.inner.config.mode == DaemonMode::Enforce {
+                                            new_fenced_pids
+                                                .extend(plan.soft_fenced_pids.iter().copied());
+                                            new_fenced_epochs.extend(
+                                                plan.soft_fence
+                                                    .fenced_lineage_epochs
+                                                    .iter()
+                                                    .cloned(),
+                                            );
+                                        }
+                                        for ks in plan.all_kill_signals() {
+                                            generated_signals.push(ks.clone());
+                                        }
+                                        plan_opt = Some(plan);
+                                    }
+                                }
+                            }
+                        }
+
+                        if generated_signals.is_empty() {
+                            let cut_id = Uuid::now_v7().to_string();
+                            if let Ok(ks) = alert.to_kill_signal(
+                                &self.inner.config.default_target_spiffe_id,
+                                cut_id,
+                                &self.inner.config.node_signing_key,
+                            ) {
+                                if self.inner.config.mode == DaemonMode::Enforce {
+                                    new_fenced_pids.push(alert.tgid());
+                                    new_fenced_epochs.push(alert.epoch_prefix_hex());
+                                }
+                                generated_signals.push(ks);
+                            }
+                        }
+                    }
+                }
+
+                if matches!(
+                    bp_decision,
+                    BackpressureDecision::ThrottleAndAlertFlood { .. }
+                ) && generated_signals.is_empty()
+                {
+                    let cut_id = Uuid::now_v7().to_string();
+                    let ocsf_sha256 = bulkhead_protocol::sha256_digest_str(
+                        format!("backpressure_flood:{}:{}", edge.cgroup_id, edge.ts_ns).as_bytes(),
+                    );
+                    if let Ok(ks) = KillSignalV1::new_signed(
+                        &self.inner.config.node_spiffe_id,
+                        edge.epoch_prefix_hex(),
+                        &self.inner.config.default_target_spiffe_id,
+                        cut_id,
+                        KillTriggerReason::BackpressureFlood,
+                        ocsf_sha256,
+                        now_ms,
+                        &self.inner.config.node_signing_key,
+                    ) {
+                        generated_signals.push(ks);
+                    }
+                }
+
+                (bp_decision, outcome.alerts, plan_opt, generated_signals)
+            };
+
+            for pid in new_fenced_pids {
+                st.record_soft_fenced_pid(pid);
+            }
+            for ep in new_fenced_epochs {
+                st.record_fenced_epoch(ep);
+            }
+            for alert in &outcome_alerts {
+                st.push_alert(alert.clone());
+            }
+            for ks in &generated_signals {
+                st.push_kill_signal(ks.clone());
+            }
+
+            (bp_decision, outcome_alerts, plan_opt, generated_signals)
+        };
+
+        let delivered = if self.inner.config.mode == DaemonMode::Enforce {
+            self.dispatch_kill_signals(&kill_signals).await.0
+        } else {
+            0
+        };
+
+        Ok(DaemonIngestReport {
+            backpressure: backpressure_decision,
+            alerts,
+            containment_plan,
+            generated_kill_signals: kill_signals,
+            delivered_kill_signals: delivered,
+        })
+    }
+
+    /// Inspect an L7/TLS LLM inference observation (`HONESTCUE` / `PROMPTSTEAL` / `PROMPTFLUX`),
+    /// emitting signed `KillSignalV1` over `caplock_sock` if `Critical` (e.g., forged lineage).
+    pub async fn inspect_inference(
+        &self,
+        obs: &InferenceObservation,
+    ) -> Result<Vec<SnifferAlert>, DaemonError> {
+        let (alerts, signals) = {
+            let mut st = self.inner.state.lock();
+            let alerts = st.sniffer.inspect_inference(obs);
+            let mut signals = Vec::new();
+            for alert in &alerts {
+                st.push_alert(alert.clone());
+                if alert.severity >= OcsfSeverityId::Critical {
+                    let cut_id = Uuid::now_v7().to_string();
+                    if let Ok(ks) = alert.to_kill_signal(
+                        &self.inner.config.default_target_spiffe_id,
+                        cut_id,
+                        &self.inner.config.node_signing_key,
+                    ) {
+                        st.push_kill_signal(ks.clone());
+                        signals.push(ks);
+                    }
+                }
+            }
+            (alerts, signals)
+        };
+
+        if self.inner.config.mode == DaemonMode::Enforce && !signals.is_empty() {
+            let _ = self.dispatch_kill_signals(&signals).await;
+        }
+        Ok(alerts)
+    }
+
+    /// Record an RT-9 local LLM weight-blob `mmap` observation (`.gguf` / `.safetensors`).
+    pub fn record_weight_mmap(&self, obs: &WeightMmapObservation) -> bool {
+        let mut st = self.inner.state.lock();
+        st.sniffer.record_weight_mmap(obs)
+    }
+
+    /// Handle an inbound `CAPLOCK` → `BULKHEAD` [`ContainmentTriggerV1`] message:
+    /// 1. Strictly verifies Ed25519 signature (`verify_strict`) + freshness (`<= 30s` default)
+    /// 2. Ensures the triggered PID/epoch is anchored in [`CausalGraph`]
+    /// 3. Executes Stage 1 `<5 ms` Soft-Fence + Stage 2 `<180 ms` collateral-capped Dinic Min-Cut
+    /// 4. Dispatches any resulting signed [`KillSignalV1`]s over `caplock_sock`
+    /// 5. Returns a structured [`UdsAck`] and optional [`ContainmentExecution`]
+    pub async fn handle_containment_trigger(
+        &self,
+        trigger: ContainmentTriggerV1,
+    ) -> (UdsAck, Option<ContainmentExecution>) {
+        let start = Instant::now();
+        let now_ms = now_unix_ms();
+
+        // 1. Fail-closed Ed25519 + freshness check against configured CAPLOCK verifying key.
+        let Some(ref caplock_vk) = self.inner.config.caplock_verifying_key else {
+            let latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            warn!("rejected ContainmentTriggerV1: caplock_verifying_key not configured");
+            return (
+                UdsAck::error(&trigger.epoch_prefix, "INVALID_SIG", latency_us),
+                None,
+            );
+        };
+
+        if let Err(err) = trigger.verify(
+            caplock_vk,
+            Some(now_ms),
+            self.inner.config.trigger_freshness_ms,
+        ) {
+            let latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let code = map_protocol_err_to_ack_code(&err);
+            warn!(error = %err, error_code = code, epoch = %trigger.epoch_prefix, "rejected ContainmentTriggerV1");
+            return (UdsAck::error(&trigger.epoch_prefix, code, latency_us), None);
+        }
+
+        // 2 & 3. Anchor triggered PID/epoch if absent from graph and run Two-Stage Airlock Planner.
+        let plan_result: Result<(ContainmentPlan, Vec<KillSignalV1>), DaemonError> = {
+            let mut st = self.inner.state.lock();
+
+            let trig_epoch = trigger.epoch_prefix_u64().unwrap_or(0);
+            let existing_epoch_nodes = if trig_epoch != 0 {
+                st.graph.nodes_for_epoch(trig_epoch)
+            } else {
+                Vec::new()
+            };
+            let has_pid_anchor = st
+                .graph
+                .process_node_id(trigger.pid_or_sock_cookie)
+                .is_some()
+                || (trigger.pid_or_sock_cookie <= u64::from(u32::MAX)
+                    && st
+                        .graph
+                        .process_node_id(pack_pid_tgid(trigger.pid_or_sock_cookie as u32))
+                        .is_some());
+
+            // Ensure CAPLOCK trigger always resolves to a concrete source node even on a cold host.
+            if existing_epoch_nodes.is_empty() && !has_pid_anchor {
+                let anchor_pid_tgid = if trigger.pid_or_sock_cookie > u64::from(u32::MAX) {
+                    trigger.pid_or_sock_cookie
+                } else {
+                    pack_pid_tgid((trigger.pid_or_sock_cookie as u32).max(1))
+                };
+                let anchor_edge = CausalEdge {
+                    ts_ns: now_ms.saturating_mul(1_000_000),
+                    cgroup_id: 0,
+                    pid_tgid: anchor_pid_tgid,
+                    parent_pid_tgid: 0,
+                    obj_id: trigger.pid_or_sock_cookie,
+                    lineage_epoch: trig_epoch,
+                    taint_c: 0,
+                    taint_i: TAINT_I_UNTRUSTED | TAINT_I_VIOLATION,
+                    op_code: CausalOpCode::Tls.as_u8(),
+                    flags: CausalEdgeFlags::SOFT_FENCED.bits(),
+                    lineage_flags: 0,
+                    _reserved: [0; 6],
+                };
+                let _ = st.graph.ingest_edge_with_meta(
+                    &anchor_edge,
+                    &EdgeEnrichment {
+                        proc_path: Some(trigger.spiffe_id.clone()),
+                        matches_baseline: Some(false),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let req = ContainmentRequest {
+                trigger: Some(trigger.clone()),
+                now_ms,
+                target_spiffe_id: Some(trigger.spiffe_id.clone()),
+                ocsf_sha256: Some(trigger.ocsf_sha256.clone()),
+                ..Default::default()
+            };
+
+            let plan = st.planner.plan_containment_verified(
+                &st.graph,
+                &req,
+                Some(&self.inner.config.node_signing_key),
+                Some(caplock_vk),
+            );
+
+            match plan {
+                Ok(plan) => {
+                    st.triggers_handled = st.triggers_handled.saturating_add(1);
+                    for &pid in &plan.soft_fenced_pids {
+                        st.record_soft_fenced_pid(pid);
+                    }
+                    for ep in &plan.soft_fence.fenced_lineage_epochs {
+                        st.record_fenced_epoch(ep.clone());
+                    }
+                    let signals: Vec<KillSignalV1> =
+                        plan.all_kill_signals().into_iter().cloned().collect();
+                    for ks in &signals {
+                        st.push_kill_signal(ks.clone());
+                    }
+                    Ok((plan, signals))
+                }
+                Err(err) => Err(DaemonError::Mincut(err)),
+            }
+        };
+
+        match plan_result {
+            Ok((plan, signals)) => {
+                let (delivered, acks) = if !signals.is_empty() {
+                    self.dispatch_kill_signals(&signals).await
+                } else {
+                    (0, Vec::new())
+                };
+                let latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                info!(
+                    causal_cut_id = %plan.causal_cut_id,
+                    epoch = %trigger.epoch_prefix,
+                    soft_fenced = plan.soft_fenced_pids.len(),
+                    cut_edges = plan.cut_edges.len(),
+                    split_isolated = plan.split_isolated_shared_daemons.len(),
+                    leaks_remaining = plan.leaks_remaining,
+                    kill_signals_delivered = delivered,
+                    latency_us,
+                    "executed ContainmentTriggerV1 via Airlock min-cut"
+                );
+                let ack = UdsAck::ok(plan.causal_cut_id.clone(), latency_us);
+                (
+                    ack,
+                    Some(ContainmentExecution {
+                        plan,
+                        delivered_kill_signals: delivered,
+                        caplock_acks: acks,
+                    }),
+                )
+            }
+            Err(err) => {
+                let latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                warn!(error = %err, "containment planning failed for verified trigger");
+                (
+                    UdsAck::error(&trigger.epoch_prefix, "SCHEMA_ERROR", latency_us),
+                    None,
+                )
+            }
+        }
+    }
+
+    /// Explicitly emit a signed [`KillSignalV1`] to `CAPLOCK` over `caplock_sock` and record it.
+    pub async fn emit_kill_signal(
+        &self,
+        signal: KillSignalV1,
+    ) -> Result<Option<UdsAck>, DaemonError> {
+        {
+            let mut st = self.inner.state.lock();
+            st.push_kill_signal(signal.clone());
+        }
+        let ack = send_kill_signal_uds(
+            &self.inner.config.caplock_sock,
+            &signal,
+            self.inner.config.uds_timeout_ms,
+        )
+        .await?;
+        {
+            let mut st = self.inner.state.lock();
+            st.kill_signals_delivered = st.kill_signals_delivered.saturating_add(1);
+        }
+        Ok(ack)
+    }
+
+    /// Best-effort async dispatch of signed [`KillSignalV1`]s over `caplock_sock`.
+    /// Returns `(delivered_count, received_acks)`.
+    async fn dispatch_kill_signals(&self, signals: &[KillSignalV1]) -> (usize, Vec<UdsAck>) {
+        if signals.is_empty() {
+            return (0, Vec::new());
+        }
+        let mut delivered = 0usize;
+        let mut acks = Vec::new();
+        for ks in signals {
+            match send_kill_signal_uds(
+                &self.inner.config.caplock_sock,
+                ks,
+                self.inner.config.uds_timeout_ms,
+            )
+            .await
+            {
+                Ok(ack_opt) => {
+                    delivered += 1;
+                    if let Some(ack) = ack_opt {
+                        acks.push(ack);
+                    }
+                    let mut st = self.inner.state.lock();
+                    st.kill_signals_delivered = st.kill_signals_delivered.saturating_add(1);
+                }
+                Err(err) => {
+                    debug!(
+                        caplock_sock = %self.inner.config.caplock_sock.display(),
+                        epoch = %ks.epoch_prefix,
+                        error = %err,
+                        "CAPLOCK control socket unreachable; KillSignalV1 queued in audit log"
+                    );
+                }
+            }
+        }
+        (delivered, acks)
+    }
+
+    /// Perform one live read-only Linux `/proc` observation sweep, populating [`CausalGraph`]
+    /// and [`SiemCompressor`] with active processes and flagging fileless `memfd`/`PROT_EXEC`
+    /// markers.
+    pub fn observe_live_proc_once(
+        &self,
+        max_pids: Option<usize>,
+    ) -> Result<ProcObservationSummary, DaemonError> {
+        let mut st = self.inner.state.lock();
+        let pids = st.proc_inspector.list_pids()?;
+        let pids_discovered = pids.len();
+        let scan_limit = max_pids.unwrap_or(pids_discovered);
+        let now_ns = now_unix_ms().saturating_mul(1_000_000);
+
+        let mut snapshots_captured = 0usize;
+        let mut fileless_pids = Vec::new();
+        let mut lineage_attributed_pids = Vec::new();
+
+        for pid in pids.into_iter().take(scan_limit) {
+            let Ok(snap) = st.proc_inspector.inspect_pid(pid) else {
+                continue;
+            };
+            snapshots_captured += 1;
+
+            let is_fileless = snap.has_fileless_execution();
+            if is_fileless {
+                fileless_pids.push(pid);
+            }
+            if snap.caplock_lineage.is_some() {
+                lineage_attributed_pids.push(pid);
+            }
+
+            let proc_label = snap
+                .exe_path
+                .clone()
+                .unwrap_or_else(|| format!("[{}]", snap.status.name));
+            let flags = if is_fileless {
+                CausalEdgeFlags::ANON_EXEC.bits()
+            } else {
+                0
+            };
+            let op = if snap.has_memfd_activity() {
+                CausalOpCode::Memfd
+            } else {
+                CausalOpCode::Exec
+            };
+
+            let edge = CausalEdge {
+                ts_ns: now_ns,
+                cgroup_id: 0,
+                pid_tgid: pack_pid_tgid(snap.pid),
+                parent_pid_tgid: pack_pid_tgid(snap.status.ppid),
+                obj_id: 0,
+                lineage_epoch: 0,
+                taint_c: 0,
+                taint_i: if is_fileless {
+                    TAINT_I_UNTRUSTED
+                } else {
+                    TAINT_I_SIGNED
+                },
+                op_code: op.as_u8(),
+                flags,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            let enrich = EdgeEnrichment {
+                proc_path: Some(proc_label.clone()),
+                matches_baseline: Some(!is_fileless),
+                ..Default::default()
+            };
+            if let Ok(out) = st.graph.ingest_edge_with_meta(&edge, &enrich) {
+                st.compressor.record_edge(
+                    &edge,
+                    &proc_label,
+                    "PROCESS",
+                    &proc_label,
+                    Some(!is_fileless),
+                    out.ancestor_pinned,
+                );
+            }
+        }
+
+        Ok(ProcObservationSummary {
+            pids_discovered,
+            snapshots_captured,
+            fileless_pids,
+            lineage_attributed_pids,
+        })
+    }
+
+    /// Run a zero-mutation shadow Airlock min-cut simulation on the daemon's current [`CausalGraph`].
+    pub fn run_shadow_mincut_sim(&self) -> Result<Option<ShadowSimulationReport>, DaemonError> {
+        let st = self.inner.state.lock();
+        let cfg = st.planner.config().clone();
+        let report = simulate_shadow_auto(
+            &st.graph,
+            &cfg,
+            now_unix_ms(),
+            Some(&self.inner.config.node_signing_key),
+        )?;
+        Ok(report)
+    }
+
+    /// Run a live Linux ELF & `/proc/<pid>/maps` RAM-KEV reachability audit.
+    ///
+    /// Pass `pids = None` to inspect `/proc/self`, `Some(&[])` to inspect all readable PIDs,
+    /// or `Some(&[pid1, ...])` for explicit PIDs.
+    pub fn run_ram_kev_audit(&self, pids: Option<&[u32]>) -> Result<RamKevReport, DaemonError> {
+        let st = self.inner.state.lock();
+        let snapshots = match pids {
+            None => vec![st.ram_kev_profiler.inspect_self()?],
+            Some([]) => st.ram_kev_profiler.inspect_all_readable_pids()?,
+            Some(list) => {
+                let mut snaps = Vec::with_capacity(list.len());
+                for &pid in list {
+                    snaps.push(st.ram_kev_profiler.inspect_pid(pid)?);
+                }
+                snaps
+            }
+        };
+        let handoff = st
+            .loaded_bundle
+            .as_ref()
+            .map(|b| &b.statement.predicate.bulkhead_handoff);
+        Ok(st
+            .ram_kev_profiler
+            .evaluate_reachability(&snapshots, &st.kev_catalog, handoff))
+    }
+
+    /// Flush the daemon's streaming [`SiemCompressor`] into a signed OCSF [`CausalSubgraph`]
+    /// and exact SIEM ingestion savings [`CompressionMetrics`].
+    pub fn flush_siem_subgraph(&self) -> Result<(CausalSubgraph, CompressionMetrics), DaemonError> {
+        let mut st = self.inner.state.lock();
+        let out = st
+            .compressor
+            .flush_subgraph(Some(&self.inner.config.node_signing_key))?;
+        Ok(out)
+    }
+
+    /// Export deduplicated [`ObservedEdgeV1`] NDJSON for `IRONFORGE` ingestion.
+    pub fn export_observed_edges_ndjson(
+        &self,
+        unexpected_only: bool,
+    ) -> Result<String, DaemonError> {
+        let st = self.inner.state.lock();
+        Ok(st.matcher.export_ndjson(unexpected_only)?)
+    }
+
+    /// Export a DSSE v1.0 signed [`ObservedEdgeV1`] batch for `IRONFORGE` ingestion.
+    pub fn export_observed_edges_dsse(
+        &self,
+        unexpected_only: bool,
+    ) -> Result<DsseEnvelope, DaemonError> {
+        let st = self.inner.state.lock();
+        Ok(st.matcher.export_dsse(
+            &self.inner.config.node_signing_key,
+            now_unix_ms(),
+            unexpected_only,
+        )?)
+    }
+
+    /// Export raw [`ObservedEdgeV1`] structs collected by [`ExpectedEdgeMatcher`].
+    #[must_use]
+    pub fn observed_edges(&self, unexpected_only: bool) -> Vec<ObservedEdgeV1> {
+        let st = self.inner.state.lock();
+        st.matcher.export_observed_edges(unexpected_only)
+    }
+
+    /// Atomically capture live `/proc` snapshots, `SecRespond` persistence diff, compressed
+    /// `CausalSubgraph`, DSSE `OcsfSecurityFinding`, and Ed25519-signed EU CRA `<24h` `.tar.gz`
+    /// forensic bundle to `out_tar_gz`.
+    pub fn capture_forensic_bundle(
+        &self,
+        out_tar_gz: &Path,
+        title: &str,
+        message: &str,
+        pids: &[u32],
+        run_persistence_hunt: bool,
+    ) -> Result<BuiltForensicBundle, DaemonError> {
+        let st = self.inner.state.lock();
+        let now_ms = now_unix_ms();
+
+        // Capture process forensic snapshots (default to self if empty so live non-root works cleanly).
+        let mut proc_snaps: Vec<ProcessForensicSnapshot> = Vec::new();
+        if pids.is_empty() {
+            if let Ok(self_snap) = st.proc_inspector.inspect_self() {
+                proc_snaps.push(self_snap);
+            }
+        } else {
+            for &pid in pids {
+                if let Ok(snap) = st.proc_inspector.inspect_pid(pid) {
+                    proc_snaps.push(snap);
+                }
+            }
+        }
+
+        // Compress current graph into signed CausalSubgraph.
+        let (subgraph, _metrics) = SiemCompressor::compress_graph(
+            &st.graph,
+            &self.inner.config.node_spiffe_id,
+            Some(&self.inner.config.node_signing_key),
+        )?;
+
+        let finding = st
+            .alerts
+            .back()
+            .map(|a| a.ocsf_finding.clone())
+            .unwrap_or_else(|| OcsfSecurityFinding {
+                schema: OCSF_SECURITY_FINDING_SCHEMA_V1.to_owned(),
+                ocsf_version: OCSF_VERSION.to_owned(),
+                class_uid: OCSF_CLASS_SECURITY_FINDING,
+                category_uid: 2,
+                activity_id: 1,
+                severity_id: OcsfSeverityId::High as u8,
+                status_id: 1,
+                time_ms: now_ms,
+                finding_uid: Uuid::now_v7().to_string(),
+                title: title.to_owned(),
+                message: message.to_owned(),
+                node_spiffe_id: self.inner.config.node_spiffe_id.clone(),
+                trace_id: format!("{:032x}", now_ms),
+                lineage_hex: None,
+                taint_c: 0,
+                taint_i: 0,
+                trigger_reason: Some("FORENSICS_SNAPSHOT".to_owned()),
+                causal_subgraph: None,
+                evidence_digests: BTreeMap::new(),
+                remediation: Some("ATOMIC_PRE_PRUNE_CAPTURE".to_owned()),
+            });
+
+        let mut builder = ForensicBundleBuilder::new(
+            &self.inner.config.node_spiffe_id,
+            now_ms,
+            finding,
+            subgraph,
+        )
+        .with_generated_at_ms(now_ms)
+        .with_observed_edges(st.matcher.export_observed_edges(false));
+
+        if let Some(ref bundle) = st.loaded_bundle {
+            builder = builder
+                .with_build_trust_bundle_digest(&bundle.bundle_digest)
+                .with_affected_elf_build_ids(
+                    bundle
+                        .statement
+                        .predicate
+                        .bulkhead_handoff
+                        .elf_build_ids
+                        .clone(),
+                );
+        }
+
+        for snap in proc_snaps {
+            builder = builder.add_process_snapshot(snap);
+        }
+
+        if run_persistence_hunt {
+            let report = st
+                .persistence_hunter
+                .hunt(st.persistence_baseline.as_ref())?;
+            builder = builder
+                .with_persistence_report(report, Some(self.inner.config.rootfs_root.clone()));
+        }
+
+        let built = builder.write_tar_gz_atomic(out_tar_gz, &self.inner.config.node_signing_key)?;
+        Ok(built)
+    }
+
+    /// Register an authenticated-cohort `<10 ms` auto-detach watchdog for an active `.bee` shield.
+    pub fn register_bee_watchdog(
+        &self,
+        manifest: &BeeShieldManifest,
+        active_shield_cnt: u32,
+    ) -> Result<(), DaemonError> {
+        let cfg = WatchdogConfig::from_manifest(
+            &self.inner.config.node_spiffe_id,
+            manifest,
+            active_shield_cnt,
+        );
+        let init_hb_ns = now_unix_secs().saturating_mul(1_000_000_000);
+        let wd = AuthCohortWatchdog::new(cfg, init_hb_ns)?;
+        let mut st = self.inner.state.lock();
+        st.watchdogs.insert(manifest.shield_id.clone(), wd);
+        Ok(())
+    }
+
+    /// Feed a runtime telemetry observation into a registered `.bee` shield's authenticated-cohort
+    /// watchdog (`<1 ms` atomic detach + signed `WatchdogDetachEvent` on authentic regression;
+    /// immune to unauthenticated RT-5 floods!).
+    pub fn record_watchdog_observation(
+        &self,
+        shield_id: &str,
+        obs: &WatchdogObservation,
+    ) -> Result<WatchdogVerdict, DaemonError> {
+        let st = self.inner.state.lock();
+        let wd = st
+            .watchdogs
+            .get(shield_id)
+            .ok_or_else(|| DaemonError::UnknownWatchdog(shield_id.to_owned()))?;
+        Ok(wd.record_observation(obs, &self.inner.config.node_signing_key)?)
+    }
+
+    /// Return a clone of all retained [`KillSignalV1`] messages (bounded ring up to [`MAX_RETAINED_KILL_SIGNALS`]).
+    #[must_use]
+    pub fn emitted_kill_signals(&self) -> Vec<KillSignalV1> {
+        self.inner
+            .state
+            .lock()
+            .emitted_kill_signals
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Return a clone of all retained [`SnifferAlert`]s (bounded ring up to [`MAX_RETAINED_ALERTS`]).
+    #[must_use]
+    pub fn recorded_alerts(&self) -> Vec<SnifferAlert> {
+        self.inner.state.lock().alerts.iter().cloned().collect()
+    }
+
+    /// Return a JSON-serializable operational status snapshot.
+    #[must_use]
+    pub fn status_snapshot(&self) -> DaemonStatusSnapshot {
+        let st = self.inner.state.lock();
+        DaemonStatusSnapshot {
+            mode: self.inner.config.mode,
+            node_spiffe_id: self.inner.config.node_spiffe_id.clone(),
+            node_pubkey_hex: self.inner.config.node_pubkey_hex(),
+            trigger_sock: self.inner.config.trigger_sock.display().to_string(),
+            caplock_sock: self.inner.config.caplock_sock.display().to_string(),
+            bundle_digest: st.loaded_bundle.as_ref().map(|b| b.bundle_digest.clone()),
+            bundle_signature_verified: st
+                .loaded_bundle
+                .as_ref()
+                .is_some_and(|b| b.signature_verified),
+            graph_stats: st.graph.stats(),
+            backpressure_metrics: st.backpressure.metrics(),
+            sniffer_stats: st.sniffer.stats().clone(),
+            soft_fenced_pids: st.soft_fenced_pids.iter().copied().collect(),
+            fenced_epochs: st.fenced_epochs.iter().cloned().collect(),
+            triggers_handled: st.triggers_handled,
+            kill_signals_generated: st.total_kill_signals_generated,
+            kill_signals_delivered: st.kill_signals_delivered,
+            alerts_recorded: st.total_alerts_recorded,
+            active_watchdogs: st.watchdogs.keys().cloned().collect(),
+        }
+    }
+
+    /// Spawn the live async `ContainmentTriggerV1` UDS server in the background (returning a
+    /// handle for clean shutdown in tests and embedded callers).
+    pub fn spawn_trigger_server(&self) -> Result<TriggerServerHandle, DaemonError> {
+        spawn_trigger_server(self.clone(), self.inner.config.trigger_sock.clone())
+    }
+
+    /// Run the live daemon UDS server in the foreground until `shutdown_rx` signals `true`.
+    pub async fn serve(&self, shutdown_rx: watch::Receiver<bool>) -> Result<(), DaemonError> {
+        let sock_path = self.inner.config.trigger_sock.clone();
+        let listener = bind_unix_listener(&sock_path)?;
+        run_trigger_accept_loop(self.clone(), listener, sock_path, shutdown_rx).await;
+        Ok(())
+    }
+}
+
+fn infer_sink_kind(edge: &CausalEdge, sink_uri: &str) -> ObservedSinkKind {
+    if edge.is_anon_exec()
+        || matches!(
+            CausalOpCode::try_from(edge.op_code),
+            Ok(CausalOpCode::Memfd)
+        )
+    {
+        return ObservedSinkKind::MemfdExec;
+    }
+    let lower = sink_uri.to_ascii_lowercase();
+    if lower.contains("169.254.169.254")
+        || lower.contains("kms.")
+        || lower.contains("sts.")
+        || lower.contains("metadata.google")
+    {
+        return ObservedSinkKind::CloudApi;
+    }
+    if lower.starts_with("tls://") || lower.starts_with("https://") {
+        return ObservedSinkKind::NetworkTls;
+    }
+    if lower.starts_with("tcp://") || lower.starts_with("http://") {
+        return ObservedSinkKind::NetworkTcp;
+    }
+    if lower.starts_with("file:") || lower.starts_with('/') {
+        return ObservedSinkKind::FileRead;
+    }
+    ObservedSinkKind::NetworkTcp
+}

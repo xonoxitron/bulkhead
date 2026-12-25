@@ -1,0 +1,42 @@
+[package]
+name = "bulkhead-daemon"
+description = "BULKHEAD node-local containment daemon (bulkheadd) orchestrating causal ingestion, Airlock min-cut, forensics, RAM-KEV, and CAPLOCK/IRONFORGE bridges."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bulkheadd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bulkhead-forensics.workspace = true
+bulkhead-graph.workspace = true
+bulkhead-kev.workspace = true
+bulkhead-mincut.workspace = true
+bulkhead-protocol.workspace = true
+bulkhead-sniffer.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

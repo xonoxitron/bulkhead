@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  build-release:
+    name: Build Linux Release Artifacts (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p bulkhead-cli -p bulkhead-daemon
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/bulkhead dist/bulkhead-${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/bulkheadd dist/bulkheadd-${{ matrix.arch }}
+          (cd dist && sha256sum bulkhead-${{ matrix.arch }} bulkheadd-${{ matrix.arch }} > SHA256SUMS-${{ matrix.arch }}.txt)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+
+  container-image:
+    name: Build Multi-Stage Container Image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

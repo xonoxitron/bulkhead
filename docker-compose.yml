@@ -1,0 +1,43 @@
+services:
+  bulkheadd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: bulkheadd
+    restart: unless-stopped
+    read_only: true
+    # Zero privileged Ring-0 modules: strict least-privilege Linux capabilities only
+    privileged: false
+    cap_drop:
+      - ALL
+    cap_add:
+      - BPF
+      - PERFMON
+      - SYS_PTRACE
+    security_opt:
+      - no-new-privileges:true
+    pid: host
+    network_mode: host
+    mem_limit: 150m
+    cpus: 0.50
+    environment:
+      BULKHEAD_MODE: "observe"
+      BULKHEAD_SHADOW_SIM: "true"
+      BULKHEAD_RAM_KEV: "true"
+      BULKHEAD_MAX_BLAST_PCT: "1.0"
+      BULKHEAD_TRIGGER_SOCK: "/run/bulkhead/trigger.sock"
+      CAPLOCK_CONTROL_SOCK: "/run/caplock/control.sock"
+      RUST_LOG: "info"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /run/bulkhead:rw,noexec,nosuid,size=8m
+    volumes:
+      - /sys/fs/bpf:/sys/fs/bpf:rw
+      - /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro
+      - /sys/kernel/debug:/sys/kernel/debug:ro
+      - /proc:/host/proc:ro
+      - bulkhead-forensics:/var/lib/bulkhead/forensics:rw
+
+volumes:
+  bulkhead-forensics:

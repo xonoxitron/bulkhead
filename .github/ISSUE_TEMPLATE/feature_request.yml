@@ -1,0 +1,37 @@
+name: Feature Request
+description: Propose a new deterministic host/kernel containment, observability, or wire-protocol enhancement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please verify your proposal aligns with BULKHEAD's non-negotiable invariants in `ARCHITECTURE.md` and `THREAT_MODEL.md`:
+        - Zero proprietary Ring-0 kernel modules (static verifier-safe eBPF CO-RE only)
+        - Zero runtime LLMs in any blocking fast path
+        - `<5%` steady-state CPU and `<150 MB` cgroup-capped RSS
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What operational or threat-model gap does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Deterministic Design
+      description: Describe the affected crate(s), wire schema changes, resource budget impact, and test strategy.
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Architectural Invariant Check
+      options:
+        - label: Introduces zero Ring-0 kernel modules and zero dynamic untrusted BPF bytecode
+          required: true
+        - label: Introduces zero runtime LLM dependencies in the blocking fast path
+          required: true
+        - label: Preserves Shared-Daemon Split-Isolation and authenticated-cohort watchdog safety
+          required: true

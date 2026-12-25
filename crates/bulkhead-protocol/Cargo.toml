@@ -1,0 +1,28 @@
+[package]
+name = "bulkhead-protocol"
+description = "Canonical wire contracts for BULKHEAD: 64B CausalEdge, 16B X-Caplock-Lineage, KillSignal/v1, ContainmentTrigger/v1, EpochRevocationFrame/v1, BuildTrustBundle/v1, OCSF, EU CRA, and .bee manifests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+bitflags.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+regex.workspace = true
+ryu-js.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+siphasher.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
