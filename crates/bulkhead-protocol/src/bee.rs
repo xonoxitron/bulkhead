@@ -9,7 +9,6 @@
 //! 6. `1 <= shadow_gate_policy.watchdog_detach_ms <= 10` (<10 ms authenticated-cohort watchdog)
 //! 7. Ed25519 `verify_strict` signature over `b"bulkhead.bee.manifest/v1\0" || JCS(without "sig")`
 
-use chrono::{DateTime, NaiveDate};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +114,80 @@ pub struct BeeShieldManifest {
     pub sig: String,
 }
 
+/// Maximum Unix timestamp representable as a 4-digit ISO-8601 UTC date (`9999-12-31T23:59:59Z`).
+const MAX_ISO8601_UNIX_SECS: u64 = 253_402_300_799;
+
+/// Deterministic leap-year predicate for proleptic Gregorian years.
+#[must_use]
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Number of calendar days in `(year, month)` for `month` in `1..=12`.
+#[must_use]
+const fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Strictly parses an exact 10-byte ISO-8601 `YYYY-MM-DD` calendar date with leap-year validation.
+#[must_use]
+fn parse_iso_date_strict(s: &str) -> Option<(i32, u8, u8)> {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u8 = s[5..7].parse().ok()?;
+    let day: u8 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// Converts a UTC Unix timestamp in seconds (`0..=9999-12-31T23:59:59Z`) to `(year, month, day)`
+/// using Howard Hinnant's exact civil-from-days Gregorian algorithm.
+#[must_use]
+fn unix_secs_to_utc_date(secs: u64) -> Option<(i32, u8, u8)> {
+    if secs > MAX_ISO8601_UNIX_SECS {
+        return None;
+    }
+    let z = i64::try_from(secs / 86_400).ok()?.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = u64::try_from(z - era * 146_097).ok()?;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).ok()? + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = i32::try_from(y + i64::from(m <= 2)).ok()?;
+    let month = u8::try_from(m).ok()?;
+    let day = u8::try_from(d).ok()?;
+    Some((year, month, day))
+}
+
 /// Deterministic, zero-panic validator for public CVE identifiers (`CVE-YYYY-NNNN+`).
 #[must_use]
 fn is_valid_public_cve_id(s: &str) -> bool {
@@ -153,39 +226,26 @@ impl BeeShieldManifest {
                 self.cve_id
             )));
         }
-        let date_bytes = self.disclosure_date.as_bytes();
-        let strict_iso_shape = date_bytes.len() == 10
-            && date_bytes[4] == b'-'
-            && date_bytes[7] == b'-'
-            && date_bytes[0..4].iter().all(u8::is_ascii_digit)
-            && date_bytes[5..7].iter().all(u8::is_ascii_digit)
-            && date_bytes[8..10].iter().all(u8::is_ascii_digit);
-        if !strict_iso_shape {
-            return Err(ProtocolError::BeePolicyViolation(format!(
+        let parsed_disclosure = parse_iso_date_strict(&self.disclosure_date).ok_or_else(|| {
+            ProtocolError::BeePolicyViolation(format!(
                 "disclosure_date `{}` is not a valid ISO-8601 YYYY-MM-DD date",
                 self.disclosure_date
-            )));
-        }
-        let parsed_disclosure = NaiveDate::parse_from_str(&self.disclosure_date, "%Y-%m-%d")
-            .map_err(|_| {
-                ProtocolError::BeePolicyViolation(format!(
-                    "disclosure_date `{}` is not a valid ISO-8601 YYYY-MM-DD date",
-                    self.disclosure_date
-                ))
-            })?;
+            ))
+        })?;
 
         if let Some(now) = now_unix_sec {
-            let now_i64 = i64::try_from(now).map_err(|_| {
-                ProtocolError::BeePolicyViolation("now_unix_sec exceeds i64 range".to_owned())
+            let today = unix_secs_to_utc_date(now).ok_or_else(|| {
+                ProtocolError::BeePolicyViolation("invalid now_unix_sec timestamp".to_owned())
             })?;
-            let today = DateTime::from_timestamp(now_i64, 0)
-                .ok_or_else(|| {
-                    ProtocolError::BeePolicyViolation("invalid now_unix_sec timestamp".to_owned())
-                })?
-                .date_naive();
             if parsed_disclosure > today {
                 return Err(ProtocolError::BeePolicyViolation(format!(
-                    "disclosure_date `{parsed_disclosure}` is in the future relative to `{today}` (zero-day shields are forbidden)"
+                    "disclosure_date `{:04}-{:02}-{:02}` is in the future relative to `{:04}-{:02}-{:02}` (zero-day shields are forbidden)",
+                    parsed_disclosure.0,
+                    parsed_disclosure.1,
+                    parsed_disclosure.2,
+                    today.0,
+                    today.1,
+                    today.2
                 )));
             }
             if now > self.expires_at {

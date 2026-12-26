@@ -18,12 +18,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bulkhead_protocol::{
     LineageError, LineageTaintV1, OcsfSeverityId, PersistenceArtifactKind,
     PersistenceArtifactRecord, LINEAGE_ENV_VAR,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -1367,6 +1367,7 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Forensic
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
-    let ms = Utc::now().timestamp_millis();
-    u64::try_from(ms).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

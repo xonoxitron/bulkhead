@@ -38,13 +38,24 @@ jobs:
             libbpf-dev \
             libelf-dev \
             zlib1g-dev \
-            bpftool \
+            linux-tools-common \
+            linux-tools-generic \
             linux-headers-generic \
             make
+          # Ubuntu's /usr/sbin/bpftool wrapper fails when linux-tools-$(uname -r) is absent on Azure kernels;
+          # expose the installed linux-tools-generic bpftool binary on PATH when needed.
+          if ! bpftool --version >/dev/null 2>&1; then
+            REAL_BPFTOOL="$(find /usr/lib/linux-tools /usr/lib/linux-tools-* -maxdepth 2 -name bpftool -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "${REAL_BPFTOOL}" ]; then
+              sudo ln -sf "${REAL_BPFTOOL}" /usr/local/bin/bpftool
+            fi
+          fi
+          clang --version
+          bpftool --version
 
       - name: Generate vmlinux.h (BTF) if available
         run: |
-          if [ -f /sys/kernel/btf/vmlinux ]; then
+          if [ -f /sys/kernel/btf/vmlinux ] && bpftool --version >/dev/null 2>&1; then
             bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
           fi
 

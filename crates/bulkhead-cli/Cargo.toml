@@ -20,7 +20,6 @@ bulkhead-kev.workspace = true
 bulkhead-mincut.workspace = true
 bulkhead-protocol.workspace = true
 bulkhead-sniffer.workspace = true
-chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: |
-          cargo build --release --target ${{ matrix.target }} -p bulkhead-cli -p bulkhead-daemon
+          cargo build --release --locked --target ${{ matrix.target }} -p bulkhead-cli -p bulkhead-daemon
           mkdir -p dist
           cp target/${{ matrix.target }}/release/bulkhead dist/bulkhead-${{ matrix.arch }}
           cp target/${{ matrix.target }}/release/bulkheadd dist/bulkheadd-${{ matrix.arch }}

@@ -10,7 +10,6 @@ repository.workspace = true
 [dependencies]
 blake3.workspace = true
 bulkhead-protocol.workspace = true
-chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 parking_lot.workspace = true

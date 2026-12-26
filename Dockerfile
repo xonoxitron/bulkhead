@@ -45,13 +45,13 @@ RUN set -eux; \
 # -----------------------------------------------------------------------------
 # Stage 2: Rust Workspace Builder (bulkheadd + bulkhead CLI)
 # -----------------------------------------------------------------------------
-FROM rust:1.86-bookworm AS rust-builder
+FROM rust:1.96-bookworm AS rust-builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates/ ./crates/
 
-RUN cargo build --release -p bulkhead-daemon -p bulkhead-cli \
+RUN cargo build --release --locked -p bulkhead-daemon -p bulkhead-cli \
     && strip target/release/bulkheadd target/release/bulkhead
 
 # -----------------------------------------------------------------------------
