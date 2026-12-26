@@ -1260,6 +1260,11 @@ mod tests {
 
         let all = plan.all_kill_signals();
         assert_eq!(all.len(), 2);
+        assert_eq!(all[0].causal_cut_id, plan.causal_cut_id);
+        assert_ne!(
+            all[0].causal_cut_id, all[1].causal_cut_id,
+            "multi-epoch KillSignalV1 payloads must carry distinct causal_cut_ids"
+        );
         for ks in &all {
             ks.verify(
                 &bh_vk,
@@ -1270,6 +1275,135 @@ mod tests {
         }
         let frames = plan.encode_all_kill_signals_ndjson().expect("frames");
         assert_eq!(frames.len(), 2);
+    }
+
+    #[test]
+    fn planner_multi_epoch_3_epochs_emit_3_valid_signed_kill_signals_with_distinct_causal_cut_ids()
+    {
+        let mut graph = CausalGraph::default();
+        let bh_sk = test_key(0x44);
+        let bh_vk = bh_sk.verifying_key();
+
+        let ep1 = 0x0001_aaaa_1111_0001_u64;
+        let ep2 = 0x0001_bbbb_2222_0001_u64;
+        let ep3 = 0x0001_cccc_3333_0001_u64;
+
+        let e1 = ingest_connect(
+            &mut graph,
+            1_000,
+            10,
+            301,
+            0,
+            ep1,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/agent-1".to_owned()),
+                sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        let e2 = ingest_connect(
+            &mut graph,
+            1_001,
+            11,
+            302,
+            0,
+            ep2,
+            TAINT_C_KMS_KEYS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/agent-2".to_owned()),
+                sink_uri: Some("tls://kms.us-east-1.amazonaws.com:443".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        let e3 = ingest_connect(
+            &mut graph,
+            1_002,
+            12,
+            303,
+            0,
+            ep3,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/agent-3".to_owned()),
+                sink_uri: Some("tls://exfil.evil.invalid:443".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let now_ms = 1_798_234_810_412_u64;
+        let planner = AirlockPlanner::with_default_config();
+        let plan = planner
+            .plan_containment(
+                &graph,
+                &ContainmentRequest {
+                    compromised_sources: vec![e1.src_node, e2.src_node, e3.src_node],
+                    now_ms,
+                    ..Default::default()
+                },
+                Some(&bh_sk),
+            )
+            .expect("3-epoch containment plan");
+
+        assert_eq!(plan.leaks_remaining, 0);
+        assert!(plan.kill_signal.is_some());
+        assert_eq!(plan.additional_kill_signals.len(), 2);
+
+        let all = plan.all_kill_signals();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].causal_cut_id, plan.causal_cut_id);
+
+        let mut distinct_cut_ids = std::collections::BTreeSet::new();
+        let mut distinct_epochs = std::collections::BTreeSet::new();
+        for ks in &all {
+            ks.verify(&bh_vk, Some(now_ms + 88), DEFAULT_CONTROL_FRESHNESS_MS)
+                .expect("every KillSignalV1 must pass strict Ed25519 verification");
+            let parsed_uuid = uuid::Uuid::parse_str(&ks.causal_cut_id)
+                .expect("causal_cut_id must be a valid UUID");
+            assert_eq!(
+                parsed_uuid.get_version(),
+                Some(uuid::Version::SortRand),
+                "causal_cut_id must be RFC 9562 UUIDv7"
+            );
+            assert!(
+                distinct_cut_ids.insert(ks.causal_cut_id.clone()),
+                "duplicate causal_cut_id `{}` emitted in multi-epoch plan",
+                ks.causal_cut_id
+            );
+            distinct_epochs.insert(ks.epoch_prefix.clone());
+        }
+
+        assert_eq!(distinct_cut_ids.len(), 3);
+        assert_eq!(
+            distinct_epochs,
+            std::collections::BTreeSet::from([
+                format!("{ep1:016x}"),
+                format!("{ep2:016x}"),
+                format!("{ep3:016x}"),
+            ])
+        );
+
+        let frames = plan.encode_all_kill_signals_ndjson().expect("frames");
+        assert_eq!(frames.len(), 3);
+        for (frame, expected) in frames.iter().zip(all.iter()) {
+            let mut cursor = Cursor::new(frame);
+            let decoded: KillSignalV1 = NdjsonCodec::read_frame_bounded(&mut cursor)
+                .expect("read ndjson frame")
+                .expect("decoded kill signal");
+            assert_eq!(&decoded, *expected);
+        }
     }
 
     // === 20–22. Shadow-Mode Simulator & 27-Second Breakout 50+ Node Replay Tests ===

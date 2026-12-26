@@ -1751,4 +1751,198 @@ metrics_addr = "127.0.0.1:9464"
         );
         drop(occupied);
     }
+
+    #[tokio::test]
+    async fn cold_host_l7_triggers_with_zero_pid_anchor_distinctly_and_pass_dedup_kill_receiver() {
+        let tmp = TempDir::new().expect("tempdir");
+        let caplock_sock = tmp.path().join("dedup_caplock.sock");
+        let node_sk = test_key(0x44);
+        let node_vk = node_sk.verifying_key();
+        let caplock_sk = test_key(0x55);
+
+        // Spawn a realistic deduplicating CAPLOCK control.sock receiver enforcing strict Ed25519
+        // verification AND rejecting any duplicate `causal_cut_id` with `REPLAY_DETECTED`.
+        let listener = bind_unix_listener(&caplock_sock).expect("bind dedup caplock sock");
+        let seen_cut_ids = Arc::new(AsyncMutex::new(std::collections::BTreeSet::<String>::new()));
+        let accepted_signals = Arc::new(AsyncMutex::new(Vec::<KillSignalV1>::new()));
+        let replay_rejections = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_cut_ids);
+        let accepted_clone = Arc::clone(&accepted_signals);
+        let replays_clone = Arc::clone(&replay_rejections);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break; };
+                        let seen = Arc::clone(&seen_clone);
+                        let accepted = Arc::clone(&accepted_clone);
+                        let replays = Arc::clone(&replays_clone);
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            while let Ok(Some(line)) = read_ndjson_line_bounded(&mut reader).await {
+                                let ack = match NdjsonCodec::decode_frame::<KillSignalV1>(&line) {
+                                    Ok(ks) => {
+                                        if ks
+                                            .verify(
+                                                &node_vk,
+                                                Some(now_unix_ms()),
+                                                DEFAULT_CONTROL_FRESHNESS_MS,
+                                            )
+                                            .is_err()
+                                        {
+                                            UdsAck::error(&ks.causal_cut_id, "INVALID_SIG", 5)
+                                        } else {
+                                            let mut guard = seen.lock().await;
+                                            if !guard.insert(ks.causal_cut_id.clone()) {
+                                                replays.lock().await.push(ks.causal_cut_id.clone());
+                                                UdsAck::error(
+                                                    &ks.causal_cut_id,
+                                                    "REPLAY_DETECTED",
+                                                    5,
+                                                )
+                                            } else {
+                                                let cut_id = ks.causal_cut_id.clone();
+                                                accepted.lock().await.push(ks);
+                                                UdsAck::ok(cut_id, 5)
+                                            }
+                                        }
+                                    }
+                                    Err(_) => UdsAck::error("", "SCHEMA_ERROR", 5),
+                                };
+                                if let Ok(frame) = NdjsonCodec::encode_frame(&ack) {
+                                    let _ = w.write_all(&frame).await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        });
+                    }
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            node_spiffe_id: "spiffe://acme.prod/ns/sec/sa/bulkhead-node-07".to_owned(),
+            caplock_sock: caplock_sock.clone(),
+            node_signing_key: node_sk,
+            caplock_verifying_key: Some(caplock_sk.verifying_key()),
+            ..DaemonConfig::default()
+        })
+        .expect("init cold-host daemon");
+
+        let epoch_a = "0001aaaa11110001";
+        let epoch_b = "0001bbbb22220001";
+
+        let trig_a = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock-proxy-07",
+            epoch_a,
+            "spiffe://acme.prod/ns/agents/sa/agent-a",
+            0, // Cold-host L7 trigger with pid_or_sock_cookie == 0
+            ContainmentTriggerReason::TaintViolation,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000001",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign trig_a");
+
+        let trig_b = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock-proxy-07",
+            epoch_b,
+            "spiffe://acme.prod/ns/agents/sa/agent-b",
+            0, // Cold-host L7 trigger with pid_or_sock_cookie == 0
+            ContainmentTriggerReason::TaintViolation,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign trig_b");
+
+        // 1. Trigger for epoch_a -> anchors synthetically without touching PID 1, emits 1 signal.
+        let (ack_a, exec_a) = daemon.handle_containment_trigger(trig_a).await;
+        assert_eq!(ack_a.status, "ok");
+        let exec_a = exec_a.expect("exec_a");
+        let signals_a = exec_a.plan.all_kill_signals();
+        assert_eq!(signals_a.len(), 1);
+        assert_eq!(signals_a[0].epoch_prefix, epoch_a);
+        assert_eq!(exec_a.delivered_kill_signals, 1);
+        assert_eq!(exec_a.caplock_acks.len(), 1);
+        assert_eq!(exec_a.caplock_acks[0].status, "ok");
+        assert!(!exec_a.plan.soft_fenced_pids.contains(&1));
+        assert_eq!(exec_a.plan.soft_fenced_pids.len(), 1);
+        assert!(exec_a.plan.soft_fenced_pids[0] >= 0x8000_0000);
+
+        // 2. Sequential trigger for epoch_b -> anchors on a DISTINCT synthetic node (never scoops
+        //    epoch_a) and emits a fresh distinct causal_cut_id accepted with 200 OK!
+        let (ack_b, exec_b) = daemon.handle_containment_trigger(trig_b).await;
+        assert_eq!(ack_b.status, "ok");
+        let exec_b = exec_b.expect("exec_b");
+        let signals_b = exec_b.plan.all_kill_signals();
+        assert_eq!(
+            signals_b.len(),
+            1,
+            "epoch_b cold-host trigger must not scoop epoch_a from a shared anchor"
+        );
+        assert_eq!(signals_b[0].epoch_prefix, epoch_b);
+        assert_eq!(exec_b.delivered_kill_signals, 1);
+        assert_eq!(exec_b.caplock_acks.len(), 1);
+        assert_eq!(exec_b.caplock_acks[0].status, "ok");
+        assert!(!exec_b.plan.soft_fenced_pids.contains(&1));
+        assert_eq!(exec_b.plan.soft_fenced_pids.len(), 1);
+        assert!(exec_b.plan.soft_fenced_pids[0] >= 0x8000_0000);
+        assert_ne!(
+            exec_a.plan.soft_fenced_pids, exec_b.plan.soft_fenced_pids,
+            "distinct cold-host L7 epochs must anchor onto distinct synthetic PIDs"
+        );
+        assert_ne!(exec_a.plan.causal_cut_id, exec_b.plan.causal_cut_id);
+
+        let nodes_after_two = daemon.status_snapshot().graph_stats.node_count;
+
+        // 3. Repeat trigger for epoch_a -> stays consistent on the same synthetic anchor without
+        //    creating duplicate nodes, while emitting a new distinct causal_cut_id accepted OK.
+        let trig_a_repeat = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock-proxy-07",
+            epoch_a,
+            "spiffe://acme.prod/ns/agents/sa/agent-a",
+            0,
+            ContainmentTriggerReason::TaintViolation,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000003",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign trig_a_repeat");
+        let (ack_a2, exec_a2) = daemon.handle_containment_trigger(trig_a_repeat).await;
+        assert_eq!(ack_a2.status, "ok");
+        let exec_a2 = exec_a2.expect("exec_a2");
+        assert_eq!(exec_a2.plan.soft_fenced_pids, exec_a.plan.soft_fenced_pids);
+        assert_eq!(
+            daemon.status_snapshot().graph_stats.node_count,
+            nodes_after_two,
+            "repeated trigger for same cold-host epoch must reuse existing anchor"
+        );
+        assert_eq!(exec_a2.delivered_kill_signals, 1);
+
+        // Verify zero REPLAY_DETECTED rejections and all 3 signals accepted with distinct cut IDs.
+        assert!(
+            replay_rejections.lock().await.is_empty(),
+            "zero REPLAY_DETECTED rejections allowed"
+        );
+        let accepted = accepted_signals.lock().await;
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(accepted[0].epoch_prefix, epoch_a);
+        assert_eq!(accepted[1].epoch_prefix, epoch_b);
+        assert_eq!(accepted[2].epoch_prefix, epoch_a);
+        assert_eq!(seen_cut_ids.lock().await.len(), 3);
+        drop(accepted);
+
+        let _ = stop_tx.send(true);
+        let _ = srv.await;
+    }
 }

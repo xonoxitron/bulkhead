@@ -255,6 +255,10 @@ pub struct ContainmentPlan {
     /// Primary signed [`KillSignalV1`] payload ready for `/run/caplock/control.sock`.
     pub kill_signal: Option<KillSignalV1>,
     /// Additional signed [`KillSignalV1`] payloads when multiple compromised epochs must be revoked.
+    ///
+    /// Each additional signal carries its own fresh unique UUIDv7 `causal_cut_id` so replay-guarded
+    /// `CAPLOCK` receivers accept every epoch revocation in a multi-epoch containment plan without
+    /// triggering `DuplicateCausalCutId` (`REPLAY_DETECTED`).
     pub additional_kill_signals: Vec<KillSignalV1>,
 }
 
@@ -859,12 +863,24 @@ impl AirlockPlanner {
                 }
 
                 let mut signed_signals = Vec::with_capacity(epochs_to_sign.len());
-                for epoch in epochs_to_sign {
+                let mut seen_cut_ids: FxHashSet<String> =
+                    FxHashSet::with_capacity_and_hasher(epochs_to_sign.len(), Default::default());
+                for (idx, epoch) in epochs_to_sign.into_iter().enumerate() {
+                    let signal_cut_id = if idx == 0 {
+                        seen_cut_ids.insert(causal_cut_id.clone());
+                        causal_cut_id.clone()
+                    } else {
+                        let mut candidate = Uuid::now_v7().to_string();
+                        while !seen_cut_ids.insert(candidate.clone()) {
+                            candidate = Uuid::now_v7().to_string();
+                        }
+                        candidate
+                    };
                     let ks = KillSignalV1::new_signed(
                         &self.config.node_spiffe_id,
                         format!("{epoch:016x}"),
                         &target_spiffe,
-                        &causal_cut_id,
+                        signal_cut_id,
                         kill_reason,
                         &ocsf_sha256,
                         request.now_ms,

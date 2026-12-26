@@ -71,6 +71,23 @@ pub const MAX_RETAINED_KILL_SIGNALS: usize = 4_096;
 /// Hard upper bound on retained soft-fenced PIDs and fenced epochs in daemon state.
 pub const MAX_RETAINED_FENCED_ENTRIES: usize = 16_384;
 
+/// High-bit tag placing synthetic cold-host L7 anchor IDs strictly outside real Linux `pid_tgid`
+/// (`pid_t < 0x8000_0000`) and monotonic kernel `sock_cookie` spaces.
+const SYNTHETIC_L7_ANCHOR_MASK: u64 = 0x8000_0000_8000_0000;
+
+/// Derive a deterministic, non-zero, collision-resistant synthetic `pid_tgid` (and matching
+/// synthetic socket anchor ID) for a cold-host L7 trigger carrying `pid_or_sock_cookie == 0`.
+#[must_use]
+fn synthetic_l7_anchor_pid_tgid(lineage_epoch: u64) -> u64 {
+    // SplitMix64 bijective finalizer: guarantees full bit-avalanche so distinct epochs anchor onto
+    // disjoint synthetic vertices while remaining deterministic if the same epoch triggers twice.
+    let mut z = lineage_epoch.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    z | SYNTHETIC_L7_ANCHOR_MASK
+}
+
 /// Result of ingesting a single 64-byte [`CausalEdge`] through the full daemon pipeline.
 #[derive(Debug, Clone)]
 pub struct DaemonIngestReport {
@@ -798,29 +815,36 @@ impl BulkheadDaemon {
             } else {
                 Vec::new()
             };
-            let has_pid_anchor = st
-                .graph
-                .process_node_id(trigger.pid_or_sock_cookie)
-                .is_some()
-                || (trigger.pid_or_sock_cookie <= u64::from(u32::MAX)
-                    && st
-                        .graph
-                        .process_node_id(pack_pid_tgid(trigger.pid_or_sock_cookie as u32))
-                        .is_some());
+            let has_pid_anchor = trigger.pid_or_sock_cookie != 0
+                && (st
+                    .graph
+                    .process_node_id(trigger.pid_or_sock_cookie)
+                    .is_some()
+                    || (trigger.pid_or_sock_cookie <= u64::from(u32::MAX)
+                        && st
+                            .graph
+                            .process_node_id(pack_pid_tgid(trigger.pid_or_sock_cookie as u32))
+                            .is_some()));
 
             // Ensure CAPLOCK trigger always resolves to a concrete source node even on a cold host.
             if existing_epoch_nodes.is_empty() && !has_pid_anchor {
-                let anchor_pid_tgid = if trigger.pid_or_sock_cookie > u64::from(u32::MAX) {
-                    trigger.pid_or_sock_cookie
+                let (anchor_pid_tgid, anchor_obj_id) = if trigger.pid_or_sock_cookie == 0 {
+                    let synthetic = synthetic_l7_anchor_pid_tgid(trig_epoch);
+                    (synthetic, synthetic)
+                } else if trigger.pid_or_sock_cookie > u64::from(u32::MAX) {
+                    (trigger.pid_or_sock_cookie, trigger.pid_or_sock_cookie)
                 } else {
-                    pack_pid_tgid((trigger.pid_or_sock_cookie as u32).max(1))
+                    (
+                        pack_pid_tgid(trigger.pid_or_sock_cookie as u32),
+                        trigger.pid_or_sock_cookie,
+                    )
                 };
                 let anchor_edge = CausalEdge {
                     ts_ns: now_ms.saturating_mul(1_000_000),
                     cgroup_id: 0,
                     pid_tgid: anchor_pid_tgid,
                     parent_pid_tgid: 0,
-                    obj_id: trigger.pid_or_sock_cookie,
+                    obj_id: anchor_obj_id,
                     lineage_epoch: trig_epoch,
                     taint_c: 0,
                     taint_i: TAINT_I_UNTRUSTED | TAINT_I_VIOLATION,

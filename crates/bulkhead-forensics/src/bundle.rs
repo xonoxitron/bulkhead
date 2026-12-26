@@ -1451,8 +1451,14 @@ fn sanitize_filename(raw: &str) -> String {
         if out.len() >= 64 {
             break;
         }
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
             out.push(ch);
+        } else if ch == '.' {
+            if out.ends_with('.') {
+                out.push('_');
+            } else {
+                out.push('.');
+            }
         } else {
             out.push('_');
         }
