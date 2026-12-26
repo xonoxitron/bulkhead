@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::DaemonError;
+use crate::preflight::EbpfMode;
 
 /// Default local node SPIFFE ID when none is explicitly configured.
 pub const DEFAULT_NODE_SPIFFE_ID: &str = "spiffe://bulkhead.local/ns/sec/sa/bulkheadd";
@@ -100,8 +101,12 @@ pub struct HelmDaemonSection {
     pub trigger_freshness_ms: Option<u64>,
     /// Linux `/proc` mount root.
     pub proc_root: Option<PathBuf>,
+    /// Linux `/sys` mount root.
+    pub sys_root: Option<PathBuf>,
     /// Host rootfs path for persistence hunting.
     pub rootfs_root: Option<PathBuf>,
+    /// Kernel eBPF enforcement mode (`auto`, `strict`, or `userspace`).
+    pub ebpf_mode: Option<EbpfMode>,
 }
 
 /// `[ipc]` section matching `deploy/helm/bulkhead/templates/configmap.yaml`.
@@ -189,8 +194,12 @@ pub struct DaemonConfigFile {
     pub arena_max_mb: Option<usize>,
     /// Flat Linux `/proc` mount root (default `/proc`).
     pub proc_root: Option<PathBuf>,
+    /// Flat Linux `/sys` mount root (default `/sys`).
+    pub sys_root: Option<PathBuf>,
     /// Flat host rootfs path for persistence hunting (default `/`).
     pub rootfs_root: Option<PathBuf>,
+    /// Flat kernel eBPF enforcement mode (`auto`, `strict`, or `userspace`).
+    pub ebpf_mode: Option<EbpfMode>,
     /// Flat enable zero-disruption shadow min-cut simulation.
     pub shadow_sim: Option<bool>,
     /// Flat enable live read-only RAM-KEV profiling.
@@ -232,8 +241,12 @@ pub struct DaemonConfig {
     pub arena_max_mb: usize,
     /// Linux `/proc` root path (configurable for hermetic tests).
     pub proc_root: PathBuf,
+    /// Linux `/sys` root path for eBPF CO-RE pre-flight checks (configurable for hermetic tests).
+    pub sys_root: PathBuf,
     /// Host rootfs path for `SecRespond` persistence hunting (configurable for hermetic tests).
     pub rootfs_root: PathBuf,
+    /// Kernel eBPF enforcement mode (`Auto`, `Strict`, or `Userspace`).
+    pub ebpf_mode: EbpfMode,
     /// Whether shadow min-cut simulation is active in observe mode.
     pub shadow_sim: bool,
     /// Whether live RAM-KEV profiling is active.
@@ -281,7 +294,9 @@ impl Default for DaemonConfig {
             ringbuf_backpressure_pct: DEFAULT_RINGBUF_BACKPRESSURE_PCT,
             arena_max_mb: DEFAULT_ARENA_MAX_MB,
             proc_root: PathBuf::from("/proc"),
+            sys_root: PathBuf::from("/sys"),
             rootfs_root: PathBuf::from("/"),
+            ebpf_mode: EbpfMode::Auto,
             shadow_sim: false,
             ram_kev: false,
             bee_shields_enabled: false,
@@ -370,8 +385,14 @@ impl DaemonConfig {
         if let Some(p) = file_cfg.proc_root {
             self.proc_root = p;
         }
+        if let Some(p) = file_cfg.sys_root {
+            self.sys_root = p;
+        }
         if let Some(p) = file_cfg.rootfs_root {
             self.rootfs_root = p;
+        }
+        if let Some(m) = file_cfg.ebpf_mode {
+            self.ebpf_mode = m;
         }
         if let Some(v) = file_cfg.shadow_sim {
             self.shadow_sim = v;
@@ -418,8 +439,14 @@ impl DaemonConfig {
             if let Some(p) = d.proc_root {
                 self.proc_root = p;
             }
+            if let Some(p) = d.sys_root {
+                self.sys_root = p;
+            }
             if let Some(p) = d.rootfs_root {
                 self.rootfs_root = p;
+            }
+            if let Some(m) = d.ebpf_mode {
+                self.ebpf_mode = m;
             }
         }
         if let Some(ipc) = file_cfg.ipc {

@@ -426,3 +426,375 @@ fn cli_serve_emits_valid_json_unlinks_socket_and_writes_observed_edges_on_sigter
     assert_eq!(json["mode"], "enforce");
     assert_eq!(json["trigger_sock"], trigger_sock.display().to_string());
 }
+
+// =============================================================================
+// v0.3.0 End-to-End Binary Integration Tests
+// =============================================================================
+
+#[test]
+fn cli_v03_ram_kev_cache_file_baseline_and_drift_diff_end_to_end() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cache_path = tmp.path().join("ram_kev.cache.json");
+    let baseline_path = tmp.path().join("host_baseline.json");
+
+    // 1. Cold scan populates persistent cache file and saves host library baseline.
+    let first = run_json(&[
+        "ram-kev",
+        "--self",
+        "--cache-file",
+        cache_path.to_str().expect("utf8"),
+        "--save-baseline",
+        baseline_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(cache_path.is_file(), "cache file should be written");
+    assert!(baseline_path.is_file(), "baseline file should be written");
+    assert!(
+        first["host_inventory"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "host_inventory should contain mapped ELFs"
+    );
+    assert!(first["cache_stats"]["misses"].as_u64().unwrap_or(0) >= 1);
+
+    // 2. Second fresh process warms directly from disk cache and diffs cleanly against baseline!
+    let second = run_json(&[
+        "ram-kev",
+        "--self",
+        "--cache-file",
+        cache_path.to_str().expect("utf8"),
+        "--diff",
+        baseline_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert!(
+        second["cache_stats"]["hits"].as_u64().unwrap_or(0) >= 1,
+        "fresh process should achieve cache hits from --cache-file"
+    );
+    assert_eq!(second["drift_report"]["drift_detected"], false);
+    assert_eq!(second["drift_report"]["severity"], "NONE");
+
+    // 3. Diff also accepts prior `bulkhead ram-kev --json` output directly!
+    let cli_json_baseline = tmp.path().join("prev_ram_kev_out.json");
+    fs::write(
+        &cli_json_baseline,
+        serde_json::to_vec_pretty(&first).expect("json"),
+    )
+    .expect("write");
+    let from_cli_out = run_json(&[
+        "ram-kev",
+        "--self",
+        "--diff",
+        cli_json_baseline.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(from_cli_out["drift_report"]["drift_detected"], false);
+
+    // 4. Corrupt cache file falls back gracefully to cold scan without failing!
+    fs::write(&cache_path, b"{ corrupt cache !!!").expect("corrupt cache");
+    let recovered = run_json(&[
+        "ram-kev",
+        "--self",
+        "--cache-file",
+        cache_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(recovered["target_scope"], "self");
+    assert!(recovered["cache_stats"]["misses"].as_u64().unwrap_or(0) >= 1);
+
+    // 5. Mutated baseline detects removed + newly injected ELF drift cleanly.
+    let synthetic_baseline = tmp.path().join("synthetic_baseline.json");
+    fs::write(
+        &synthetic_baseline,
+        r#"{
+            "schema": "bulkhead.ram_kev.baseline/v1",
+            "captured_at_secs": 1766700000,
+            "scope": "self",
+            "processes_scanned": 1,
+            "libraries": [
+                {
+                    "path": "/usr/lib/libphantom-removed.so.1",
+                    "build_id": "deadbeef",
+                    "soname": "libphantom-removed.so.1",
+                    "dt_needed": [],
+                    "dt_rpath": [],
+                    "is_shared_library": true,
+                    "mapped_pids": [1]
+                }
+            ]
+        }"#,
+    )
+    .expect("write synthetic");
+    let drifted = run_json(&[
+        "ram-kev",
+        "--self",
+        "--diff",
+        synthetic_baseline.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(drifted["drift_report"]["drift_detected"], true);
+    assert!(!drifted["drift_report"]["newly_injected_elfs"]
+        .as_array()
+        .expect("injected")
+        .is_empty());
+    assert_eq!(
+        drifted["drift_report"]["removed_elfs"]
+            .as_array()
+            .expect("removed")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cli_v03_forensics_timeline_and_diff_all_formats_and_error_guards() {
+    let bin = env!("CARGO_BIN_EXE_bulkhead");
+    let tmp = TempDir::new().expect("tempdir");
+
+    let rootfs_a = tmp.path().join("rootfs_a");
+    fs::create_dir_all(rootfs_a.join("etc/cron.d")).expect("mkdir a");
+    fs::write(rootfs_a.join("etc/crontab"), b"SHELL=/bin/sh\n").expect("write a");
+
+    let rootfs_b = tmp.path().join("rootfs_b");
+    fs::create_dir_all(rootfs_b.join("etc/cron.d")).expect("mkdir b");
+    fs::write(rootfs_b.join("etc/crontab"), b"SHELL=/bin/sh\n").expect("write b");
+    fs::write(
+        rootfs_b.join("etc/cron.d/implant"),
+        b"* * * * * root /tmp/stage2\n",
+    )
+    .expect("write implant");
+
+    let sk = SigningKey::from_bytes(&[0x44; 32]);
+    let wrong_vk_hex = hex::encode(
+        SigningKey::from_bytes(&[0x99; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let sk_hex = hex::encode(sk.to_bytes());
+    let vk_hex = hex::encode(sk.verifying_key().as_bytes());
+
+    let bundle_a = tmp.path().join("bundle_a.tar.gz");
+    let bundle_b = tmp.path().join("bundle_b.tar.gz");
+
+    let _ = run_json(&[
+        "forensics-snap",
+        "--out",
+        bundle_a.to_str().expect("utf8"),
+        "--root",
+        rootfs_a.to_str().expect("utf8"),
+        "--sign-key",
+        &sk_hex,
+        "--json",
+    ]);
+    let _ = run_json(&[
+        "forensics-snap",
+        "--out",
+        bundle_b.to_str().expect("utf8"),
+        "--root",
+        rootfs_b.to_str().expect("utf8"),
+        "--sign-key",
+        &sk_hex,
+        "--json",
+    ]);
+
+    // 1. `forensics timeline --pubkey ... --format json`
+    let tl_signed = run_json(&[
+        "forensics",
+        "timeline",
+        bundle_a.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(tl_signed["schema"], "bulkhead.forensic.timeline/v1");
+    assert_eq!(tl_signed["blast_radius"]["signature_verified"], true);
+    assert!(!tl_signed["events"].as_array().expect("events").is_empty());
+
+    // 2. `forensics timeline --format mermaid` (unsigned structural check)
+    let mmd = Command::new(bin)
+        .args([
+            "forensics",
+            "timeline",
+            bundle_a.to_str().expect("utf8"),
+            "--format",
+            "mermaid",
+        ])
+        .output()
+        .expect("mermaid");
+    assert!(mmd.status.success(), "mermaid failed");
+    let mmd_str = String::from_utf8_lossy(&mmd.stdout);
+    assert!(
+        mmd_str.contains("flowchart LR"),
+        "expected flowchart LR in mermaid output"
+    );
+
+    // 3. `forensics timeline --format text`
+    let txt = Command::new(bin)
+        .args([
+            "forensics",
+            "timeline",
+            bundle_a.to_str().expect("utf8"),
+            "--format",
+            "text",
+        ])
+        .output()
+        .expect("text");
+    assert!(txt.status.success(), "text timeline failed");
+    assert!(!txt.stdout.is_empty());
+
+    // 4. `forensics diff <A> <B> --pubkey ... --json`
+    let diff = run_json(&[
+        "forensics",
+        "diff",
+        bundle_a.to_str().expect("utf8"),
+        bundle_b.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--json",
+    ]);
+    assert_eq!(diff["schema"], "bulkhead.forensic.diff/v1");
+    assert_eq!(diff["bundle_a_signature_verified"], true);
+    assert_eq!(diff["bundle_b_signature_verified"], true);
+
+    // 5. Text diff output
+    let diff_txt = Command::new(bin)
+        .args([
+            "forensics",
+            "diff",
+            bundle_a.to_str().expect("utf8"),
+            bundle_b.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("diff text");
+    assert!(diff_txt.status.success());
+    assert!(!diff_txt.stdout.is_empty());
+
+    // 6. Error guards: invalid format & wrong pubkey fail closed!
+    assert_fails(&[
+        "forensics",
+        "timeline",
+        bundle_a.to_str().expect("utf8"),
+        "--format",
+        "bogus",
+    ]);
+    assert_fails(&[
+        "forensics",
+        "timeline",
+        bundle_a.to_str().expect("utf8"),
+        "--pubkey",
+        &wrong_vk_hex,
+    ]);
+    assert_fails(&[
+        "forensics",
+        "diff",
+        bundle_a.to_str().expect("utf8"),
+        bundle_b.to_str().expect("utf8"),
+        "--pubkey",
+        &wrong_vk_hex,
+    ]);
+}
+
+#[test]
+fn cli_v03_bench_mincut_10k_and_ram_kev_disk_cache_json_schema() {
+    let mc = run_json(&[
+        "bench",
+        "--suite",
+        "mincut",
+        "--iterations",
+        "2",
+        "--warmup",
+        "1",
+        "--json",
+    ]);
+    let b10k = &mc["benchmarks"]["airlock_mincut_10k"];
+    assert!(
+        b10k["nodes"].as_u64().unwrap_or(0) >= 10_000,
+        "expected >= 10k nodes, got {b10k}"
+    );
+    assert!(
+        b10k["edges"].as_u64().unwrap_or(0) >= 30_000,
+        "expected >= 30k edges, got {b10k}"
+    );
+    assert_eq!(b10k["leaks_remaining"], 0);
+    assert!(b10k["healthy_retained_pct"].as_f64().unwrap_or(0.0) >= 99.0);
+    assert!(b10k["sla_headroom_x"].as_f64().unwrap_or(0.0) > 1.0);
+
+    let kev = run_json(&[
+        "bench",
+        "--suite",
+        "ram-kev",
+        "--iterations",
+        "1",
+        "--warmup",
+        "0",
+        "--json",
+    ]);
+    let rk = &kev["benchmarks"]["ram_kev_live_scan"];
+    assert!(rk["selective_bytes_read"].is_u64());
+    assert!(rk["selective_bytes_skipped"].is_u64());
+    assert!(rk["disk_cache_save_ms"].is_f64());
+    assert!(rk["disk_cache_load_ms"].is_f64());
+    assert!(rk["warm_from_disk_ms"].is_f64());
+    assert!(rk["disk_cache_bytes"].as_u64().unwrap_or(0) > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_v03_serve_ebpf_mode_strict_fails_closed_and_userspace_succeeds() {
+    let bin = env!("CARGO_BIN_EXE_bulkhead");
+    let tmp = TempDir::new().expect("tempdir");
+    let empty_sys = tmp.path().join("empty_sys");
+    fs::create_dir_all(&empty_sys).expect("mkdir");
+
+    // 1. `--ebpf-mode strict` against missing `/sys` prerequisites MUST fail closed!
+    assert_fails(&[
+        "serve",
+        "--ebpf-mode",
+        "strict",
+        "--sys-root",
+        empty_sys.to_str().expect("utf8"),
+        "--trigger-sock",
+        tmp.path().join("strict.sock").to_str().expect("utf8"),
+    ]);
+
+    // 2. `--ebpf-mode userspace` starts cleanly and emits `USERSPACE_ONLY` effective tier!
+    let trigger_sock = tmp.path().join("userspace.sock");
+    let caplock_sock = tmp.path().join("caplock.sock");
+    let child = Command::new(bin)
+        .args([
+            "serve",
+            "--ebpf-mode",
+            "userspace",
+            "--sys-root",
+            empty_sys.to_str().expect("utf8"),
+            "--trigger-sock",
+            trigger_sock.to_str().expect("utf8"),
+            "--caplock-sock",
+            caplock_sock.to_str().expect("utf8"),
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve userspace");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !trigger_sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(trigger_sock.exists(), "serve userspace did not bind socket");
+
+    let pid_str = child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .status()
+        .expect("kill -TERM")
+        .success());
+
+    let output = child.wait_with_output().expect("wait serve");
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(json["ebpf_mode"], "userspace");
+    assert_eq!(json["ebpf_effective_tier"], "USERSPACE_ONLY");
+}

@@ -67,9 +67,9 @@ flowchart TB
 ## 3. Subsystem Breakdown (8 Rust Crates + Static BPF Plane)
 
 ### 3.1 Static eBPF CO-RE Kernel Plane (`bpf/`)
-- **`AgentSight` TLS/Runtime Uprobes:** Non-invasively observes OpenSSL, BoringSSL, GoTLS, and Rustls buffers at `<3%` CPU to correlate L7 agent telemetry and parse the 32-char lowercase hex `X-Caplock-Lineage` header (`LineageTaint/v1`), stamping `BPF_MAP_TYPE_TASK_STORAGE` after verifying the 12-bit SipHash-2-4 tag.
-- **`BPFence` Stateful LSM & `ActPlane` Taint:** Attaches static loop-free LSM hooks (`bprm_check_security`, `task_alloc`, `file_open`, `mmap_file`, `socket_connect`, `bpf`) to propagate `(C, I)` taint across forks, pipes, and per-task CoW overlays, enforce `<5 ms` soft-fencing (`EACCES`/`EPERM`), and apply deterministic per-cgroup pacing when `BPF_MAP_TYPE_RINGBUF` fill exceeds **70%** (zero silent event drops).
-- **Kernel Compatibility & Fallback:** Primary enforcement targets Linux `5.7+` with `CONFIG_BPF_LSM=y` and BTF CO-RE (verified in CI across LTS kernels `5.10`, `5.15`, `6.1`, `6.6`, `6.12`). Legacy Linux `5.4` hosts without BPF LSM degrade cleanly to `seccomp-notify` + `cgroup_v2` freezer + `XDP`/`tc`.
+- **`AgentSight` TLS/Runtime Uprobes (`894` insns, `48B` stack):** Non-invasively observes OpenSSL, BoringSSL, GoTLS, and Rustls buffers at `<3%` CPU to correlate L7 agent telemetry and parse the 32-char lowercase hex `X-Caplock-Lineage` header (`LineageTaint/v1`), stamping `BPF_MAP_TYPE_TASK_STORAGE` after verifying the 12-bit SipHash-2-4 tag.
+- **`BPFence` Stateful LSM & `ActPlane` Taint (`962` / `885` insns, `48B` peak stack):** Attaches static loop-free LSM hooks (`bprm_check_security`, `task_alloc`, `file_open`, `mmap_file`, `socket_connect`, `bpf`) to propagate `(C, I)` taint across forks, pipes, and per-task CoW overlays, enforce `<5 ms` soft-fencing (`EACCES`/`EPERM`), defend IPv4 (`169.254.169.254`), IPv4-mapped IPv6 (`::ffff:169.254.169.254`), and native IPv6 AWS IMDS (`fd00:ec2::254`), track ringbuf/backpressure drops via per-CPU `bulkhead_ringbuf_stats`, and apply deterministic per-cgroup pacing when `BPF_MAP_TYPE_RINGBUF` fill exceeds **70%** (zero silent event drops).
+- **Kernel Compatibility & Fallback:** Primary enforcement targets Linux `5.7+` with `CONFIG_BPF_LSM=y` and BTF CO-RE (verified via `46/46` `bpf/verifier_audit.py` checks across `no-vmlinux` & `vmlinux.h` builds, including `.BTF.ext` relocation audits). Controlled via `--ebpf-mode auto|strict|userspace` (`strict` fails closed on missing kernel prerequisites; `auto` degrades cleanly to userspace `/proc` + UDS).
 
 ### 3.2 `bulkhead-protocol` — Canonical Open Wire Contracts
 Defines zero-copy and canonical JSON types shared across the entire 3-tool stack:
@@ -80,10 +80,10 @@ Defines zero-copy and canonical JSON types shared across the entire 3-tool stack
 - **`BuildTrustBundle/v1`** `bulkhead_handoff` parser (`elf_build_ids`, `shared_daemon_profile`, `expected_service_edges`, `kev_symbol_map`).
 - **OCSF `CausalSubgraph` / `ObservedEdge`** and **`.bee` OCI shield manifest** (`application/vnd.bulkhead.bee.v1+tar`, `ttl_days <= 14`).
 
-### 3.3 `bulkhead-graph` — Bounded Causal Provenance DAG & SIEM Compressor
-- Maintains an arena-allocated causal graph strictly bounded to **`<= 80 MB`** RAM.
+### 3.3 `bulkhead-graph` — Dense Slot-Arena Causal Provenance DAG & Flat-Hash SIEM Compressor
+- Maintains a dense 1-based slot-arena causal graph (`Vec<Option<_>>` + free-list reuse, `3.55M edges/s` ingest) strictly bounded to **`<= 80 MB`** RAM.
 - Implements **Ancestor-Pinning**: untrusted ingress roots and tainted lineage epochs remain pinned for the full lifetime of every descendant PID, file descriptor, socket, or `memfd`, preventing sliding-window eviction blinding.
-- Compresses 10,000+ raw syscall/socket edges into compact, Sigstore/Ed25519-signed **OCSF `CausalSubgraph`** records (delivering **60%–80%** SIEM ingestion cost savings) and computes live SIEM savings telemetry.
+- Compresses 10,000+ raw syscall/socket edges via a collision-safe flat `u64`-hash `SiemCompressor` (`10.12M events/s`) into compact, Sigstore/Ed25519-signed **OCSF `CausalSubgraph`** records (delivering **60%–80%+** SIEM ingestion cost savings) and computes live SIEM savings telemetry.
 
 ### 3.4 `bulkhead-sniffer` — 3-Signal Host JIT-LLM Sniffer & Passive `CHeaT` Canaries
 - Detects wild fileless JIT-LLM malware (`HONESTCUE`, `PROMPTSTEAL`, `PROMPTFLUX`) and linked local model implants via a **3-signal behavioral invariant** that survives CDN proxies, process injection, and statically linked `llama.cpp`:
@@ -98,22 +98,22 @@ Defines zero-copy and canonical JSON types shared across the entire 3-tool stack
   $$\min_{C \subseteq E} \sum_{e \in C} w(e) \quad \text{s.t.}\quad S \not\leadsto_{G \setminus C} T,\quad \text{BlastRadius}(C) \le B_{\max},\quad C \cap E_{\text{shared-immutable}} = \emptyset$$
 - **Shared-Daemon Split-Isolation:** Multi-tenant servers (NGINX, Envoy, JVM, Node.js, Redis, Postgres) declared in `shared_daemon_profile` carry $w(e) = \infty$ on shared ingress/DB pools. If a cut touches a shared daemon or exceeds $B_{\max}$ (default `1%` of healthy node streams), `bulkhead-mincut` resets *only* the offending `BPF_SOCK_OPS`/L7 stream and dispatches `<50 ms` `KillSignal/v1` to `CAPLOCK`.
 
-### 3.6 `bulkhead-forensics` — Atomic Pre-Prune Persistence Forensics
+### 3.6 `bulkhead-forensics` — Atomic Pre-Prune Persistence Forensics, Timeline & Bundle Diff
 - Runs **synchronously prior to container reaping / process termination** to close ephemeral `<60s` container blind spots and `SecRespond`'s `0/23` silent-persistence gap:
   - Captures overlayfs CoW upperdir diffs, anonymous `memfd` & `PROT_EXEC` memory regions, and `/proc/<pid>/maps`.
   - Diffs host persistence surfaces (`cron`, `systemd` unit/drop-in dirs, `/etc/ld.so.preload`, SSH authorized keys, loaded BPF progs/links).
-  - Packages signed OCSF + `<24h` **EU CRA (Reg. 2024/2847)** evidence bundles and emits sanitized `ObservedEdge` / reproducer artifacts back to `IRONFORGE`.
+  - Packages signed OCSF + `<24h` **EU CRA (Reg. 2024/2847)** evidence bundles, reconstructs chronological timelines + injection-safe Mermaid blast-radius diagrams (`bulkhead forensics timeline`), computes deterministic bundle diffs (`bulkhead forensics diff`), and emits sanitized `ObservedEdge` / reproducer artifacts back to `IRONFORGE`.
 
-### 3.7 `bulkhead-kev` — Live RAM-KEV Profiler & Opt-In Post-Disclosure `.bee` Loader
-- **Read-Only RAM-KEV Reachability:** Inspects `/proc/<pid>/maps` and loaded ELF binary sections/symbols (`DT_NEEDED`, `.dynsym`, build IDs) against `BuildTrustBundle/v1` `kev_symbol_map` and CISA KEV catalogs to prove which CVEs are actively mapped and reachable in RAM (eliminating **80%–90%** of static scanner noise).
+### 3.7 `bulkhead-kev` — Selective-Read Live RAM-KEV Profiler, Host Drift & Opt-In `.bee` Loader
+- **Selective-Read RAM-KEV Reachability & Drift:** Uses a pure safe Rust (`#![forbid(unsafe_code)]`) bounded `Seek+Read` ELF64/32 parser (`98.4%` disk I/O reduction, supporting binaries up to `2 GiB`), parallel zero-alloc byte `/proc/<pid>/maps` scanning, atomic BLAKE3-verified `--cache-file` persistence, and `--save-baseline` / `--diff` host library drift detection (`NT_GNU_BUILD_ID`, `DT_NEEDED`, `(deleted)` & `/memfd:` execs) to prove live RAM reachability and eliminate **80%–100%** of static CVE noise.
 - **Opt-In Post-Disclosure `.bee` Shield Loader:** Loads signed OCI shields (`application/vnd.bulkhead.bee.v1+tar`, strictly public CVE/KEV, `ttl_days <= 14`) only after passing:
   1. Cryptographic signature & TPM 2.0 keyring policy verification;
   2. **Authenticated-Cohort Shadow Replay** (`10k–50k` baseline requests from authenticated internal SPIFFE cohorts requiring `0.00%` benign divergence and `<5%` CPU);
   3. Continuous supervision by an **Authenticated-Cohort-Aware `<10 ms` Local Watchdog** that excludes expected `.bee` security-denial codes from SLA counters so unauthenticated attackers cannot remotely trip shields off.
 
 ### 3.8 `bulkhead-daemon` (`bulkheadd`) & `bulkhead-cli` (`bulkhead`)
-- `bulkheadd` coordinates ringbuf polling, Unix domain sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`), enforcement updates, cgroup v2 resource self-monitoring, and a hardened zero-dependency HTTP/1.1 observability server (`--metrics-addr 127.0.0.1:9464`) exposing 12 Prometheus `/metrics` families (including a lock-free `bulkhead_mincut_solve_microseconds` histogram) plus Kubernetes `/healthz` and `/readyz` probes.
-- `bulkhead` provides the `<5-minute` operator CLI (`watch`, `ram-kev`, `mincut-sim`, `forensics-snap`, `forensics-verify`, `shield`, `serve`, `demo`, `bench`, `doctor`) with global `--json` mode for zero-disruption observation, shadow simulation, hot-path benchmarking, non-root eBPF pre-flight diagnostics, and live UDS serving.
+- `bulkheadd` coordinates ringbuf polling, shared Linux eBPF pre-flight enforcement (`--ebpf-mode auto|strict|userspace`), Unix domain sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`), bounded containment event streaming, cgroup v2 resource self-monitoring, and a hardened zero-dependency HTTP/1.1 observability server (`--metrics-addr 127.0.0.1:9464`) exposing 12 Prometheus `/metrics` families, `/healthz`, `/readyz` (plus per-subsystem `/readyz?detail=1`), and bounded `/events` (`?limit=64&since_seq=0&format=ndjson`).
+- `bulkhead` provides the `<5-minute` operator CLI (`watch`, `ram-kev`, `mincut-sim`, `forensics-snap`, `forensics-verify`, `forensics timeline|diff`, `shield`, `serve`, `demo`, `bench`, `doctor`) with global `--json` mode for zero-disruption observation, shadow simulation, 10k-node hot-path benchmarking, non-root eBPF pre-flight diagnostics, and live UDS serving.
 
 ---
 

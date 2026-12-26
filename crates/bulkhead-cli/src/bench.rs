@@ -9,6 +9,7 @@
 //! 6. `ram_kev_live_scan`   — Live `RamKevProfiler` cold vs warm inode/mtime cache speedup
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -27,6 +28,7 @@ use bulkhead_protocol::{
 use bulkhead_sniffer::{CanaryConfig, CanaryMonitor, PayloadInspectionContext};
 use owo_colors::OwoColorize;
 use serde::Serialize;
+use tempfile::TempDir;
 
 use crate::theme::{
     badge_ok, print_kv, print_kv_amber, print_kv_cyan, print_kv_ok, print_masthead, print_section,
@@ -107,6 +109,8 @@ struct BenchmarksPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     airlock_mincut_500: Option<Mincut500Bench>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    airlock_mincut_10k: Option<Mincut10kBench>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     siem_compressor: Option<SiemCompressorBench>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cheat_canary_scan: Option<CanaryScanBench>,
@@ -145,6 +149,19 @@ struct Mincut500Bench {
 }
 
 #[derive(Debug, Serialize)]
+struct Mincut10kBench {
+    nodes: usize,
+    edges: usize,
+    solves_per_sec: f64,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    sla_headroom_x: f64,
+    leaks_remaining: usize,
+    healthy_retained_pct: f64,
+}
+
+#[derive(Debug, Serialize)]
 struct SiemCompressorBench {
     events_per_sec: f64,
     p50_ns_per_event: u64,
@@ -175,6 +192,12 @@ struct RamKevScanBench {
     cache_hits: u64,
     cache_misses: u64,
     bytes_saved_by_cache: u64,
+    selective_bytes_read: u64,
+    selective_bytes_skipped: u64,
+    disk_cache_save_ms: f64,
+    disk_cache_load_ms: f64,
+    warm_from_disk_ms: f64,
+    disk_cache_bytes: u64,
 }
 
 /// Deterministic nearest-rank percentile over an unsorted sample slice.
@@ -608,6 +631,397 @@ fn bench_airlock_mincut_500(warmup: usize, iterations: usize) -> Result<Mincut50
     })
 }
 
+/// Build a deterministic 10,000+ node / 30,000+ edge enterprise causal graph:
+/// - 20 shared daemons (`w = ∞` immutable pools)
+/// - ~9,400 healthy microservices & backends across 4 tiers (~28,800 healthy edges)
+/// - Dense 600-node multi-hop lateral compromise mesh reaching 50 protected sinks (`T`)
+///   and touching shared daemons for Split-Isolation verification.
+fn build_10k_node_enterprise_graph() -> Result<(
+    CausalGraph,
+    bulkhead_graph::NodeId,
+    Vec<bulkhead_graph::NodeId>,
+)> {
+    let mut graph = CausalGraph::new(GraphConfig::default());
+    let mut ts = 1_766_701_000_000_000_000_u64;
+    let mut next_ts = || {
+        ts += 500;
+        ts
+    };
+
+    for d in 0..20u32 {
+        graph.add_immutable_pool(format!("/usr/sbin/shared-daemon-{d:02}"));
+    }
+
+    // Tier 1: 2,200 frontend microservices -> 3 Tier-2 gateways + 1 shared daemon + 3 Tier-3 shards (15,400 edges)
+    for svc in 0..2_200u32 {
+        let pid = 10_000 + svc;
+        let proc_path = format!("/app/tier1-svc-{svc:04}");
+        for j in 0..3u32 {
+            // 7 is coprime to 2,200 so all 2,200 Tier-2 gateways are populated deterministically.
+            let gw = (svc.wrapping_mul(7) + j) % 2_200;
+            let edge = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: u64::from(100 + (svc % 64)),
+                pid_tgid: pack_pid_tgid(pid),
+                parent_pid_tgid: pack_pid_tgid(1),
+                obj_id: u64::from(100_000 + gw),
+                lineage_epoch: 0,
+                taint_c: 0,
+                taint_i: TAINT_I_SIGNED,
+                op_code: CausalOpCode::Tls.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            let _ = graph.ingest_edge_with_meta(
+                &edge,
+                &EdgeEnrichment {
+                    proc_path: Some(proc_path.clone()),
+                    sink_uri: Some(format!("tls://tier2-gw-{gw:04}.internal:443")),
+                    matches_baseline: Some(true),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let daemon_idx = svc % 20;
+        let d_edge = CausalEdge {
+            ts_ns: next_ts(),
+            cgroup_id: u64::from(100 + (svc % 64)),
+            pid_tgid: pack_pid_tgid(pid),
+            parent_pid_tgid: pack_pid_tgid(1),
+            obj_id: u64::from(300_000 + daemon_idx),
+            lineage_epoch: 0,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            op_code: CausalOpCode::Connect.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        };
+        let _ = graph.ingest_edge_with_meta(
+            &d_edge,
+            &EdgeEnrichment {
+                proc_path: Some(proc_path.clone()),
+                sink_uri: Some(format!("/usr/sbin/shared-daemon-{daemon_idx:02}")),
+                matches_baseline: Some(true),
+                ..Default::default()
+            },
+        )?;
+        for s in 0..3u32 {
+            let shard = (svc.wrapping_mul(7) + s) % 2_500;
+            let s_edge = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: u64::from(100 + (svc % 64)),
+                pid_tgid: pack_pid_tgid(pid),
+                parent_pid_tgid: pack_pid_tgid(1),
+                obj_id: u64::from(200_000 + shard),
+                lineage_epoch: 0,
+                taint_c: 0,
+                taint_i: TAINT_I_SIGNED,
+                op_code: CausalOpCode::Tls.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            let _ = graph.ingest_edge_with_meta(
+                &s_edge,
+                &EdgeEnrichment {
+                    proc_path: Some(proc_path.clone()),
+                    sink_uri: Some(format!("tls://tier3-shard-{shard:04}.internal:5432")),
+                    matches_baseline: Some(true),
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+
+    // Tier 2->3/4: 2,500 mid-tier workers -> 4 Tier-3 shards + 1 shared daemon (12,500 edges)
+    for w in 0..2_500u32 {
+        let pid = 20_000 + w;
+        let proc_path = format!("/app/tier2-worker-{w:04}");
+        for k in 0..4u32 {
+            let shard = (w.wrapping_mul(11) + k) % 2_500;
+            let edge = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: u64::from(200 + (w % 64)),
+                pid_tgid: pack_pid_tgid(pid),
+                parent_pid_tgid: pack_pid_tgid(1),
+                obj_id: u64::from(200_000 + shard),
+                lineage_epoch: 0,
+                taint_c: 0,
+                taint_i: TAINT_I_SIGNED,
+                op_code: CausalOpCode::Tls.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            let _ = graph.ingest_edge_with_meta(
+                &edge,
+                &EdgeEnrichment {
+                    proc_path: Some(proc_path.clone()),
+                    sink_uri: Some(format!("tls://tier3-shard-{shard:04}.internal:5432")),
+                    matches_baseline: Some(true),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let daemon_idx = w % 20;
+        let d_edge = CausalEdge {
+            ts_ns: next_ts(),
+            cgroup_id: u64::from(200 + (w % 64)),
+            pid_tgid: pack_pid_tgid(pid),
+            parent_pid_tgid: pack_pid_tgid(1),
+            obj_id: u64::from(300_000 + daemon_idx),
+            lineage_epoch: 0,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            op_code: CausalOpCode::Connect.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        };
+        let _ = graph.ingest_edge_with_meta(
+            &d_edge,
+            &EdgeEnrichment {
+                proc_path: Some(proc_path),
+                sink_uri: Some(format!("/usr/sbin/shared-daemon-{daemon_idx:02}")),
+                matches_baseline: Some(true),
+                ..Default::default()
+            },
+        )?;
+    }
+
+    // Dense 600-node multi-hop lateral compromise mesh -> 50 protected sinks (`T`)
+    let root_pid = 80_000u32;
+    let mut source_node = None;
+
+    // Layer 1: 10 pivot processes spawned by root compromised agent
+    for p1 in 0..10u32 {
+        let child_pid = 80_001 + p1;
+        let e = CausalEdge {
+            ts_ns: next_ts(),
+            cgroup_id: 9_999,
+            pid_tgid: pack_pid_tgid(child_pid),
+            parent_pid_tgid: pack_pid_tgid(root_pid),
+            obj_id: 0,
+            lineage_epoch: BREAKOUT_ATTACK_EPOCH,
+            taint_c: TAINT_C_PII,
+            taint_i: TAINT_I_UNTRUSTED,
+            op_code: CausalOpCode::Fork.as_u8(),
+            flags: 0,
+            lineage_flags: 0xb74b,
+            _reserved: [0; 6],
+        };
+        let out = graph.ingest_edge_with_meta(
+            &e,
+            &EdgeEnrichment {
+                parent_proc_path: Some("/app/compromised-orchestrator".to_owned()),
+                proc_path: Some(format!("/tmp/.pivot-l1-{p1:02}")),
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        )?;
+        if source_node.is_none() {
+            source_node = Some(out.src_node);
+        }
+    }
+
+    // Layer 2: 90 lateral runners with dense cross-links from Layer 1 + shared-daemon touches
+    for p2 in 0..90u32 {
+        let child_pid = 80_011 + p2;
+        for link in 0..2u32 {
+            let parent_pid = 80_001 + ((p2 + link * 3) % 10);
+            let e = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: 9_999,
+                pid_tgid: pack_pid_tgid(child_pid),
+                parent_pid_tgid: pack_pid_tgid(parent_pid),
+                obj_id: 0,
+                lineage_epoch: BREAKOUT_ATTACK_EPOCH,
+                taint_c: TAINT_C_PII | TAINT_C_IAM_CREDS,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: if link == 0 {
+                    CausalOpCode::Exec.as_u8()
+                } else {
+                    CausalOpCode::Fork.as_u8()
+                },
+                flags: CausalEdgeFlags::ANON_EXEC.bits(),
+                lineage_flags: 0xb74b,
+                _reserved: [0; 6],
+            };
+            let _ = graph.ingest_edge_with_meta(
+                &e,
+                &EdgeEnrichment {
+                    proc_path: Some(format!("/tmp/.lateral-l2-{p2:03}")),
+                    matches_baseline: Some(false),
+                    ..Default::default()
+                },
+            )?;
+        }
+        if p2 < 5 {
+            let d_edge = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: 9_999,
+                pid_tgid: pack_pid_tgid(child_pid),
+                parent_pid_tgid: pack_pid_tgid(80_001 + (p2 % 10)),
+                obj_id: u64::from(300_000 + p2),
+                lineage_epoch: BREAKOUT_ATTACK_EPOCH,
+                taint_c: TAINT_C_PII | TAINT_C_IAM_CREDS,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: CausalOpCode::Connect.as_u8(),
+                flags: 0,
+                lineage_flags: 0xb74b,
+                _reserved: [0; 6],
+            };
+            let _ = graph.ingest_edge_with_meta(
+                &d_edge,
+                &EdgeEnrichment {
+                    proc_path: Some(format!("/tmp/.lateral-l2-{p2:03}")),
+                    sink_uri: Some(format!("/usr/sbin/shared-daemon-{p2:02}")),
+                    matches_baseline: Some(false),
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+
+    // Layer 3: 500 staging processes with 3 incoming cross-links each from Layer 2 (1,500 edges)
+    for p3 in 0..500u32 {
+        let child_pid = 80_101 + p3;
+        for link in 0..3u32 {
+            let parent_pid = 80_011 + ((p3.wrapping_mul(3) + link * 7) % 90);
+            let e = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: 9_999,
+                pid_tgid: pack_pid_tgid(child_pid),
+                parent_pid_tgid: pack_pid_tgid(parent_pid),
+                obj_id: 0,
+                lineage_epoch: BREAKOUT_ATTACK_EPOCH,
+                taint_c: TAINT_C_PII | TAINT_C_IAM_CREDS,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: if link == 0 {
+                    CausalOpCode::Fork.as_u8()
+                } else {
+                    CausalOpCode::Exec.as_u8()
+                },
+                flags: 0,
+                lineage_flags: 0xb74b,
+                _reserved: [0; 6],
+            };
+            let _ = graph.ingest_edge_with_meta(
+                &e,
+                &EdgeEnrichment {
+                    proc_path: Some(format!("/tmp/.exfil-l3-{p3:03}")),
+                    matches_baseline: Some(false),
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+
+    // 50 protected sinks (`T`) reached by 150 Layer-3 staging processes (450 sink edges)
+    let mut protected_sinks = Vec::with_capacity(50);
+    let mut seen_sinks = BTreeSet::new();
+    for idx in 0..150u32 {
+        let src_pid = 80_101 + idx;
+        for k in 0..3u32 {
+            let s = (idx + k * 17) % 50;
+            let e = CausalEdge {
+                ts_ns: next_ts(),
+                cgroup_id: 9_999,
+                pid_tgid: pack_pid_tgid(src_pid),
+                parent_pid_tgid: pack_pid_tgid(80_011 + (idx % 90)),
+                obj_id: u64::from(900_000 + s),
+                lineage_epoch: BREAKOUT_ATTACK_EPOCH,
+                taint_c: TAINT_C_PII | TAINT_C_IAM_CREDS,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: CausalOpCode::Connect.as_u8(),
+                flags: 0,
+                lineage_flags: 0xb74b,
+                _reserved: [0; 6],
+            };
+            let out = graph.ingest_edge_with_meta(
+                &e,
+                &EdgeEnrichment {
+                    proc_path: Some(format!("/tmp/.exfil-l3-{idx:03}")),
+                    sink_uri: Some(format!("https://kms-vault-{s:02}.prod.internal/v1/secrets")),
+                    is_protected_sink: true,
+                    matches_baseline: Some(false),
+                    ..Default::default()
+                },
+            )?;
+            if seen_sinks.insert(out.dst_node) {
+                protected_sinks.push(out.dst_node);
+            }
+        }
+    }
+
+    let Some(root_node) = source_node else {
+        bail!("failed constructing 10k-node enterprise graph root");
+    };
+
+    Ok((graph, root_node, protected_sinks))
+}
+
+fn bench_airlock_mincut_10k(warmup: usize, iterations: usize) -> Result<Mincut10kBench> {
+    let (graph, source_node, sinks) = build_10k_node_enterprise_graph()?;
+    let stats = graph.stats();
+    let planner = AirlockPlanner::new(AirlockConfig::default())?;
+    let req = ContainmentRequest {
+        compromised_sources: vec![source_node],
+        protected_sinks: sinks,
+        compromised_epochs: vec![BREAKOUT_ATTACK_EPOCH],
+        now_ms: now_unix_ms(),
+        ..Default::default()
+    };
+
+    let mut ws = DinicWorkspace::default();
+    let warmup_iters = warmup.min(3);
+    let measured_iters = iterations.clamp(1, 25);
+
+    for _ in 0..warmup_iters {
+        let plan = planner.plan_containment_with_workspace(&graph, &req, None, &mut ws)?;
+        black_box(plan.cut_edges.len());
+    }
+
+    let mut samples_us = Vec::with_capacity(measured_iters);
+    let mut total_ns: u128 = 0;
+    let mut last_leaks = 0usize;
+    let mut last_retained = 100.0_f64;
+
+    for _ in 0..measured_iters {
+        let start = Instant::now();
+        let plan = planner.plan_containment_with_workspace(&graph, &req, None, &mut ws)?;
+        let elapsed = start.elapsed();
+        black_box(plan.cut_edges.len());
+        total_ns += elapsed.as_nanos();
+        samples_us.push(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+        last_leaks = plan.leaks_remaining;
+        last_retained = plan.healthy_work_preserved_pct;
+    }
+
+    let secs = (total_ns as f64) / 1e9;
+    let solves_per_sec = if secs > 0.0 {
+        (measured_iters as f64) / secs
+    } else {
+        0.0
+    };
+    let p99_us = percentile(&samples_us, 99.0);
+    let sla_headroom_x = 180_000.0 / (p99_us.max(1) as f64);
+
+    Ok(Mincut10kBench {
+        nodes: stats.node_count,
+        edges: stats.edge_count,
+        solves_per_sec: round2(solves_per_sec),
+        p50_us: percentile(&samples_us, 50.0),
+        p95_us: percentile(&samples_us, 95.0),
+        p99_us,
+        sla_headroom_x: round2(sla_headroom_x),
+        leaks_remaining: last_leaks,
+        healthy_retained_pct: round2(last_retained),
+    })
+}
+
 fn bench_siem_compressor(warmup: usize, iterations: usize) -> Result<SiemCompressorBench> {
     const EVENTS_PER_ITER: usize = 10_000;
     let base_ts = 1_766_700_000_000_000_000_u64;
@@ -765,7 +1179,7 @@ fn bench_ram_kev_live_scan(ram_kev_all: bool) -> Result<RamKevScanBench> {
     let profiler = RamKevProfiler::new();
     let scope = if ram_kev_all { "all" } else { "self" };
 
-    // Cold scan (empty inode/dev/mtime cache).
+    // 1. Cold scan (empty inode/dev/mtime cache, selective ELF64/32 reads).
     let cold_start = Instant::now();
     let cold_snaps = if ram_kev_all {
         profiler.inspect_all_readable_pids_shared()?
@@ -774,8 +1188,9 @@ fn bench_ram_kev_live_scan(ram_kev_all: bool) -> Result<RamKevScanBench> {
     };
     let cold_ms = cold_start.elapsed().as_secs_f64() * 1_000.0;
     black_box(cold_snaps.len());
+    let cold_stats = profiler.cache_stats();
 
-    // Warm scan on identical profiler instance (cache hit!).
+    // 2. Warm scan on identical profiler instance (in-process cache hit!).
     let warm_start = Instant::now();
     let warm_snaps = if ram_kev_all {
         profiler.inspect_all_readable_pids_shared()?
@@ -783,6 +1198,28 @@ fn bench_ram_kev_live_scan(ram_kev_all: bool) -> Result<RamKevScanBench> {
         vec![profiler.inspect_self_shared()?]
     };
     let cached_ms = warm_start.elapsed().as_secs_f64() * 1_000.0;
+
+    // 3. End-to-end persistent disk cache round-trip into a FRESH RamKevProfiler instance!
+    let tmp = TempDir::new()?;
+    let cache_path = tmp.path().join("ram_kev_bench_cache.json");
+    let save_start = Instant::now();
+    let _ = profiler.save_cache_file(&cache_path)?;
+    let disk_cache_save_ms = save_start.elapsed().as_secs_f64() * 1_000.0;
+    let disk_cache_bytes = fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+
+    let fresh_profiler = RamKevProfiler::new();
+    let load_start = Instant::now();
+    let _ = fresh_profiler.load_cache_file(&cache_path)?;
+    let disk_cache_load_ms = load_start.elapsed().as_secs_f64() * 1_000.0;
+
+    let disk_warm_start = Instant::now();
+    let disk_warm_snaps = if ram_kev_all {
+        fresh_profiler.inspect_all_readable_pids_shared()?
+    } else {
+        vec![fresh_profiler.inspect_self_shared()?]
+    };
+    let warm_from_disk_ms = disk_warm_start.elapsed().as_secs_f64() * 1_000.0;
+    black_box(disk_warm_snaps.len());
 
     let mut distinct_paths = BTreeSet::new();
     for snap in &warm_snaps {
@@ -808,6 +1245,12 @@ fn bench_ram_kev_live_scan(ram_kev_all: bool) -> Result<RamKevScanBench> {
         cache_hits: stats.hits,
         cache_misses: stats.misses,
         bytes_saved_by_cache: stats.bytes_saved_by_cache,
+        selective_bytes_read: cold_stats.bytes_read,
+        selective_bytes_skipped: cold_stats.selective_bytes_skipped,
+        disk_cache_save_ms: round2(disk_cache_save_ms),
+        disk_cache_load_ms: round2(disk_cache_load_ms),
+        warm_from_disk_ms: round2(warm_from_disk_ms),
+        disk_cache_bytes,
     })
 }
 
@@ -828,6 +1271,7 @@ pub fn cmd_bench(opts: BenchOptions) -> Result<()> {
     if suite.includes(BenchSuite::Mincut) {
         payload.airlock_mincut_99 = Some(bench_airlock_mincut_99(opts.warmup, opts.iterations)?);
         payload.airlock_mincut_500 = Some(bench_airlock_mincut_500(opts.warmup, opts.iterations)?);
+        payload.airlock_mincut_10k = Some(bench_airlock_mincut_10k(opts.warmup, opts.iterations)?);
     }
     if suite.includes(BenchSuite::Compressor) {
         payload.siem_compressor = Some(bench_siem_compressor(opts.warmup, opts.iterations)?);
@@ -867,7 +1311,7 @@ pub fn cmd_bench(opts: BenchOptions) -> Result<()> {
         ),
     );
 
-    print_section("RESULTS", "Measured v0.2.0 Performance");
+    print_section("RESULTS", "Measured v0.3.0 Performance");
     if let Some(ref g) = out.benchmarks.causal_graph_ingest {
         print_kv_ok(
             "CausalGraph Ingest",
@@ -906,6 +1350,23 @@ pub fn cmd_bench(opts: BenchOptions) -> Result<()> {
             ),
         );
     }
+    if let Some(ref m) = out.benchmarks.airlock_mincut_10k {
+        print_kv_ok(
+            "Airlock Min-Cut (10k)",
+            &format!(
+                "{}n/{}e · {:.0} solves/s · p50={}µs · p95={}µs · p99={}µs · SLA headroom={:.0}x · leaks={} · retained={:.1}%",
+                m.nodes,
+                m.edges,
+                m.solves_per_sec,
+                m.p50_us,
+                m.p95_us,
+                m.p99_us,
+                m.sla_headroom_x,
+                m.leaks_remaining,
+                m.healthy_retained_pct
+            ),
+        );
+    }
     if let Some(ref c) = out.benchmarks.siem_compressor {
         print_kv_ok(
             "SiemCompressor",
@@ -937,16 +1398,18 @@ pub fn cmd_bench(opts: BenchOptions) -> Result<()> {
         print_kv_amber(
             "RAM-KEV Live Scan",
             &format!(
-                "{} scope={} · {} PIDs · {} ELFs · cold={:.2}ms -> warm={:.2}ms ({:.1}x speedup · {} hits · {:.1} MiB saved)",
-                badge_ok("CACHED"),
+                "{} scope={} · {} PIDs · {} ELFs · cold={:.2}ms -> warm={:.2}ms ({:.1}x · disk-warm={:.2}ms · {:.2} MiB read / {:.1} MiB skipped · cache {:.1} KiB)",
+                badge_ok("SELECTIVE"),
                 r.scope,
                 r.processes_scanned,
                 r.distinct_elfs,
                 r.cold_ms,
                 r.cached_ms,
                 r.speedup_x,
-                r.cache_hits,
-                (r.bytes_saved_by_cache as f64) / (1024.0 * 1024.0)
+                r.warm_from_disk_ms,
+                (r.selective_bytes_read as f64) / (1024.0 * 1024.0),
+                (r.selective_bytes_skipped as f64) / (1024.0 * 1024.0),
+                (r.disk_cache_bytes as f64) / 1024.0
             ),
         );
     }

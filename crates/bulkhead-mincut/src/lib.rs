@@ -4020,5 +4020,1620 @@ mod tests {
                 prop_assert_eq!(plan_fresh.soft_fenced_pids, plan_ws.soft_fenced_pids);
             }
         }
+
+        /// Independent pure-Rust reference Edmonds-Karp (BFS shortest-augmenting-path) max-flow
+        /// oracle sharing zero code with flat-CSR Dinic.
+        #[derive(Debug, Clone)]
+        struct EkEdge {
+            to: usize,
+            rev: usize,
+            cap: f64,
+            is_inf: bool,
+        }
+
+        fn reference_edmonds_karp(
+            n: usize,
+            edges: &[(usize, usize, f64)],
+            source: usize,
+            sink: usize,
+        ) -> (bool, f64) {
+            let mut adj: Vec<Vec<EkEdge>> = vec![Vec::new(); n];
+            for &(u, v, cap) in edges {
+                let is_inf = cap.is_infinite();
+                let fwd_idx = adj[u].len();
+                let rev_idx = if u == v { fwd_idx + 1 } else { adj[v].len() };
+                adj[u].push(EkEdge {
+                    to: v,
+                    rev: rev_idx,
+                    cap,
+                    is_inf,
+                });
+                adj[v].push(EkEdge {
+                    to: u,
+                    rev: fwd_idx,
+                    cap: 0.0,
+                    is_inf: false,
+                });
+            }
+
+            // Check whether an all-infinite source -> sink path exists.
+            let mut vis = vec![false; n];
+            let mut q = VecDeque::new();
+            vis[source] = true;
+            q.push_back(source);
+            while let Some(u) = q.pop_front() {
+                if u == sink {
+                    return (false, f64::INFINITY);
+                }
+                for e in &adj[u] {
+                    if e.is_inf && !vis[e.to] {
+                        vis[e.to] = true;
+                        q.push_back(e.to);
+                    }
+                }
+            }
+
+            let mut total_flow = 0.0_f64;
+            loop {
+                let mut parent: Vec<Option<(usize, usize)>> = vec![None; n];
+                let mut visited = vec![false; n];
+                let mut bfs = VecDeque::new();
+                visited[source] = true;
+                bfs.push_back(source);
+
+                while let Some(u) = bfs.pop_front() {
+                    if u == sink {
+                        break;
+                    }
+                    for (ei, e) in adj[u].iter().enumerate() {
+                        if !visited[e.to] && (e.is_inf || e.cap > 0.0) {
+                            visited[e.to] = true;
+                            parent[e.to] = Some((u, ei));
+                            bfs.push_back(e.to);
+                        }
+                    }
+                }
+
+                if !visited[sink] {
+                    break;
+                }
+
+                let mut bottleneck = f64::INFINITY;
+                let mut cur = sink;
+                while cur != source {
+                    let Some((prev, ei)) = parent[cur] else {
+                        break;
+                    };
+                    let e = &adj[prev][ei];
+                    if !e.is_inf && e.cap < bottleneck {
+                        bottleneck = e.cap;
+                    }
+                    cur = prev;
+                }
+                if bottleneck.is_infinite() {
+                    return (false, f64::INFINITY);
+                }
+
+                cur = sink;
+                while cur != source {
+                    let Some((prev, ei)) = parent[cur] else {
+                        break;
+                    };
+                    let rev_idx = adj[prev][ei].rev;
+                    let to = adj[prev][ei].to;
+                    if !adj[prev][ei].is_inf {
+                        let before = adj[prev][ei].cap;
+                        let after = (before - bottleneck).max(0.0);
+                        let snap = before * 8.0 * f64::EPSILON;
+                        adj[prev][ei].cap = if after <= snap { 0.0 } else { after };
+                    }
+                    if !adj[to][rev_idx].is_inf {
+                        adj[to][rev_idx].cap += bottleneck;
+                    }
+                    cur = prev;
+                }
+                total_flow += bottleneck;
+            }
+
+            (true, total_flow)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_dinic_differential_oracle_vs_edmonds_karp_256(
+                n in 2usize..=20,
+                raw_edges in proptest::collection::vec(
+                    (0usize..32, 0usize..32, 0u16..=320, 0u8..=19),
+                    0..=72,
+                ),
+            ) {
+                let src = 0usize;
+                let sink = n - 1;
+                let mut net = DinicNetwork::new(n);
+                let mut edges = Vec::with_capacity(raw_edges.len());
+
+                for (idx, (u_raw, v_raw, cap_q, inf_roll)) in raw_edges.into_iter().enumerate() {
+                    let u = u_raw % n;
+                    let v = v_raw % n;
+                    let cap = if inf_roll == 0 {
+                        f64::INFINITY
+                    } else {
+                        f64::from(cap_q) / 8.0
+                    };
+                    net.add_edge(u, v, cap, idx).expect("valid edge");
+                    edges.push((u, v, cap));
+                }
+
+                let mut ws = DinicWorkspace::new();
+                // Solve twice on the same workspace to verify both cold CSR load and O(k) touch-log reset.
+                let res_cold = net.solve_with_workspace(src, sink, &mut ws).expect("cold");
+                let res_warm = net.solve_with_workspace(src, sink, &mut ws).expect("warm");
+                let (ek_finite, ek_flow) = reference_edmonds_karp(n, &edges, src, sink);
+
+                prop_assert_eq!(res_cold.has_finite_cut, ek_finite);
+                prop_assert_eq!(res_warm.has_finite_cut, ek_finite);
+                prop_assert_eq!(&res_cold.cut_edges, &res_warm.cut_edges);
+
+                if ek_finite {
+                    let tol = 1e-9 * ek_flow.max(1.0);
+                    prop_assert!((res_cold.max_flow - ek_flow).abs() <= tol);
+                    prop_assert!((res_warm.max_flow - ek_flow).abs() <= tol);
+                    prop_assert!((res_warm.total_cut_weight - ek_flow).abs() <= tol);
+
+                    let mut in_cut = vec![false; edges.len()];
+                    for ce in &res_warm.cut_edges {
+                        in_cut[ce.tag] = true;
+                    }
+                    prop_assert!(!has_positive_path_excluding(n, &edges, &in_cut, src, sink));
+                } else {
+                    prop_assert!(res_warm.max_flow.is_infinite());
+                    prop_assert!(res_warm.cut_edges.is_empty());
+                    prop_assert!(!res_warm.infinite_witness_edges.is_empty());
+                }
+            }
+
+            #[test]
+            fn prop_dinic_disabled_mask_differential_oracle_vs_edmonds_karp_256(
+                n in 2usize..=16,
+                raw_edges in proptest::collection::vec(
+                    (0usize..24, 0usize..24, 0u16..=160, 0u8..=15, any::<bool>(), any::<bool>()),
+                    0..=56,
+                ),
+            ) {
+                let src = 0usize;
+                let sink = n - 1;
+                let mut net = DinicNetwork::new(n);
+                let mut all_edges = Vec::with_capacity(raw_edges.len());
+                let mut mask_a = Vec::with_capacity(raw_edges.len());
+                let mut mask_b = Vec::with_capacity(raw_edges.len());
+
+                for (idx, (u_raw, v_raw, cap_q, inf_roll, dis_a, dis_b)) in
+                    raw_edges.into_iter().enumerate()
+                {
+                    let u = u_raw % n;
+                    let v = v_raw % n;
+                    let cap = if inf_roll == 0 {
+                        f64::INFINITY
+                    } else {
+                        f64::from(cap_q) / 4.0
+                    };
+                    net.add_edge(u, v, cap, idx).expect("valid edge");
+                    all_edges.push((u, v, cap));
+                    mask_a.push(dis_a);
+                    mask_b.push(dis_b);
+                }
+
+                // Exercise sequential solves on the SAME CSR & workspace:
+                // mask_a -> mask_b -> unmasked -> mask_a (stressing touch-log + prev_disabled_csr).
+                let mut ws = DinicWorkspace::new();
+                let empty_mask: Vec<bool> = Vec::new();
+                let masks: [&[bool]; 4] = [&mask_a, &mask_b, &empty_mask, &mask_a];
+
+                for mask in masks {
+                    let res = net
+                        .solve_with_disabled_mask(src, sink, mask, &mut ws)
+                        .expect("masked solve");
+                    let active_edges: Vec<(usize, usize, f64)> = all_edges
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !mask.get(*i).copied().unwrap_or(false))
+                        .map(|(_, &e)| e)
+                        .collect();
+                    let (ek_finite, ek_flow) = reference_edmonds_karp(n, &active_edges, src, sink);
+
+                    prop_assert_eq!(res.has_finite_cut, ek_finite);
+                    if ek_finite {
+                        let tol = 1e-9 * ek_flow.max(1.0);
+                        prop_assert!((res.max_flow - ek_flow).abs() <= tol);
+                        prop_assert!((res.total_cut_weight - ek_flow).abs() <= tol);
+
+                        let mut excluded = vec![false; all_edges.len()];
+                        for (i, &is_dis) in mask.iter().enumerate() {
+                            if is_dis {
+                                excluded[i] = true;
+                            }
+                        }
+                        for ce in &res.cut_edges {
+                            prop_assert!(!excluded[ce.tag], "disabled edge appeared in cut");
+                            excluded[ce.tag] = true;
+                        }
+                        prop_assert!(!has_positive_path_excluding(
+                            n, &all_edges, &excluded, src, sink
+                        ));
+                    } else {
+                        prop_assert!(res.max_flow.is_infinite());
+                        prop_assert!(!res.infinite_witness_edges.is_empty());
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_airlock_induced_subgraph_vs_full_graph_exact_parity(
+                num_procs in 5u32..=14,
+                raw_edges in proptest::collection::vec(
+                    (0u32..24, 0u32..24, 0u8..=4, 1u8..=20, any::<bool>(), any::<bool>()),
+                    1..=36,
+                ),
+                src_mask in 1u16..=63,
+                sink_mask in 1u16..=63,
+                shared_mask in 0u16..=15,
+                max_ratio_pct in 0u8..=50,
+                extra_bg_edges in 0u32..=15,
+            ) {
+                let mut graph = CausalGraph::default();
+                let mut ts = 10_000_u64;
+                let mut proc_nodes: Vec<NodeId> = Vec::new();
+
+                // Materialize deterministic process nodes `100..100+num_procs` with optional shared daemon flag.
+                for p in 0..num_procs {
+                    ts += 10;
+                    let is_shared = ((shared_mask >> (p % 16)) & 1) == 1;
+                    let out = ingest_open(
+                        &mut graph,
+                        ts,
+                        10 + u64::from(p),
+                        100 + p,
+                        50_000 + u64::from(p),
+                        0,
+                        0,
+                        TAINT_I_SIGNED,
+                        EdgeEnrichment {
+                            proc_path: Some(format!("/app/p-{p}")),
+                            sink_uri: Some(format!("/var/lib/bg-file-{p}")),
+                            is_shared_daemon: is_shared,
+                            matches_baseline: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    proc_nodes.push(out.src_node);
+                }
+
+                // Add unrelated healthy background components to verify pruning ignores them identically.
+                for bg in 0..extra_bg_edges {
+                    ts += 10;
+                    ingest_connect(
+                        &mut graph,
+                        ts,
+                        500 + u64::from(bg),
+                        5000 + bg,
+                        90_000 + u64::from(bg),
+                        0x3000 + u64::from(bg),
+                        0,
+                        TAINT_I_SIGNED,
+                        0,
+                        EdgeEnrichment {
+                            proc_path: Some(format!("/app/healthy-bg-{bg}")),
+                            sink_uri: Some(format!("tls://healthy-bg-db-{bg}:5432")),
+                            matches_baseline: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                let bad_epoch = 0xBEEF_0000_0000_0042_u64;
+                for (u_raw, v_raw, w_kind, w_val, is_tainted, is_inf) in raw_edges {
+                    ts += 10;
+                    let u_idx = u_raw % num_procs;
+                    let v_idx = v_raw % num_procs;
+                    let u_pid = 100 + u_idx;
+                    let v_pid = 100 + v_idx;
+                    let dst_shared = ((shared_mask >> (v_idx % 16)) & 1) == 1;
+                    let weight = if is_inf {
+                        f64::INFINITY
+                    } else if w_kind == 0 {
+                        0.0
+                    } else {
+                        f64::from(w_val) / 2.0
+                    };
+                    ingest_fork(
+                        &mut graph,
+                        ts,
+                        20 + u64::from(u_idx),
+                        u_pid,
+                        v_pid,
+                        if is_tainted { bad_epoch } else { 0 },
+                        if is_tainted { TAINT_C_PII } else { 0 },
+                        if is_tainted {
+                            TAINT_I_UNTRUSTED
+                        } else {
+                            TAINT_I_SIGNED
+                        },
+                        if is_inf {
+                            CausalEdgeFlags::SHARED_DAEMON.bits()
+                        } else {
+                            0
+                        },
+                        EdgeEnrichment {
+                            parent_proc_path: Some(format!("/app/p-{u_idx}")),
+                            proc_path: Some(format!("/app/p-{v_idx}")),
+                            is_shared_daemon: dst_shared,
+                            is_immutable_pool: is_inf,
+                            matches_baseline: Some(!is_tainted),
+                            weight_override: Some(weight),
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                let mut sources = Vec::new();
+                let mut sinks = Vec::new();
+                for (idx, &nid) in proc_nodes.iter().enumerate() {
+                    if ((src_mask >> (idx % 16)) & 1) == 1 {
+                        sources.push(nid);
+                    }
+                    if ((sink_mask >> (idx % 16)) & 1) == 1 {
+                        sinks.push(nid);
+                    }
+                }
+                if sources.is_empty() {
+                    sources.push(proc_nodes[0]);
+                }
+                if sinks.is_empty() {
+                    sinks.push(proc_nodes[proc_nodes.len() - 1]);
+                }
+
+                let planner = AirlockPlanner::new(AirlockConfig {
+                    max_collateral_ratio: f64::from(max_ratio_pct) / 100.0,
+                    ..Default::default()
+                })
+                .expect("valid config");
+
+                let req = ContainmentRequest {
+                    compromised_sources: sources,
+                    protected_sinks: sinks,
+                    now_ms: 1_798_234_810_412,
+                    ..Default::default()
+                };
+
+                let mut ws = DinicWorkspace::new();
+                let plan_pruned_1 = planner
+                    .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+                    .expect("pruned plan 1");
+                let plan_pruned_2 = planner
+                    .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+                    .expect("pruned plan 2");
+                let plan_full = planner
+                    .plan_containment_full_graph_reference(&graph, &req)
+                    .expect("full reference plan");
+
+                // 100% exact parity between induced-subgraph direct CSR and unpruned full-graph solve!
+                prop_assert_eq!(plan_pruned_1.leaks_remaining, 0);
+                prop_assert_eq!(plan_pruned_1.leaks_remaining, plan_full.leaks_remaining);
+                prop_assert_eq!(plan_pruned_1.healthy_edges_cut, plan_full.healthy_edges_cut);
+                prop_assert_eq!(plan_pruned_1.total_healthy_edges, plan_full.total_healthy_edges);
+                prop_assert!((plan_pruned_1.collateral_ratio - plan_full.collateral_ratio).abs() <= 1e-12);
+                prop_assert!((plan_pruned_1.total_cut_weight - plan_full.total_cut_weight).abs() <= 1e-9);
+                prop_assert_eq!(
+                    plan_pruned_1.split_isolation_triggered,
+                    plan_full.split_isolation_triggered
+                );
+                prop_assert_eq!(
+                    plan_pruned_1.naive_cut_exceeded_cap,
+                    plan_full.naive_cut_exceeded_cap
+                );
+                prop_assert_eq!(&plan_pruned_1.cut_edges, &plan_full.cut_edges);
+                prop_assert_eq!(
+                    &plan_pruned_1.split_isolated_shared_daemons,
+                    &plan_full.split_isolated_shared_daemons
+                );
+                prop_assert_eq!(&plan_pruned_1.soft_fenced_pids, &plan_full.soft_fenced_pids);
+
+                // Warmed workspace second solve matches first solve identically.
+                prop_assert_eq!(&plan_pruned_1.cut_edges, &plan_pruned_2.cut_edges);
+                prop_assert_eq!(
+                    &plan_pruned_1.split_isolated_shared_daemons,
+                    &plan_pruned_2.split_isolated_shared_daemons
+                );
+            }
+        }
+
+        #[test]
+        fn dinic_edmonds_karp_oracle_adversarial_antiparallel_parallel_and_self_loops() {
+            // Explicit adversarial case combining decimal floats (0.1 + 0.2), parallel edges,
+            // antiparallel pairs, self-loops, zero-capacity edges, and non-blocking infinite edges.
+            let n = 7usize;
+            let raw = vec![
+                (0, 1, 0.1),
+                (0, 1, 0.2),
+                (0, 2, 10.0),
+                (1, 1, 50.0),
+                (1, 2, 0.3),
+                (2, 1, 4.0),
+                (1, 3, f64::INFINITY),
+                (2, 4, 7.5),
+                (4, 2, 2.5),
+                (3, 5, 0.25),
+                (3, 4, 3.0),
+                (4, 5, 6.0),
+                (4, 6, 1.5),
+                (5, 6, 8.0),
+                (5, 5, f64::INFINITY),
+                (2, 3, 0.0),
+            ];
+            let mut net = DinicNetwork::new(n);
+            for (idx, &(u, v, cap)) in raw.iter().enumerate() {
+                net.add_edge(u, v, cap, idx).expect("edge");
+            }
+            let mut ws = DinicWorkspace::new();
+            let res = net.solve_with_workspace(0, 6, &mut ws).expect("solve");
+            let (ek_finite, ek_flow) = reference_edmonds_karp(n, &raw, 0, 6);
+            assert!(ek_finite);
+            assert!(res.has_finite_cut);
+            assert!((res.max_flow - ek_flow).abs() <= 1e-9);
+            assert!((res.total_cut_weight - ek_flow).abs() <= 1e-9);
+            let mut in_cut = vec![false; raw.len()];
+            for ce in &res.cut_edges {
+                in_cut[ce.tag] = true;
+            }
+            assert!(!has_positive_path_excluding(n, &raw, &in_cut, 0, 6));
+        }
+    }
+
+    // === v0.3.0 Generation-Stamped Epoch Wraparound, Touch-Log, Induced-Subgraph & 10k Scale Tests ===
+
+    #[test]
+    fn dinic_level_epoch_u32_max_wraparound_exact_across_heterogeneous_sizes() {
+        // Large 16-node layered network -> small 4-node network across u32::MAX wraparound ->
+        // back to large 16-node network, verifying full-vec level_stamp reset on wraparound!
+        let mut big = DinicNetwork::new(16);
+        for i in 0..15 {
+            big.add_edge(i, i + 1, 10.0, i).expect("chain");
+        }
+        big.add_edge(0, 4, 7.0, 100).expect("skip1");
+        big.add_edge(4, 10, 6.0, 101).expect("skip2");
+        big.add_edge(10, 15, 8.0, 102).expect("skip3");
+        big.add_edge(2, 12, 3.0, 103).expect("skip4");
+
+        let mut small = DinicNetwork::new(4);
+        small.add_edge(0, 1, 5.0, 0).expect("s1");
+        small.add_edge(1, 2, 4.0, 1).expect("s2");
+        small.add_edge(2, 3, 6.0, 2).expect("s3");
+
+        let expected_big = big.solve(0, 15).expect("expected big");
+        let expected_small = small.solve(0, 3).expect("expected small");
+
+        let mut ws = DinicWorkspace::new();
+        // Prime workspace with `big` so slots 4..16 have non-zero stamps.
+        let r0 = big.solve_with_workspace(0, 15, &mut ws).expect("prime");
+        assert_eq!(r0.cut_edges, expected_big.cut_edges);
+
+        // Advance `level_epoch` to `u32::MAX - 1`, then solve `small` across `u32::MAX -> 1`.
+        ws.test_set_level_epoch(u32::MAX - 1);
+        let rs1 = small.solve_with_workspace(0, 3, &mut ws).expect("s1");
+        let rs2 = small.solve_with_workspace(0, 3, &mut ws).expect("s2");
+        assert_eq!(rs1.cut_edges, expected_small.cut_edges);
+        assert_eq!(rs2.cut_edges, expected_small.cut_edges);
+        let (lvl_ep, _, _) = ws.test_epochs();
+        assert!(
+            lvl_ep < 10,
+            "level_epoch should have wrapped past u32::MAX, got {lvl_ep}"
+        );
+
+        // Now solve `big` again right after wraparound — slots 4..16 MUST NOT carry stale stamp 1!
+        let r_after = big
+            .solve_with_workspace(0, 15, &mut ws)
+            .expect("big after wrap");
+        assert!((r_after.max_flow - expected_big.max_flow).abs() <= 1e-9);
+        assert_eq!(r_after.cut_edges, expected_big.cut_edges);
+        assert_eq!(r_after.source_partition, expected_big.source_partition);
+        assert_eq!(r_after.sink_partition, expected_big.sink_partition);
+    }
+
+    #[test]
+    fn dinic_reach_epoch_u32_max_wraparound_infinite_and_cut_recovery() {
+        let mut net_inf = DinicNetwork::new(6);
+        net_inf.add_immutable_edge(0, 1, "i1").expect("e");
+        net_inf.add_immutable_edge(1, 2, "i2").expect("e");
+        net_inf.add_edge(2, 5, 4.0, "fin").expect("e");
+        net_inf.add_immutable_edge(2, 3, "i3").expect("e");
+        net_inf.add_immutable_edge(3, 5, "i4").expect("e");
+
+        let mut net_fin = DinicNetwork::new(4);
+        net_fin.add_edge(0, 1, 3.0, "a").expect("e");
+        net_fin.add_edge(1, 3, 5.0, "b").expect("e");
+
+        let mut ws = DinicWorkspace::new();
+        // Prime large `reach_stamp` slots, then force `reach_epoch = u32::MAX`.
+        let r_init = net_inf.solve_with_workspace(0, 5, &mut ws).expect("init");
+        assert!(!r_init.has_finite_cut);
+
+        ws.test_set_reach_epoch(u32::MAX);
+        // Solve smaller network across wraparound (reach_epoch wraps u32::MAX -> 1).
+        let rf = net_fin.solve_with_workspace(0, 3, &mut ws).expect("fin");
+        assert!(rf.has_finite_cut);
+        assert!((rf.max_flow - 3.0).abs() <= 1e-9);
+        assert_eq!(rf.source_partition, vec![0]);
+        assert_eq!(rf.sink_partition, vec![1, 2, 3]);
+        assert_eq!(ws.test_epochs().1, 1);
+
+        // Immediately advance `reach_epoch` back to `u32::MAX`, disable infinite edge `i4` on
+        // `net_inf`, and solve across wraparound (precheck wraps to 1, cut recovery uses 2).
+        ws.test_set_reach_epoch(u32::MAX);
+        let r_masked = net_inf
+            .solve_with_disabled_mask(0, 5, &[false, false, false, false, true], &mut ws)
+            .expect("masked");
+        assert!(r_masked.has_finite_cut);
+        assert!((r_masked.max_flow - 4.0).abs() <= 1e-9);
+        assert_eq!(r_masked.cut_edges.len(), 1);
+        assert_eq!(r_masked.cut_edges[0].tag, "fin");
+    }
+
+    #[test]
+    fn dinic_dirty_epoch_u32_max_wraparound_same_csr_and_disabled_masks() {
+        let mut net = DinicNetwork::new(5);
+        net.add_edge(0, 1, 10.0, "e0").expect("e");
+        net.add_edge(1, 4, 4.0, "e1").expect("e");
+        net.add_edge(0, 2, 10.0, "e2").expect("e");
+        net.add_edge(2, 4, 6.0, "e3").expect("e");
+        net.add_edge(1, 3, 5.0, "e4").expect("e");
+        net.add_edge(3, 4, 3.0, "e5").expect("e");
+
+        let mut ws = DinicWorkspace::new();
+        let baseline = net.solve(0, 4).expect("baseline");
+        assert!((baseline.max_flow - 13.0).abs() <= 1e-9);
+
+        ws.test_set_dirty_epoch(u32::MAX - 1);
+        // Solve 1: dirty_epoch == u32::MAX
+        let r1 = net.solve_with_workspace(0, 4, &mut ws).expect("r1");
+        assert!((r1.max_flow - 13.0).abs() <= 1e-9);
+        assert_eq!(ws.test_epochs().2, u32::MAX);
+
+        // Solve 2 on SAME CSR: restores dirty_edges, wraps dirty_epoch u32::MAX -> 1!
+        let r2 = net
+            .solve_with_disabled_mask(0, 4, &[false, true, false, false, false, false], &mut ws)
+            .expect("r2");
+        assert!((r2.max_flow - 9.0).abs() <= 1e-9);
+        assert_eq!(ws.test_epochs().2, 1);
+
+        // Solve 3 on SAME CSR: unmasked again, restores both dirty_edges & prev_disabled_csr!
+        let r3 = net.solve_with_workspace(0, 4, &mut ws).expect("r3");
+        assert!((r3.max_flow - 13.0).abs() <= 1e-9);
+        assert_eq!(r3.cut_edges, baseline.cut_edges);
+    }
+
+    #[test]
+    fn dinic_touch_log_dirty_reset_sublinear_and_toggling_disabled_masks() {
+        // Large 400-node graph with 1,200 background edges and a single 3-edge s -> t corridor:
+        // touch-log dirty_edges must only record the 6 touched half-edges (<< 2,400)!
+        let mut net = DinicNetwork::new(400);
+        for i in 10..390 {
+            net.add_edge(i, i + 1, 50.0, i).expect("bg1");
+            net.add_edge(i, (i + 7) % 380 + 10, 25.0, 1000 + i)
+                .expect("bg2");
+            net.add_edge(i, (i + 13) % 380 + 10, 15.0, 2000 + i)
+                .expect("bg3");
+        }
+        let e_s1 = net.add_edge(0, 1, 7.0, 9001).expect("s1");
+        let e_12 = net.add_edge(1, 2, 5.0, 9002).expect("12");
+        let e_2t = net.add_edge(2, 399, 9.0, 9003).expect("2t");
+        let e_alt = net.add_immutable_edge(0, 399, 9004).expect("alt_inf");
+
+        let mut ws = DinicWorkspace::new();
+        let mut mask = vec![false; net.edge_count()];
+
+        // 1. With infinite direct edge enabled -> no finite cut.
+        let r_inf = net
+            .solve_with_disabled_mask(0, 399, &mask, &mut ws)
+            .expect("inf");
+        assert!(!r_inf.has_finite_cut);
+        assert_eq!(ws.test_dirty_edge_count(), 0);
+
+        // 2. Disable infinite edge -> flow 5.0 along 0->1->2->399 touching ONLY 6 half-edges!
+        mask[e_alt] = true;
+        let r_fin = net
+            .solve_with_disabled_mask(0, 399, &mask, &mut ws)
+            .expect("fin");
+        assert!(r_fin.has_finite_cut);
+        assert!((r_fin.max_flow - 5.0).abs() <= 1e-9);
+        assert_eq!(r_fin.cut_edges.len(), 1);
+        assert_eq!(r_fin.cut_edges[0].tag, 9002);
+        assert!(
+            ws.test_dirty_edge_count() <= 6,
+            "touch log must stay O(k), got {} dirty half-edges",
+            ws.test_dirty_edge_count()
+        );
+
+        // 3. Also disable middle edge -> flow drops to 0.0.
+        mask[e_12] = true;
+        let r_zero = net
+            .solve_with_disabled_mask(0, 399, &mask, &mut ws)
+            .expect("zero");
+        assert!(r_zero.has_finite_cut);
+        assert_eq!(r_zero.max_flow, 0.0);
+        assert!(r_zero.cut_edges.is_empty());
+
+        // 4. Re-enable middle edge (keeping alt disabled) -> flow cleanly returns to 5.0.
+        mask[e_12] = false;
+        let r_restored = net
+            .solve_with_disabled_mask(0, 399, &mask, &mut ws)
+            .expect("restored");
+        assert!((r_restored.max_flow - 5.0).abs() <= 1e-9);
+        assert_eq!(r_restored.cut_edges[0].tag, 9002);
+
+        // 5. Re-enable infinite edge -> infinite path detected again cleanly!
+        mask[e_alt] = false;
+        let _ = (e_s1, e_2t);
+        let r_inf_again = net
+            .solve_with_disabled_mask(0, 399, &mask, &mut ws)
+            .expect("inf again");
+        assert!(!r_inf_again.has_finite_cut);
+    }
+
+    #[test]
+    fn dinic_has_infinite_edges_false_skips_infinite_path_bfs() {
+        let mut finite_net = DinicNetwork::new(4);
+        finite_net.add_edge(0, 1, 5.0, "a").expect("e");
+        finite_net.add_edge(1, 2, 3.0, "b").expect("e");
+        finite_net.add_edge(2, 3, 4.0, "c").expect("e");
+
+        let mut inf_net = DinicNetwork::new(4);
+        inf_net.add_immutable_edge(0, 1, "a").expect("e");
+        inf_net.add_edge(1, 2, 3.0, "b").expect("e");
+        inf_net.add_edge(2, 3, 4.0, "c").expect("e");
+
+        assert!(!finite_net.test_has_infinite_edges());
+        assert!(inf_net.test_has_infinite_edges());
+
+        let mut ws = DinicWorkspace::new();
+        ws.test_set_reach_epoch(10);
+        let r_fin = finite_net
+            .solve_with_workspace(0, 3, &mut ws)
+            .expect("finite");
+        assert!((r_fin.max_flow - 3.0).abs() <= 1e-9);
+        // Skipping `find_infinite_path_csr` advances `reach_epoch` ONCE (only cut recovery: 10 -> 11).
+        assert_eq!(ws.test_epochs().1, 11);
+
+        let r_inf = inf_net
+            .solve_with_workspace(0, 3, &mut ws)
+            .expect("with inf");
+        assert!((r_inf.max_flow - 3.0).abs() <= 1e-9);
+        // With an infinite edge present, `reach_epoch` advances TWICE (precheck + cut recovery: 11 -> 13).
+        assert_eq!(ws.test_epochs().1, 13);
+    }
+
+    #[test]
+    fn dinic_csr_id_monotonic_and_interleaved_network_planner_workspace_reuse() {
+        let mut net_a = DinicNetwork::new(3);
+        net_a.add_edge(0, 1, 4.0, 1u32).expect("e");
+        net_a.add_edge(1, 2, 9.0, 2u32).expect("e");
+
+        let mut net_b = DinicNetwork::new(3);
+        net_b.add_edge(0, 1, 8.0, 1u32).expect("e");
+        net_b.add_edge(1, 2, 2.0, 2u32).expect("e");
+
+        let id_a = net_a.test_csr_id();
+        let id_b = net_b.test_csr_id();
+        assert!(id_a > 0 && id_b > id_a);
+
+        // Mutating net_a invalidates OnceLock and issues a strictly newer csr_id.
+        net_a.add_edge(0, 2, 1.0, 3u32).expect("e");
+        let id_a2 = net_a.test_csr_id();
+        assert!(id_a2 > id_b);
+
+        let mut graph = CausalGraph::default();
+        let exfil = ingest_connect(
+            &mut graph,
+            1_000,
+            10,
+            700,
+            0,
+            0xABCD,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/rogue".to_owned()),
+                sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![exfil.src_node],
+            protected_sinks: vec![exfil.dst_node],
+            now_ms: 10_000,
+            ..Default::default()
+        };
+
+        // Interleave net_a -> planner (direct CSR) -> net_b -> planner -> net_a on one workspace!
+        let mut ws = DinicWorkspace::new();
+        let ra1 = net_a.solve_with_workspace(0, 2, &mut ws).expect("a1");
+        assert!((ra1.max_flow - 5.0).abs() <= 1e-9);
+        assert_eq!(ws.test_loaded_csr_id(), id_a2);
+
+        let p1 = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("p1");
+        let direct_id_1 = ws.test_direct_csr_id();
+        assert!(direct_id_1 > id_a2);
+        assert_eq!(ws.test_loaded_csr_id(), direct_id_1);
+        assert_eq!(p1.leaks_remaining, 0);
+
+        let rb1 = net_b.solve_with_workspace(0, 2, &mut ws).expect("b1");
+        assert!((rb1.max_flow - 2.0).abs() <= 1e-9);
+        assert_eq!(ws.test_loaded_csr_id(), id_b);
+
+        let p2 = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("p2");
+        let direct_id_2 = ws.test_direct_csr_id();
+        assert!(direct_id_2 > direct_id_1);
+        assert_eq!(p2.cut_edges, p1.cut_edges);
+
+        let ra2 = net_a.solve_with_workspace(0, 2, &mut ws).expect("a2");
+        assert!((ra2.max_flow - 5.0).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn dinic_workspace_clone_preserves_loaded_csr_and_touch_log_integrity() {
+        let mut net = DinicNetwork::new(4);
+        net.add_edge(0, 1, 6.0, "a").expect("e");
+        net.add_edge(1, 3, 6.0, "b").expect("e");
+        net.add_edge(0, 2, 4.0, "c").expect("e");
+        net.add_edge(2, 3, 4.0, "d").expect("e");
+
+        let mut ws = DinicWorkspace::new();
+        let r1 = net
+            .solve_with_disabled_mask(0, 3, &[true, false, false, false], &mut ws)
+            .expect("r1");
+        assert!((r1.max_flow - 4.0).abs() <= 1e-9);
+
+        // Clone workspace mid-session while edge 0 is recorded in prev_disabled_csr and edges 2,3
+        // are in dirty_edges; both original and clone must reset cleanly on next solve!
+        let mut ws_clone = ws.clone();
+        let r_orig = net.solve_with_workspace(0, 3, &mut ws).expect("orig");
+        let r_clone = net
+            .solve_with_workspace(0, 3, &mut ws_clone)
+            .expect("clone");
+        assert!((r_orig.max_flow - 10.0).abs() <= 1e-9);
+        assert!((r_clone.max_flow - 10.0).abs() <= 1e-9);
+        assert_eq!(r_orig.cut_edges, r_clone.cut_edges);
+    }
+
+    #[test]
+    fn planner_induced_subgraph_overlap_cycle_and_self_loop_exact_parity() {
+        // Overlap node A in S_0 ∩ T_0 with cycle A -> B -> A and self-loop A -> A.
+        let mut graph = CausalGraph::default();
+        let ep = 0x1111_2222_3333_4444_u64;
+        let a_to_b = ingest_fork(
+            &mut graph,
+            1_000,
+            10,
+            701,
+            702,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/app/overlap-a".to_owned()),
+                proc_path: Some("/app/relay-b".to_owned()),
+                matches_baseline: Some(false),
+                weight_override: Some(2.0),
+                ..Default::default()
+            },
+        );
+        let _b_to_a = ingest_fork(
+            &mut graph,
+            1_010,
+            10,
+            702,
+            701,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/app/relay-b".to_owned()),
+                proc_path: Some("/app/overlap-a".to_owned()),
+                matches_baseline: Some(false),
+                weight_override: Some(5.0),
+                ..Default::default()
+            },
+        );
+        let a_self = ingest_fork(
+            &mut graph,
+            1_020,
+            10,
+            701,
+            701,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/app/overlap-a".to_owned()),
+                proc_path: Some("/app/overlap-a".to_owned()),
+                matches_baseline: Some(false),
+                weight_override: Some(1.5),
+                ..Default::default()
+            },
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![a_to_b.src_node],
+            protected_sinks: vec![a_to_b.src_node],
+            now_ms: 10_000,
+            ..Default::default()
+        };
+
+        let plan_pruned = planner
+            .plan_containment(&graph, &req, None)
+            .expect("pruned");
+        let plan_full = planner
+            .plan_containment_full_graph_reference(&graph, &req)
+            .expect("full");
+
+        assert_eq!(plan_pruned.leaks_remaining, 0);
+        assert_eq!(plan_pruned.cut_edges, plan_full.cut_edges);
+        // Must cut both the self-loop (1.5) and the cheaper cycle edge A->B (2.0) = 3.5 total.
+        assert!((plan_pruned.total_cut_weight - 3.5).abs() <= 1e-9);
+        assert!(plan_pruned
+            .cut_edges
+            .iter()
+            .any(|e| e.edge_id == a_self.edge_id));
+        assert!(plan_pruned
+            .cut_edges
+            .iter()
+            .any(|e| e.edge_id == a_to_b.edge_id));
+    }
+
+    #[test]
+    fn planner_induced_subgraph_overlap_dead_ends_pruned_to_empty_active_set() {
+        // P -> Q -> A -> R -> S where S_0 = {A} and T_0 = {A}: no edge lies on an A_out ~> A_in path!
+        let mut graph = CausalGraph::default();
+        let ep = 0x2222_3333_4444_5555_u64;
+        let _pq = ingest_fork(
+            &mut graph,
+            1_000,
+            10,
+            801,
+            802,
+            ep,
+            0,
+            TAINT_I_SIGNED,
+            0,
+            EdgeEnrichment::default(),
+        );
+        let qa = ingest_fork(
+            &mut graph,
+            1_010,
+            10,
+            802,
+            803,
+            ep,
+            0,
+            TAINT_I_SIGNED,
+            0,
+            EdgeEnrichment::default(),
+        );
+        let _ar = ingest_fork(
+            &mut graph,
+            1_020,
+            10,
+            803,
+            804,
+            ep,
+            0,
+            TAINT_I_SIGNED,
+            0,
+            EdgeEnrichment::default(),
+        );
+        let _rs = ingest_fork(
+            &mut graph,
+            1_030,
+            10,
+            804,
+            805,
+            ep,
+            0,
+            TAINT_I_SIGNED,
+            0,
+            EdgeEnrichment::default(),
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![qa.dst_node],
+            protected_sinks: vec![qa.dst_node],
+            now_ms: 10_000,
+            ..Default::default()
+        };
+
+        let plan_pruned = planner
+            .plan_containment(&graph, &req, None)
+            .expect("pruned");
+        let plan_full = planner
+            .plan_containment_full_graph_reference(&graph, &req)
+            .expect("full");
+
+        assert_eq!(plan_pruned.leaks_remaining, 0);
+        assert!(plan_pruned.cut_edges.is_empty());
+        assert_eq!(plan_pruned.cut_edges, plan_full.cut_edges);
+    }
+
+    #[test]
+    fn planner_induced_subgraph_chained_sinks_and_multi_source_internal_edges_parity() {
+        // S1 -> S2 -> T1 -> T2 with S_0 = {S1, S2} and T_0 = {T1, T2}, plus unreachable dead branches.
+        let mut graph = CausalGraph::default();
+        let ep = 0x3333_4444_5555_6666_u64;
+        let s1_s2 = ingest_fork(
+            &mut graph,
+            1_000,
+            10,
+            901,
+            902,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                matches_baseline: Some(false),
+                weight_override: Some(1.0),
+                ..Default::default()
+            },
+        );
+        let s2_t1 = ingest_fork(
+            &mut graph,
+            1_010,
+            10,
+            902,
+            903,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                matches_baseline: Some(false),
+                weight_override: Some(3.0),
+                ..Default::default()
+            },
+        );
+        let t1_t2 = ingest_fork(
+            &mut graph,
+            1_020,
+            10,
+            903,
+            904,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                matches_baseline: Some(false),
+                weight_override: Some(2.0),
+                ..Default::default()
+            },
+        );
+        // Dead-end branch leaving S1 and unreachable feeder entering T2
+        let _dead = ingest_fork(
+            &mut graph,
+            1_030,
+            10,
+            901,
+            999,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                matches_baseline: Some(false),
+                weight_override: Some(0.5),
+                ..Default::default()
+            },
+        );
+        let _unreach = ingest_fork(
+            &mut graph,
+            1_040,
+            10,
+            998,
+            904,
+            0,
+            0,
+            TAINT_I_SIGNED,
+            0,
+            EdgeEnrichment {
+                matches_baseline: Some(true),
+                weight_override: Some(0.5),
+                ..Default::default()
+            },
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![s1_s2.src_node, s1_s2.dst_node],
+            protected_sinks: vec![s2_t1.dst_node, t1_t2.dst_node],
+            now_ms: 10_000,
+            ..Default::default()
+        };
+
+        let plan_pruned = planner
+            .plan_containment(&graph, &req, None)
+            .expect("pruned");
+        let plan_full = planner
+            .plan_containment_full_graph_reference(&graph, &req)
+            .expect("full");
+
+        assert_eq!(plan_pruned.leaks_remaining, 0);
+        assert_eq!(plan_pruned.cut_edges, plan_full.cut_edges);
+        assert_eq!(plan_pruned.cut_edges.len(), 1);
+        assert_eq!(plan_pruned.cut_edges[0].edge_id, s2_t1.edge_id);
+    }
+
+    #[test]
+    fn planner_induced_subgraph_zero_weight_active_with_huge_inactive_background_parity() {
+        let mut graph = CausalGraph::default();
+        // 50 huge-weight and zero-weight unrelated background edges
+        for i in 0..50u32 {
+            ingest_connect(
+                &mut graph,
+                1_000 + u64::from(i),
+                100 + u64::from(i),
+                2000 + i,
+                8000 + u64::from(i),
+                0,
+                0,
+                TAINT_I_SIGNED,
+                0,
+                EdgeEnrichment {
+                    proc_path: Some(format!("/app/bg-{i}")),
+                    sink_uri: Some(format!("tls://bg-{i}:443")),
+                    weight_override: Some(if i % 5 == 0 { 0.0 } else { 1e9 }),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Active diamond with two zero-weight paths vs one positive-weight path
+        let ep = 0x5555_6666_7777_8888_u64;
+        let p1 = ingest_fork(
+            &mut graph,
+            2_000,
+            90,
+            301,
+            302,
+            ep,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                matches_baseline: Some(false),
+                weight_override: Some(0.0),
+                ..Default::default()
+            },
+        );
+        let p2 = ingest_connect(
+            &mut graph,
+            2_010,
+            90,
+            302,
+            0,
+            ep,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                weight_override: Some(10.0),
+                ..Default::default()
+            },
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![p1.src_node],
+            protected_sinks: vec![p2.dst_node],
+            now_ms: 10_000,
+            ..Default::default()
+        };
+
+        let plan_pruned = planner
+            .plan_containment(&graph, &req, None)
+            .expect("pruned");
+        let plan_full = planner
+            .plan_containment_full_graph_reference(&graph, &req)
+            .expect("full");
+
+        assert_eq!(plan_pruned.leaks_remaining, 0);
+        assert_eq!(plan_pruned.cut_edges, plan_full.cut_edges);
+        assert_eq!(plan_pruned.cut_edges.len(), 1);
+        assert_eq!(plan_pruned.cut_edges[0].edge_id, p1.edge_id);
+    }
+
+    #[test]
+    fn planner_stamp_set_and_map_u32_max_wraparound_and_large_node_id_overflow() {
+        use crate::planner::{NodeStampMap, NodeStampSet};
+
+        let mut set = NodeStampSet::default();
+        set.reset();
+        assert!(set.insert(NodeId(42)));
+        assert!(!set.insert(NodeId(42)));
+        assert!(set.contains(NodeId(42)));
+        // Sparse overflow path (>= 262_144)
+        let huge = NodeId(500_000);
+        assert!(set.insert(huge));
+        assert!(set.contains(huge));
+        assert!(set.insert(NodeId(u32::MAX)));
+        assert!(set.contains(NodeId(u32::MAX)));
+
+        // Force wraparound at u32::MAX -> 1
+        set.test_set_epoch(u32::MAX);
+        set.reset();
+        assert_eq!(set.test_epoch(), 1);
+        assert!(!set.contains(NodeId(42)));
+        assert!(!set.contains(huge));
+        assert!(!set.contains(NodeId(u32::MAX)));
+        assert!(set.insert(NodeId(42)));
+        assert!(set.contains(NodeId(42)));
+
+        let mut map = NodeStampMap::default();
+        map.reset();
+        map.insert(NodeId(7), 11);
+        map.insert(huge, 99);
+        assert_eq!(map.get(NodeId(7)), Some(11));
+        assert_eq!(map.get(huge), Some(99));
+
+        map.test_set_epoch(u32::MAX);
+        map.reset();
+        assert_eq!(map.test_epoch(), 1);
+        assert_eq!(map.get(NodeId(7)), None);
+        assert_eq!(map.get(huge), None);
+        map.insert(NodeId(7), 123);
+        assert_eq!(map.get(NodeId(7)), Some(123));
+    }
+
+    #[test]
+    fn planner_direct_csr_multi_iteration_split_isolation_touch_log_convergence() {
+        // Multi-tier hub with 3 immutable pools + 4 healthy sinks + 2 direct malicious C2 paths,
+        // forcing >= 4 Split-Isolation iterations on the SAME DirectCsrScratch via touch-log reset!
+        let mut graph = CausalGraph::default();
+        let mut ts = 1_000_u64;
+        let mut sinks = Vec::new();
+        let mut hub = NodeId(0);
+
+        for bg in 0..20u32 {
+            ts += 10;
+            ingest_connect(
+                &mut graph,
+                ts,
+                100 + u64::from(bg),
+                2000 + bg,
+                4000 + u64::from(bg),
+                0,
+                0,
+                TAINT_I_SIGNED,
+                0,
+                EdgeEnrichment {
+                    proc_path: Some(format!("/app/bg-{bg}")),
+                    sink_uri: Some(format!("tls://bg-{bg}:5432")),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Shared daemon PID 60 -> 3 immutable pools + 4 healthy sinks
+        for p in 0..3u32 {
+            ts += 10;
+            let out = ingest_connect(
+                &mut graph,
+                ts,
+                60,
+                60,
+                7000 + u64::from(p),
+                0,
+                0,
+                TAINT_I_SIGNED,
+                CausalEdgeFlags::SHARED_DAEMON.bits(),
+                EdgeEnrichment {
+                    proc_path: Some("/usr/sbin/envoy-multi".to_owned()),
+                    sink_uri: Some(format!("tcp://immutable-pool-{p}:5432")),
+                    is_shared_daemon: true,
+                    is_immutable_pool: true,
+                    is_protected_sink: true,
+                    matches_baseline: Some(true),
+                    ..Default::default()
+                },
+            );
+            hub = out.src_node;
+            sinks.push(out.dst_node);
+        }
+        for h in 0..4u32 {
+            ts += 10;
+            let out = ingest_connect(
+                &mut graph,
+                ts,
+                60,
+                60,
+                7100 + u64::from(h),
+                0,
+                0,
+                TAINT_I_SIGNED,
+                CausalEdgeFlags::SHARED_DAEMON.bits(),
+                EdgeEnrichment {
+                    proc_path: Some("/usr/sbin/envoy-multi".to_owned()),
+                    sink_uri: Some(format!("tls://healthy-db-{h}:5432")),
+                    is_shared_daemon: true,
+                    is_protected_sink: true,
+                    matches_baseline: Some(true),
+                    weight_override: Some(5.0 + f64::from(h)),
+                    ..Default::default()
+                },
+            );
+            sinks.push(out.dst_node);
+        }
+        let bad_epoch = 0xDEAD_0000_9999_0001_u64;
+        for c in 0..2u32 {
+            ts += 10;
+            let out = ingest_connect(
+                &mut graph,
+                ts,
+                60,
+                60,
+                0,
+                bad_epoch,
+                TAINT_C_IAM_CREDS,
+                TAINT_I_UNTRUSTED,
+                CausalEdgeFlags::SHARED_DAEMON.bits(),
+                EdgeEnrichment {
+                    proc_path: Some("/usr/sbin/envoy-multi".to_owned()),
+                    sink_uri: Some(format!("tls://evil-c2-{c}.invalid:443")),
+                    is_shared_daemon: true,
+                    is_protected_sink: true,
+                    matches_baseline: Some(false),
+                    ..Default::default()
+                },
+            );
+            sinks.push(out.dst_node);
+        }
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![hub],
+            protected_sinks: sinks,
+            now_ms: 10_000,
+            ..Default::default()
+        };
+
+        let mut ws = DinicWorkspace::new();
+        let plan_pruned = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("pruned");
+        let plan_full = planner
+            .plan_containment_full_graph_reference(&graph, &req)
+            .expect("full");
+
+        assert_eq!(plan_pruned.leaks_remaining, 0);
+        assert!(plan_pruned.split_isolation_triggered);
+        assert_eq!(plan_pruned.healthy_edges_cut, 0);
+        assert_eq!(plan_pruned.cut_edges.len(), 2);
+        assert_eq!(plan_pruned.cut_edges, plan_full.cut_edges);
+        assert_eq!(
+            plan_pruned.split_isolated_shared_daemons,
+            plan_full.split_isolated_shared_daemons
+        );
+        assert_eq!(
+            plan_pruned.split_isolated_shared_daemons[0]
+                .preserved_pool_edges
+                .len(),
+            7
+        );
+    }
+
+    #[test]
+    fn enterprise_scale_10k_node_30k_edge_airlock_mincut_invariants_and_latency() {
+        // Enterprise 10,000-node / 30,000-edge scale graph:
+        // - 20 shared multi-tenant daemons (PIDs 50..70) with 50 immutable ledger pools (`w = inf`)
+        // - 1,900 healthy microservices × 4 unique endpoints = 9,500 healthy nodes + 30,400 edges
+        // - 600-node multi-hop lateral compromise mesh (~1,800 tainted edges) reaching 10 direct
+        //   protected sinks AND attempting shared-daemon self-DoS contagion across 5 shared daemons
+        let mut graph = CausalGraph::default();
+        let mut ts = 1_000_000_u64;
+
+        let mut protected_sinks = Vec::with_capacity(60);
+        let mut shared_daemon_pids = Vec::with_capacity(20);
+
+        for d in 0..20_u32 {
+            let dpid = 50 + d;
+            shared_daemon_pids.push(dpid);
+            let pool_count = if d < 10 { 3_u32 } else { 2_u32 };
+            for k in 0..pool_count {
+                ts += 10;
+                let out = ingest_connect(
+                    &mut graph,
+                    ts,
+                    10 + u64::from(d),
+                    dpid,
+                    200_000 + u64::from(d * 10 + k),
+                    0,
+                    0,
+                    TAINT_I_SIGNED,
+                    CausalEdgeFlags::SHARED_DAEMON.bits(),
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/usr/sbin/shared-daemon-{d}")),
+                        sink_uri: Some(format!("tcp://immutable-ledger-{d}-{k}:5432")),
+                        is_shared_daemon: true,
+                        is_immutable_pool: true,
+                        is_protected_sink: true,
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+                protected_sinks.push(out.dst_node);
+            }
+        }
+
+        // 1,900 healthy microservices -> 9,500 healthy nodes & 30,400 healthy edges
+        for svc in 0..1_900_u32 {
+            let pid = 10_000 + svc;
+            for ep in 0..4_u32 {
+                ts += 10;
+                ingest_connect(
+                    &mut graph,
+                    ts,
+                    1_000 + u64::from(svc),
+                    pid,
+                    1_000_000 + u64::from(svc * 10 + ep),
+                    0x7000 + u64::from(svc),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/app/microsvc-{svc}")),
+                        sink_uri: Some(format!("tls://internal-ep-{svc}-{ep}:8443")),
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+            for hop in 1..=10_u32 {
+                ts += 10;
+                let peer = (svc + hop * 37) % 1_900;
+                ingest_connect(
+                    &mut graph,
+                    ts,
+                    1_000 + u64::from(svc),
+                    pid,
+                    1_000_000 + u64::from(peer * 10 + (hop % 4)),
+                    0x7000 + u64::from(svc),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/app/microsvc-{svc}")),
+                        sink_uri: Some(format!("tls://internal-ep-{peer}-{}:8443", hop % 4)),
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+            for slot in 0..2_u32 {
+                ts += 10;
+                let d_idx = (svc + slot) % 20;
+                let dpid = 50 + d_idx;
+                ingest_fork(
+                    &mut graph,
+                    ts,
+                    1_000 + u64::from(svc),
+                    pid,
+                    dpid,
+                    0x8000 + u64::from(svc),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        parent_proc_path: Some(format!("/app/microsvc-{svc}")),
+                        proc_path: Some(format!("/usr/sbin/shared-daemon-{d_idx}")),
+                        is_shared_daemon: true,
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        // Dense 600-node multi-hop lateral compromise mesh (6 layers × 100 nodes) rooted at PID 50_000
+        let bad_epoch = 0xDEAD_BEEF_0010_0001_u64;
+        let mut root_node = NodeId(0);
+        for slot in 0..100_u32 {
+            ts += 10;
+            let out = ingest_fork(
+                &mut graph,
+                ts,
+                9_999,
+                50_000,
+                50_001 + slot,
+                bad_epoch,
+                TAINT_C_PII,
+                TAINT_I_UNTRUSTED,
+                0,
+                EdgeEnrichment {
+                    parent_proc_path: Some("/app/patient-zero-agent".to_owned()),
+                    proc_path: Some(format!("/tmp/lateral-0-{slot}")),
+                    matches_baseline: Some(false),
+                    weight_override: Some(1.0 + f64::from(slot % 5)),
+                    ..Default::default()
+                },
+            );
+            root_node = out.src_node;
+        }
+        for layer in 0..5_u32 {
+            let base_u = 50_001 + layer * 100;
+            let base_v = 50_001 + (layer + 1) * 100;
+            for slot in 0..100_u32 {
+                for fan in 0..3_u32 {
+                    ts += 10;
+                    let dst_slot = (slot + fan * 13) % 100;
+                    ingest_fork(
+                        &mut graph,
+                        ts,
+                        9_999,
+                        base_u + slot,
+                        base_v + dst_slot,
+                        bad_epoch,
+                        TAINT_C_PII,
+                        TAINT_I_UNTRUSTED,
+                        0,
+                        EdgeEnrichment {
+                            parent_proc_path: Some(format!("/tmp/lateral-{layer}-{slot}")),
+                            proc_path: Some(format!("/tmp/lateral-{}-{dst_slot}", layer + 1)),
+                            matches_baseline: Some(false),
+                            weight_override: Some(2.0 + f64::from((slot + fan) % 7)),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        // Final layer reaches 10 direct protected sinks AND 5 shared daemons
+        let last_layer_base = 50_001 + 5 * 100;
+        for s_idx in 0..10_u32 {
+            ts += 10;
+            let out = ingest_connect(
+                &mut graph,
+                ts,
+                9_999,
+                last_layer_base + s_idx * 10,
+                0,
+                bad_epoch,
+                TAINT_C_IAM_CREDS,
+                TAINT_I_UNTRUSTED,
+                0,
+                EdgeEnrichment {
+                    proc_path: Some(format!("/tmp/lateral-5-{}", s_idx * 10)),
+                    sink_uri: Some(format!("tls://kms-vault-{s_idx}.internal:443")),
+                    is_protected_sink: true,
+                    matches_baseline: Some(false),
+                    weight_override: Some(4.0),
+                    ..Default::default()
+                },
+            );
+            protected_sinks.push(out.dst_node);
+        }
+        for d in 0..5_u32 {
+            ts += 10;
+            ingest_fork(
+                &mut graph,
+                ts,
+                9_999,
+                last_layer_base + d * 15 + 1,
+                50 + d,
+                bad_epoch,
+                TAINT_C_PII,
+                TAINT_I_UNTRUSTED,
+                0,
+                EdgeEnrichment {
+                    parent_proc_path: Some(format!("/tmp/lateral-5-{}", d * 15 + 1)),
+                    proc_path: Some(format!("/usr/sbin/shared-daemon-{d}")),
+                    is_shared_daemon: true,
+                    matches_baseline: Some(false),
+                    weight_override: Some(3.0),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let stats = graph.stats();
+        assert!(
+            stats.node_count >= 10_000,
+            "expected >= 10,000 nodes, got {}",
+            stats.node_count
+        );
+        assert!(
+            stats.edge_count >= 30_000,
+            "expected >= 30,000 edges, got {}",
+            stats.edge_count
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![root_node],
+            protected_sinks,
+            now_ms: 1_798_234_810_412,
+            ..Default::default()
+        };
+
+        let mut ws = DinicWorkspace::new();
+        // Warmup + measured solve on the same workspace
+        let plan_cold = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("10k cold plan");
+        let plan_warm = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("10k warm plan");
+
+        assert_eq!(plan_warm.leaks_remaining, 0);
+        assert!(plan_warm.collateral_ratio <= DEFAULT_MAX_COLLATERAL_RATIO + 1e-12);
+        assert!(
+            plan_warm.healthy_work_preserved_pct >= 99.9,
+            "expected >= 99.9% healthy retained, got {}",
+            plan_warm.healthy_work_preserved_pct
+        );
+        assert!(plan_warm.cut_edges.iter().all(|e| !e.is_immutable_pool));
+        assert!(plan_warm.split_isolation_triggered);
+        for dpid in &shared_daemon_pids {
+            assert!(
+                !plan_warm.soft_fenced_pids.contains(dpid),
+                "shared daemon PID {dpid} must never be soft-fenced"
+            );
+        }
+        assert!(
+            plan_warm.solve_time_us < DEFAULT_MINCUT_SLA_MS * 1_000,
+            "10k-node solve {}us exceeded 180ms SLA",
+            plan_warm.solve_time_us
+        );
+        assert_eq!(plan_cold.cut_edges, plan_warm.cut_edges);
+        assert_eq!(
+            plan_cold.split_isolated_shared_daemons,
+            plan_warm.split_isolated_shared_daemons
+        );
+        eprintln!(
+            "10k_scale: nodes={} edges={} cold_solve_us={} warm_solve_us={} cuts={} split_daemons={} healthy_retained_pct={:.3}",
+            stats.node_count,
+            stats.edge_count,
+            plan_cold.solve_time_us,
+            plan_warm.solve_time_us,
+            plan_warm.cut_edges.len(),
+            plan_warm.split_isolated_shared_daemons.len(),
+            plan_warm.healthy_work_preserved_pct,
+        );
     }
 }

@@ -97,7 +97,7 @@ static __noinline void bpfence_fsm_advance(struct task_taint_ctx *tctx,
 }
 
 /* Shared rule taint predicate check deduplicated across socket_connect & file_open */
-static __always_inline int
+static __noinline int
 bpfence_rule_taint_matches(const struct bpfence_rule_param *rule,
 			   const struct task_taint_ctx *tctx)
 {
@@ -121,7 +121,7 @@ static __always_inline __u64 bpfence_lazy_now(__u64 *now_ns)
 }
 
 /* Zero-ktime fast peek: returns 1 if any `.bee` shield may be active */
-static __always_inline int bpfence_bee_may_be_active(void)
+static __noinline int bpfence_bee_may_be_active(void)
 {
 	__u32 zero = 0;
 	struct bee_watchdog_ctrl *wd;
@@ -158,7 +158,7 @@ bpfence_lookup_rule(struct task_taint_ctx *tctx, __u64 cgroup_id, __u64 *now_ns)
 }
 
 /* Instant atomic (<10ms) watchdog gate: returns active shield count (0 = detached) */
-static __always_inline __u32 bpfence_bee_active_count(__u64 now_ns)
+static __noinline __u32 bpfence_bee_active_count(__u64 now_ns)
 {
 	__u32 zero = 0;
 	struct bee_watchdog_ctrl *wd;
@@ -289,6 +289,80 @@ static __noinline int bpfence_eval_bee_file(__u64 now_ns,
 	return 0;
 }
 
+/* Shared 4-argument __noinline exit emitter deduplicating parent lookup and
+ * ringbuf emission across all 5 enforcement exit blocks in bpfence_fsm. */
+static __noinline void bpfence_emit_block(const struct task_taint_ctx *tctx,
+					  __u64 obj_id,
+					  __u8  op_code,
+					  __u8  flags)
+{
+	__u64 parent_pid_tgid;
+
+	if (tctx && tctx->parent_pid_tgid) {
+		parent_pid_tgid = tctx->parent_pid_tgid;
+	} else {
+		struct task_struct *cur = bpf_get_current_task_btf();
+		parent_pid_tgid = bulkhead_get_parent_pid_tgid(cur);
+	}
+	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid, op_code, flags);
+}
+
+/* 4-argument __noinline IPv4/IPv6 dual-stack sockaddr parser & IMDS detector.
+ * Keeps `struct in6_addr` off `bpfence_socket_connect`'s stack frame and
+ * normalizes `::ffff:0:0/96` IPv4-mapped IPv6 to `AF_INET` seamlessly. */
+static __noinline int bpfence_parse_sockaddr(struct sockaddr *address,
+					     int addrlen,
+					     struct bulkhead_endpoint_key *ep,
+					     __u64 *out_obj_id)
+{
+	__u16 family;
+
+	if (addrlen < (int)sizeof(struct sockaddr))
+		return 0;
+
+	family = BPF_CORE_READ(address, sa_family);
+	ep->family = family;
+	if (family == AF_INET && addrlen >= (int)sizeof(struct sockaddr_in)) {
+		struct sockaddr_in *sin = (struct sockaddr_in *)address;
+		__u32 ipv4_be = BPF_CORE_READ(sin, sin_addr.s_addr);
+		__u16 port_be = BPF_CORE_READ(sin, sin_port);
+
+		ep->ipv4_be = ipv4_be;
+		ep->port_be = port_be;
+		*out_obj_id = ((__u64)AF_INET << 48) |
+			      ((__u64)port_be << 32) | (__u64)ipv4_be;
+		return (ipv4_be == bpf_htonl(BULKHEAD_IMDS_IPV4_HOST)) ? 1 : 0;
+	}
+	if (family == AF_INET6 && addrlen >= (int)sizeof(struct sockaddr_in6)) {
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)address;
+		struct in6_addr addr6 = {};
+		__u16 port_be = BPF_CORE_READ(sin6, sin6_port);
+		__u32 w0, w1, w2, w3;
+
+		ep->port_be = port_be;
+		BPF_CORE_READ_INTO(&addr6, sin6, sin6_addr);
+		w0 = addr6.in6_u.u6_addr32[0];
+		w1 = addr6.in6_u.u6_addr32[1];
+		w2 = addr6.in6_u.u6_addr32[2];
+		w3 = addr6.in6_u.u6_addr32[3];
+		if (bulkhead_ipv6_is_mapped_v4(w0, w1, w2)) {
+			/* Dual-stack IPv4-mapped IPv6 `::ffff:a.b.c.d`: normalize to
+			 * AF_INET so IMDS, denied_ipv4_be, `.bee` IPv4 rules, and
+			 * RT-1 immutable pools evaluate seamlessly without bypass. */
+			ep->family = AF_INET;
+			ep->ipv4_be = w3;
+			*out_obj_id = ((__u64)AF_INET << 48) |
+				      ((__u64)port_be << 32) | (__u64)w3;
+			return (w3 == bpf_htonl(BULKHEAD_IMDS_IPV4_HOST)) ? 1 : 0;
+		}
+		*out_obj_id = ((__u64)AF_INET6 << 48) |
+			      ((__u64)port_be << 32) |
+			      (__u64)bulkhead_ipv6_fold32(w0, w1, w2, w3);
+		return bulkhead_ipv6_is_ec2_imds(w0, w1, w2, w3);
+	}
+	return 0;
+}
+
 SEC("lsm/socket_connect")
 int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 	     struct sockaddr *address, int addrlen, int ret)
@@ -299,13 +373,9 @@ int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 	struct bulkhead_endpoint_key ep_key = {};
 	__u64 now_ns = 0ULL;
 	__u64 cgroup_id;
-	__u64 parent_pid_tgid;
 	__u64 obj_id = 0ULL;
-	__u16 family = 0;
-	__u32 ipv4_be = 0;
-	__u16 port_be = 0;
 	int bee_maybe;
-	int is_imds = 0;
+	int is_imds;
 	int should_deny = 0;
 	int bee_rc;
 	__u8 *is_immutable_pool;
@@ -324,33 +394,16 @@ int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 	if (!bee_maybe && !tctx && !rule)
 		return 0;
 
-	if (addrlen >= (int)sizeof(struct sockaddr))
-		family = BPF_CORE_READ(address, sa_family);
-
-	if (family == AF_INET && addrlen >= (int)sizeof(struct sockaddr_in)) {
-		struct sockaddr_in *sin = (struct sockaddr_in *)address;
-		ipv4_be = BPF_CORE_READ(sin, sin_addr.s_addr);
-		port_be = BPF_CORE_READ(sin, sin_port);
-		obj_id = ((__u64)family << 48) | ((__u64)port_be << 32) | (__u64)ipv4_be;
-		if (ipv4_be == bpf_htonl(BULKHEAD_IMDS_IPV4_HOST))
-			is_imds = 1;
-	} else if (family == AF_INET6 && addrlen >= (int)sizeof(struct sockaddr_in6)) {
-		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)address;
-		port_be = BPF_CORE_READ(sin6, sin6_port);
-		obj_id = ((__u64)family << 48) | ((__u64)port_be << 32);
-	}
+	is_imds = bpfence_parse_sockaddr(address, addrlen, &ep_key, &obj_id);
 
 	/* 1. Evaluate static-template `.bee` post-disclosure shield parameters */
 	if (bee_maybe) {
 		bee_rc = bpfence_eval_bee_connect(bpfence_lazy_now(&now_ns),
-						  family, ipv4_be, port_be, tctx);
+						  ep_key.family, ep_key.ipv4_be,
+						  ep_key.port_be, tctx);
 		if (bee_rc != 0) {
-			parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-						  ? tctx->parent_pid_tgid
-						  : bulkhead_get_parent_pid_tgid(cur);
-			bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-						BULKHEAD_OP_CONNECT,
-						BULKHEAD_EDGE_FLAG_SOFT_FENCED);
+			bpfence_emit_block(tctx, obj_id, BULKHEAD_OP_CONNECT,
+					   BULKHEAD_EDGE_FLAG_SOFT_FENCED);
 			return bee_rc;
 		}
 	}
@@ -378,9 +431,9 @@ int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 			should_deny = 1;
 		if ((rule->action_mask & BULKHEAD_FENCE_DENY_EGRESS) != 0U) {
 			int ip_m = (rule->denied_ipv4_be == 0U) ||
-				   (ipv4_be == rule->denied_ipv4_be);
+				   (ep_key.ipv4_be == rule->denied_ipv4_be);
 			int pt_m = (rule->denied_port_be == 0U) ||
-				   (port_be == rule->denied_port_be);
+				   (ep_key.port_be == rule->denied_port_be);
 			if (ip_m && pt_m)
 				should_deny = 1;
 		}
@@ -391,20 +444,13 @@ int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 
 	/* RT-1 Shared-Daemon Split-Isolation: NEVER sever immutable DB/ingress pools */
 	if ((tctx && tctx->shared_daemon) || (rule && rule->shared_daemon_guard)) {
-		ep_key.ipv4_be = ipv4_be;
-		ep_key.port_be = port_be;
-		ep_key.family = family;
 		is_immutable_pool = bpf_map_lookup_elem(&bulkhead_immutable_pools, &ep_key);
 		if (is_immutable_pool && *is_immutable_pool != 0U) {
 			bpfence_fsm_advance(tctx, BULKHEAD_FSM_SPLIT_ISOLATION,
 					    BULKHEAD_FENCE_STATE_SPLIT_ISOLATION);
-			parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-						  ? tctx->parent_pid_tgid
-						  : bulkhead_get_parent_pid_tgid(cur);
-			bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-						BULKHEAD_OP_CONNECT,
-						BULKHEAD_EDGE_FLAG_SHARED_DAEMON |
-							BULKHEAD_EDGE_FLAG_SOFT_FENCED);
+			bpfence_emit_block(tctx, obj_id, BULKHEAD_OP_CONNECT,
+					   BULKHEAD_EDGE_FLAG_SHARED_DAEMON |
+						   BULKHEAD_EDGE_FLAG_SOFT_FENCED);
 			return 0;
 		}
 	}
@@ -413,12 +459,8 @@ int BPF_PROG(bpfence_socket_connect, struct socket *sock,
 	if (tctx)
 		tctx->violation_count++;
 
-	parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-				  ? tctx->parent_pid_tgid
-				  : bulkhead_get_parent_pid_tgid(cur);
-	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-				BULKHEAD_OP_CONNECT,
-				BULKHEAD_EDGE_FLAG_SOFT_FENCED);
+	bpfence_emit_block(tctx, obj_id, BULKHEAD_OP_CONNECT,
+			   BULKHEAD_EDGE_FLAG_SOFT_FENCED);
 	return -EACCES;
 }
 
@@ -433,7 +475,6 @@ int BPF_PROG(bpfence_file_open, struct file *file, int ret)
 	__u64 now_ns = 0ULL;
 	__u64 cgroup_id;
 	__u64 obj_id;
-	__u64 parent_pid_tgid;
 	__u32 f_flags;
 	int bee_maybe;
 	int should_deny = 0;
@@ -463,12 +504,8 @@ int BPF_PROG(bpfence_file_open, struct file *file, int ret)
 	if (bee_maybe) {
 		bee_rc = bpfence_eval_bee_file(bpfence_lazy_now(&now_ns), obj_id, f_flags);
 		if (bee_rc != 0) {
-			parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-						  ? tctx->parent_pid_tgid
-						  : bulkhead_get_parent_pid_tgid(cur);
-			bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-						BULKHEAD_OP_OPEN,
-						BULKHEAD_EDGE_FLAG_SOFT_FENCED);
+			bpfence_emit_block(tctx, obj_id, BULKHEAD_OP_OPEN,
+					   BULKHEAD_EDGE_FLAG_SOFT_FENCED);
 			return bee_rc;
 		}
 	}
@@ -505,12 +542,8 @@ int BPF_PROG(bpfence_file_open, struct file *file, int ret)
 	if (tctx)
 		tctx->violation_count++;
 
-	parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-				  ? tctx->parent_pid_tgid
-				  : bulkhead_get_parent_pid_tgid(cur);
-	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-				BULKHEAD_OP_OPEN,
-				BULKHEAD_EDGE_FLAG_SOFT_FENCED);
+	bpfence_emit_block(tctx, obj_id, BULKHEAD_OP_OPEN,
+			   BULKHEAD_EDGE_FLAG_SOFT_FENCED);
 	return -EACCES;
 }
 

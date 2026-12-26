@@ -43,7 +43,7 @@ use bulkhead_sniffer::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -52,10 +52,15 @@ use crate::config::{
     LoadedBuildTrustBundle,
 };
 use crate::error::DaemonError;
+use crate::events::{
+    ContainmentEvent, ContainmentEventKind, ContainmentEventLog, ContainmentEventsResponse,
+    MAX_RETAINED_CONTAINMENT_EVENTS,
+};
 use crate::metrics::{
     bind_metrics_listener, run_metrics_accept_loop, spawn_metrics_server, DaemonMetricsSnapshot,
     MetricsServerHandle, MincutLatencyHistogram,
 };
+use crate::preflight::{EbpfMode, EbpfPreflightReport};
 use crate::scenarios::{build_default_kev_catalog, pack_pid_tgid};
 use crate::uds::{
     bind_unix_listener, map_protocol_err_to_ack_code, run_trigger_accept_loop,
@@ -127,11 +132,69 @@ pub struct ProcObservationSummary {
     pub lineage_attributed_pids: Vec<u32>,
 }
 
+/// Readiness status for an individual daemon subsystem in `GET /readyz?detail=1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubsystemReadiness {
+    /// Whether this subsystem is currently ready/healthy.
+    pub ready: bool,
+    /// Concise machine-readable subsystem state (e.g., `"ready"`, `"not_ready"`, `"nominal"`).
+    pub status: String,
+    /// Human-readable operational detail summary.
+    pub detail: String,
+}
+
+/// Per-subsystem readiness breakdown returned by [`BulkheadDaemon::readiness_detail`] and
+/// `GET /readyz?detail=1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessSubsystems {
+    /// Inbound `CAPLOCK` → `BULKHEAD` trigger Unix Domain Socket listener status.
+    pub trigger_uds: SubsystemReadiness,
+    /// Bounded `CausalGraph` arena capacity status.
+    pub causal_graph: SubsystemReadiness,
+    /// eBPF ringbuf 70% watermark backpressure status.
+    pub ringbuf_backpressure: SubsystemReadiness,
+    /// Host Linux kernel eBPF CO-RE / LSM pre-flight status & active mode.
+    pub ebpf_preflight: SubsystemReadiness,
+    /// Post-disclosure `.bee` shield authenticated-cohort watchdog health.
+    pub bee_watchdogs: SubsystemReadiness,
+    /// `BuildTrustBundle/v1` DSSE trust handoff status.
+    pub build_trust_bundle: SubsystemReadiness,
+}
+
+/// Detailed readiness response returned by [`BulkheadDaemon::readiness_detail`] and
+/// `GET /readyz?detail=1` (or `detail=true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessDetailResponse {
+    /// Overall readiness string (`"ready"` or `"not_ready"`).
+    pub status: String,
+    /// Boolean readiness indicator matching HTTP `200 OK` vs `503 Service Unavailable`.
+    pub ready: bool,
+    /// BULKHEAD semantic version.
+    pub version: String,
+    /// Operating mode (`observe` or `enforce`).
+    pub mode: DaemonMode,
+    /// Configured eBPF enforcement mode (`auto`, `strict`, or `userspace`).
+    pub ebpf_mode: EbpfMode,
+    /// Effective host eBPF readiness tier (e.g., `"FULL_EBPF_LSM_ENFORCE"`, `"USERSPACE_ONLY"`).
+    pub ebpf_effective_tier: String,
+    /// Elapsed daemon uptime in seconds.
+    pub uptime_seconds: u64,
+    /// Per-subsystem readiness breakdown.
+    pub subsystems: ReadinessSubsystems,
+}
+
 /// JSON-serializable operational status snapshot of [`BulkheadDaemon`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusSnapshot {
     /// Operating mode (`observe` or `enforce`).
     pub mode: DaemonMode,
+    /// Configured eBPF enforcement mode (`auto`, `strict`, or `userspace`).
+    #[serde(default)]
+    pub ebpf_mode: EbpfMode,
+    /// Effective host eBPF readiness tier (`FULL_EBPF_LSM_ENFORCE`, `OBSERVE_AND_USERSPACE_READY`,
+    /// `DEGRADED_LEGACY_FALLBACK`, or `USERSPACE_ONLY`).
+    #[serde(default)]
+    pub ebpf_effective_tier: String,
     /// Local node SPIFFE ID.
     pub node_spiffe_id: String,
     /// Node Ed25519 verifying public key hex (64 chars).
@@ -193,6 +256,7 @@ struct DaemonState {
     total_kill_signals_generated: u64,
     triggers_handled: u64,
     kill_signals_delivered: u64,
+    event_log: ContainmentEventLog,
 }
 
 impl DaemonState {
@@ -237,6 +301,8 @@ impl DaemonState {
 
 struct DaemonInner {
     config: DaemonConfig,
+    preflight: EbpfPreflightReport,
+    ebpf_effective_tier: String,
     state: Mutex<DaemonState>,
     started_at: Instant,
     trigger_sock_ready: AtomicBool,
@@ -254,6 +320,8 @@ impl std::fmt::Debug for BulkheadDaemon {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BulkheadDaemon")
             .field("mode", &self.inner.config.mode)
+            .field("ebpf_mode", &self.inner.config.ebpf_mode)
+            .field("ebpf_effective_tier", &self.inner.ebpf_effective_tier)
             .field("node_spiffe_id", &self.inner.config.node_spiffe_id)
             .field("trigger_sock", &self.inner.config.trigger_sock)
             .field("caplock_sock", &self.inner.config.caplock_sock)
@@ -262,10 +330,54 @@ impl std::fmt::Debug for BulkheadDaemon {
 }
 
 impl BulkheadDaemon {
-    /// Construct a new [`BulkheadDaemon`], loading any configured `BuildTrustBundle/v1` and
-    /// initializing all 6 core crates with bounded-memory guardrails.
+    /// Construct a new [`BulkheadDaemon`], evaluating Linux eBPF pre-flight prerequisites,
+    /// loading any configured `BuildTrustBundle/v1`, and initializing all 6 core crates with
+    /// bounded-memory guardrails.
     pub fn new(config: DaemonConfig) -> Result<Self, DaemonError> {
         config.validate()?;
+
+        let preflight = EbpfPreflightReport::probe_from_roots(&config.proc_root, &config.sys_root);
+        let ebpf_effective_tier = preflight.effective_tier_for_mode(config.ebpf_mode);
+        match config.ebpf_mode {
+            EbpfMode::Strict => {
+                if !preflight.is_full_ebpf_ready() {
+                    return Err(DaemonError::EbpfPreflightFailed {
+                        reasons: preflight.strict_failure_reasons(),
+                    });
+                }
+                info!(
+                    ebpf_mode = %config.ebpf_mode,
+                    ebpf_effective_tier = %ebpf_effective_tier,
+                    kernel = %preflight.kernel_release,
+                    "eBPF strict pre-flight satisfied"
+                );
+            }
+            EbpfMode::Auto => {
+                if preflight.is_full_ebpf_ready() {
+                    info!(
+                        ebpf_mode = %config.ebpf_mode,
+                        ebpf_effective_tier = %ebpf_effective_tier,
+                        kernel = %preflight.kernel_release,
+                        "eBPF auto pre-flight: full eBPF LSM enforcement ready"
+                    );
+                } else {
+                    warn!(
+                        ebpf_mode = %config.ebpf_mode,
+                        ebpf_effective_tier = %ebpf_effective_tier,
+                        kernel = %preflight.kernel_release,
+                        unmet_prereqs = preflight.strict_failure_reasons().len(),
+                        "eBPF auto pre-flight: falling back gracefully to userspace /proc + UDS"
+                    );
+                }
+            }
+            EbpfMode::Userspace => {
+                info!(
+                    ebpf_mode = %config.ebpf_mode,
+                    ebpf_effective_tier = %ebpf_effective_tier,
+                    "eBPF userspace-only mode configured"
+                );
+            }
+        }
 
         let mut graph = CausalGraph::new(GraphConfig {
             max_arena_bytes: config.arena_max_mb.saturating_mul(1024 * 1024),
@@ -341,11 +453,14 @@ impl BulkheadDaemon {
             total_kill_signals_generated: 0,
             triggers_handled: 0,
             kill_signals_delivered: 0,
+            event_log: ContainmentEventLog::new(),
         };
 
         Ok(Self {
             inner: Arc::new(DaemonInner {
                 config,
+                preflight,
+                ebpf_effective_tier,
                 state: Mutex::new(state),
                 started_at: Instant::now(),
                 trigger_sock_ready: AtomicBool::new(false),
@@ -353,6 +468,226 @@ impl BulkheadDaemon {
                 mincut_histogram: MincutLatencyHistogram::new(),
             }),
         })
+    }
+
+    /// Borrow the immutable host Linux eBPF CO-RE / LSM pre-flight report probed at startup.
+    #[must_use]
+    pub fn preflight_report(&self) -> &EbpfPreflightReport {
+        &self.inner.preflight
+    }
+
+    /// Return the effective eBPF operational tier for the daemon's configured [`EbpfMode`].
+    #[must_use]
+    pub fn ebpf_effective_tier(&self) -> &str {
+        &self.inner.ebpf_effective_tier
+    }
+
+    /// Subscribe to live bounded [`ContainmentEvent`] broadcasts.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ContainmentEvent> {
+        self.inner.state.lock().event_log.subscribe()
+    }
+
+    /// Retrieve recent containment events with `seq > since_seq` (clamped to `<= 256`).
+    #[must_use]
+    pub fn recent_events(&self, since_seq: u64, limit: usize) -> Vec<ContainmentEvent> {
+        self.inner.state.lock().event_log.recent(since_seq, limit)
+    }
+
+    /// Capture a consistent `GET /events` JSON envelope under a single state lock.
+    #[must_use]
+    pub fn events_response(&self, since_seq: u64, limit: usize) -> ContainmentEventsResponse {
+        let capped_limit = limit.min(MAX_RETAINED_CONTAINMENT_EVENTS);
+        let st = self.inner.state.lock();
+        let events = st.event_log.recent(since_seq, capped_limit);
+        ContainmentEventsResponse {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            total_recorded: st.event_log.total_recorded(),
+            retained: st.event_log.len(),
+            latest_seq: st.event_log.latest_seq(),
+            since_seq,
+            limit: capped_limit,
+            count: events.len(),
+            events,
+        }
+    }
+
+    /// Compute the per-subsystem readiness breakdown for `GET /readyz?detail=1`.
+    #[must_use]
+    pub fn readiness_detail(&self) -> ReadinessDetailResponse {
+        let shutting_down = self.inner.shutting_down.load(Ordering::Acquire);
+        let trigger_ready = self.inner.trigger_sock_ready.load(Ordering::Acquire);
+        let overall_ready = trigger_ready && !shutting_down;
+
+        let (
+            graph_stats,
+            bp_metrics,
+            watchdog_count,
+            active_shields,
+            any_watchdog_detached,
+            bundle_info,
+        ) = {
+            let st = self.inner.state.lock();
+            let mut active: u64 = 0;
+            let mut detached = false;
+            for wd in st.watchdogs.values() {
+                let h = wd.health_snapshot();
+                active = active.saturating_add(u64::from(h.active_shield_cnt));
+                if h.disabled {
+                    detached = true;
+                }
+            }
+            let bundle = st
+                .loaded_bundle
+                .as_ref()
+                .map(|b| (b.bundle_digest.clone(), b.signature_verified));
+            (
+                st.graph.stats(),
+                st.backpressure.metrics(),
+                st.watchdogs.len(),
+                active,
+                detached,
+                bundle,
+            )
+        };
+
+        let trigger_uds = SubsystemReadiness {
+            ready: overall_ready,
+            status: if shutting_down {
+                "shutting_down"
+            } else if trigger_ready {
+                "ready"
+            } else {
+                "not_ready"
+            }
+            .to_owned(),
+            detail: format!("socket={}", self.inner.config.trigger_sock.display()),
+        };
+
+        let max_arena_bytes = self.inner.config.arena_max_mb.saturating_mul(1024 * 1024);
+        let graph_within_budget = graph_stats.estimated_memory_bytes <= max_arena_bytes;
+        let causal_graph = SubsystemReadiness {
+            ready: graph_within_budget,
+            status: if graph_within_budget {
+                "ok"
+            } else {
+                "at_budget"
+            }
+            .to_owned(),
+            detail: format!(
+                "nodes={}, edges={}, arena_bytes={}/{}",
+                graph_stats.node_count,
+                graph_stats.edge_count,
+                graph_stats.estimated_memory_bytes,
+                max_arena_bytes
+            ),
+        };
+
+        let bp_throttling = bp_metrics.global_fill_pct >= bp_metrics.watermark_pct;
+        let ringbuf_backpressure = SubsystemReadiness {
+            ready: true,
+            status: if bp_throttling {
+                "throttling"
+            } else {
+                "nominal"
+            }
+            .to_owned(),
+            detail: format!(
+                "fill_pct={}%, watermark_pct={}%, throttled={}, pinned_bypassed={}",
+                bp_metrics.global_fill_pct,
+                bp_metrics.watermark_pct,
+                bp_metrics.total_throttled,
+                bp_metrics.total_pinned_accepted
+            ),
+        };
+
+        let (ebpf_ready, ebpf_status) = match self.inner.config.ebpf_mode {
+            EbpfMode::Strict => (
+                self.inner.preflight.is_full_ebpf_ready(),
+                if self.inner.preflight.is_full_ebpf_ready() {
+                    "full_ebpf"
+                } else {
+                    "failed"
+                },
+            ),
+            EbpfMode::Auto => (
+                true,
+                if self.inner.preflight.is_full_ebpf_ready() {
+                    "full_ebpf"
+                } else {
+                    "userspace_fallback"
+                },
+            ),
+            EbpfMode::Userspace => (true, "userspace_only"),
+        };
+        let ebpf_preflight = SubsystemReadiness {
+            ready: ebpf_ready,
+            status: ebpf_status.to_owned(),
+            detail: format!(
+                "mode={}, effective_tier={}, kernel={}, btf={}, bpf_lsm={}",
+                self.inner.config.ebpf_mode,
+                self.inner.ebpf_effective_tier,
+                self.inner.preflight.kernel_release,
+                self.inner.preflight.btf_vmlinux_present,
+                self.inner.preflight.bpf_lsm_enabled
+            ),
+        };
+
+        let bee_watchdogs = SubsystemReadiness {
+            ready: !any_watchdog_detached,
+            status: if watchdog_count == 0 {
+                "idle"
+            } else if any_watchdog_detached {
+                "detached"
+            } else {
+                "active"
+            }
+            .to_owned(),
+            detail: format!(
+                "registered={}, active_shields={}, any_detached={}",
+                watchdog_count, active_shields, any_watchdog_detached
+            ),
+        };
+
+        let build_trust_bundle = match bundle_info {
+            Some((digest, verified)) => SubsystemReadiness {
+                ready: true,
+                status: if verified {
+                    "verified"
+                } else {
+                    "loaded_unverified"
+                }
+                .to_owned(),
+                detail: format!("digest={digest}, verified={verified}"),
+            },
+            None => SubsystemReadiness {
+                ready: true,
+                status: "not_configured".to_owned(),
+                detail: "no BuildTrustBundle/v1 loaded (default baseline active)".to_owned(),
+            },
+        };
+
+        ReadinessDetailResponse {
+            status: if overall_ready {
+                "ready".to_owned()
+            } else {
+                "not_ready".to_owned()
+            },
+            ready: overall_ready,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            mode: self.inner.config.mode,
+            ebpf_mode: self.inner.config.ebpf_mode,
+            ebpf_effective_tier: self.inner.ebpf_effective_tier.clone(),
+            uptime_seconds: self.uptime_seconds(),
+            subsystems: ReadinessSubsystems {
+                trigger_uds,
+                causal_graph,
+                ringbuf_backpressure,
+                ebpf_preflight,
+                bee_watchdogs,
+                build_trust_bundle,
+            },
+        }
     }
 
     /// Return elapsed daemon uptime in seconds.
@@ -709,6 +1044,46 @@ impl BulkheadDaemon {
             }
             for alert in &outcome_alerts {
                 st.push_alert(alert.clone());
+                st.event_log.record(
+                    ContainmentEventKind::SnifferAlert,
+                    None,
+                    Some(alert.epoch_prefix_hex()),
+                    format!("{:?}: {}", alert.kind, alert.title),
+                    vec![alert.tgid()],
+                    None,
+                );
+            }
+            if let Some(ref plan) = plan_opt {
+                st.event_log.record(
+                    ContainmentEventKind::ContainmentPlan,
+                    Some(plan.causal_cut_id.clone()),
+                    plan.soft_fence.fenced_lineage_epochs.first().cloned(),
+                    format!(
+                        "airlock containment plan ({} cut edges, {} soft-fenced pids, {} split-isolated daemons)",
+                        plan.cut_edges.len(),
+                        plan.soft_fenced_pids.len(),
+                        plan.split_isolated_shared_daemons.len(),
+                    ),
+                    plan.soft_fenced_pids.clone(),
+                    Some(plan.leaks_remaining),
+                );
+            } else if matches!(
+                bp_decision,
+                BackpressureDecision::ThrottleAndAlertFlood { .. }
+            ) {
+                for ks in &generated_signals {
+                    st.event_log.record(
+                        ContainmentEventKind::KillSignalEmitted,
+                        Some(ks.causal_cut_id.clone()),
+                        Some(ks.epoch_prefix.clone()),
+                        format!(
+                            "backpressure flood KillSignalV1 ({:?}) for cgroup {}",
+                            ks.trigger_reason, edge.cgroup_id
+                        ),
+                        vec![edge.tgid()],
+                        None,
+                    );
+                }
             }
             for ks in &generated_signals {
                 st.push_kill_signal(ks.clone());
@@ -744,6 +1119,14 @@ impl BulkheadDaemon {
             let mut signals = Vec::new();
             for alert in &alerts {
                 st.push_alert(alert.clone());
+                st.event_log.record(
+                    ContainmentEventKind::SnifferAlert,
+                    None,
+                    Some(alert.epoch_prefix_hex()),
+                    format!("{:?}: {}", alert.kind, alert.title),
+                    vec![alert.tgid()],
+                    None,
+                );
                 if alert.severity >= OcsfSeverityId::Critical {
                     let cut_id = Uuid::now_v7().to_string();
                     if let Ok(ks) = alert.to_kill_signal(
@@ -899,6 +1282,20 @@ impl BulkheadDaemon {
                     for ks in &signals {
                         st.push_kill_signal(ks.clone());
                     }
+                    st.event_log.record(
+                        ContainmentEventKind::ContainmentTrigger,
+                        Some(plan.causal_cut_id.clone()),
+                        Some(trigger.epoch_prefix.clone()),
+                        format!(
+                            "handled ContainmentTriggerV1 ({:?}): {} cut edges, {} soft-fenced pids, {} kill signals",
+                            trigger.trigger_reason,
+                            plan.cut_edges.len(),
+                            plan.soft_fenced_pids.len(),
+                            signals.len(),
+                        ),
+                        plan.soft_fenced_pids.clone(),
+                        Some(plan.leaks_remaining),
+                    );
                     Ok((plan, signals))
                 }
                 Err(err) => Err(DaemonError::Mincut(err)),
@@ -954,6 +1351,17 @@ impl BulkheadDaemon {
         {
             let mut st = self.inner.state.lock();
             st.push_kill_signal(signal.clone());
+            st.event_log.record(
+                ContainmentEventKind::KillSignalEmitted,
+                Some(signal.causal_cut_id.clone()),
+                Some(signal.epoch_prefix.clone()),
+                format!(
+                    "emitted KillSignalV1 ({:?}) for target `{}`",
+                    signal.trigger_reason, signal.spiffe_id
+                ),
+                Vec::new(),
+                None,
+            );
         }
         let ack = send_kill_signal_uds(
             &self.inner.config.caplock_sock,
@@ -1318,12 +1726,31 @@ impl BulkheadDaemon {
         shield_id: &str,
         obs: &WatchdogObservation,
     ) -> Result<WatchdogVerdict, DaemonError> {
-        let st = self.inner.state.lock();
-        let wd = st
-            .watchdogs
-            .get(shield_id)
-            .ok_or_else(|| DaemonError::UnknownWatchdog(shield_id.to_owned()))?;
-        Ok(wd.record_observation(obs, &self.inner.config.node_signing_key)?)
+        let mut st = self.inner.state.lock();
+        let verdict = {
+            let wd = st
+                .watchdogs
+                .get(shield_id)
+                .ok_or_else(|| DaemonError::UnknownWatchdog(shield_id.to_owned()))?;
+            wd.record_observation(obs, &self.inner.config.node_signing_key)?
+        };
+        if let WatchdogVerdict::Detached(ref detach_event) = verdict {
+            st.event_log.record(
+                ContainmentEventKind::WatchdogDetached,
+                None,
+                None,
+                format!(
+                    "watchdog detached .bee shield `{}` ({}) due to {:?} in {}us",
+                    detach_event.shield_id,
+                    detach_event.cve_id,
+                    detach_event.reason,
+                    detach_event.detach_latency_us,
+                ),
+                Vec::new(),
+                None,
+            );
+        }
+        Ok(verdict)
     }
 
     /// Return a clone of all retained [`KillSignalV1`] messages (bounded ring up to [`MAX_RETAINED_KILL_SIGNALS`]).
@@ -1350,6 +1777,8 @@ impl BulkheadDaemon {
         let st = self.inner.state.lock();
         DaemonStatusSnapshot {
             mode: self.inner.config.mode,
+            ebpf_mode: self.inner.config.ebpf_mode,
+            ebpf_effective_tier: self.inner.ebpf_effective_tier.clone(),
             node_spiffe_id: self.inner.config.node_spiffe_id.clone(),
             node_pubkey_hex: self.inner.config.node_pubkey_hex(),
             trigger_sock: self.inner.config.trigger_sock.display().to_string(),

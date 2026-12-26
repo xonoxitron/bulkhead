@@ -3,23 +3,28 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use bulkhead_daemon::{
     build_27s_breakout_graph, build_default_kev_catalog, build_graph_from_replay_records,
     load_build_trust_bundle_file, load_replay_edges_file, load_signing_key_from_arg_or_file,
     load_verifying_key_from_arg_or_file, now_unix_ms, now_unix_secs, parse_optional_metrics_addr,
-    parse_session_key_hex, BulkheadDaemon, DaemonConfig, DaemonMode, ReplayEdgeRecord,
+    parse_session_key_hex, BulkheadDaemon, DaemonConfig, DaemonMode, EbpfMode, EbpfPreflightReport,
+    ReplayEdgeRecord,
 };
 use bulkhead_forensics::{
-    extract_and_verify_forensic_bundle, verify_forensic_bundle, verify_forensic_snapshot_dir,
+    diff_forensic_bundles, extract_and_verify_forensic_bundle, load_forensic_bundle_for_analysis,
+    reconstruct_forensic_timeline, verify_forensic_bundle, verify_forensic_snapshot_dir,
     ForensicBundleBuilder, PersistenceHunter, ProcInspector,
 };
 use bulkhead_graph::{EdgeEnrichment, ExpectedEdgeMatcher, SiemCompressor};
 use bulkhead_kev::{
+    build_host_baseline_from_shared, build_host_inventory_from_shared,
+    compute_drift_report_from_shared, load_host_baseline_file, save_host_baseline_file,
     AuthCohortWatchdog, BeeAdmissionVerifier, BeeEvaluationInput, BeeStaticPredicateRule,
-    BeeStaticTemplateSpec, ExploitSample, KevAdvisory, KevCatalog, KevReachabilityStatus,
-    RamKevProfiler, ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort, WatchdogConfig,
-    WatchdogObservation, WatchdogVerdict, BEE_TEMPLATE_VERSION_V1,
+    BeeStaticTemplateSpec, DriftSeverity, ElfCacheStats, ExploitSample, HostLibraryEntry,
+    KevAdvisory, KevCatalog, KevError, KevReachabilityStatus, RamKevDriftReport, RamKevProfiler,
+    ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort, WatchdogConfig, WatchdogObservation,
+    WatchdogVerdict, BEE_TEMPLATE_VERSION_V1,
 };
 use bulkhead_mincut::{
     discover_compromised_sources, simulate_shadow_auto, simulate_shadow_containment, AirlockConfig,
@@ -125,10 +130,15 @@ pub fn cmd_watch(opts: WatchOptions) -> Result<()> {
     let mut edges_replayed = 0usize;
     let mut alerts = Vec::new();
     let mut edge_preview_rows: Vec<(u32, String, String, String, bool)> = Vec::new();
-    let source_label;
+    let source_label = if let Some(ref replay_path) = opts.replay {
+        format!("replay:{}", replay_path.display())
+    } else if opts.live_proc {
+        "live:/proc".to_owned()
+    } else {
+        "live:/proc (default)".to_owned()
+    };
 
     if let Some(ref replay_path) = opts.replay {
-        source_label = format!("replay:{}", replay_path.display());
         let records = load_replay_edges_file(replay_path)?;
         edges_replayed = records.len();
         for rec in &records {
@@ -180,11 +190,6 @@ pub fn cmd_watch(opts: WatchOptions) -> Result<()> {
         }
     } else {
         // Default or explicit `--live-proc`: observe live Linux `/proc` processes.
-        source_label = if opts.live_proc {
-            "live:/proc".to_owned()
-        } else {
-            "live:/proc (default)".to_owned()
-        };
         let inspector = ProcInspector::live();
         let pids = inspector.list_pids().unwrap_or_default();
         let now_ns = now_unix_ms().saturating_mul(1_000_000);
@@ -458,6 +463,9 @@ pub struct RamKevOptions {
     pub catalog: Option<PathBuf>,
     pub proc_root: PathBuf,
     pub sysroot: Option<PathBuf>,
+    pub cache_file: Option<PathBuf>,
+    pub save_baseline: Option<PathBuf>,
+    pub diff: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -468,6 +476,11 @@ struct RamKevCliOutput {
     scanned_pids: Vec<u32>,
     mapped_elf_preview: Vec<MappedElfPreview>,
     report: bulkhead_kev::RamKevReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_stats: Option<ElfCacheStats>,
+    host_inventory: Vec<HostLibraryEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drift_report: Option<RamKevDriftReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -485,6 +498,22 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
         profiler = profiler.with_sysroot(sr);
     }
 
+    if let Some(ref cache_path) = opts.cache_file {
+        match profiler.load_cache_file(cache_path) {
+            Ok(_loaded) => {}
+            Err(KevError::CacheCorrupt { path, reason }) => {
+                eprintln!(
+                    "warning: ignoring corrupt RAM-KEV cache `{path}` ({reason}); falling back to cold scan"
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed loading RAM-KEV cache `{}`", cache_path.display())
+                });
+            }
+        }
+    }
+
     let (scope, snapshots) = if opts.all {
         (
             "all-readable-pids".to_owned(),
@@ -499,6 +528,12 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
         let _ = opts.self_proc;
         ("self".to_owned(), vec![profiler.inspect_self_shared()?])
     };
+
+    if let Some(ref cache_path) = opts.cache_file {
+        profiler
+            .save_cache_file(cache_path)
+            .with_context(|| format!("failed saving RAM-KEV cache `{}`", cache_path.display()))?;
+    }
 
     let mut catalog = match opts.catalog {
         Some(ref path) => load_kev_catalog_file(path)?,
@@ -525,6 +560,31 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
 
     let report = profiler.evaluate_reachability_shared(&snapshots, &catalog, handoff);
     let scanned_pids: Vec<u32> = snapshots.iter().map(|s| s.pid).collect();
+    let cache_stats = profiler.cache_stats();
+    let host_inventory = build_host_inventory_from_shared(&snapshots);
+
+    if let Some(ref baseline_out) = opts.save_baseline {
+        let baseline = build_host_baseline_from_shared(&scope, &snapshots, now_unix_secs());
+        save_host_baseline_file(&baseline, baseline_out).with_context(|| {
+            format!(
+                "failed saving host library baseline `{}`",
+                baseline_out.display()
+            )
+        })?;
+    }
+
+    let drift_report = match opts.diff {
+        Some(ref baseline_path) => {
+            let baseline = load_host_baseline_file(baseline_path).with_context(|| {
+                format!(
+                    "failed loading host library baseline `{}`",
+                    baseline_path.display()
+                )
+            })?;
+            Some(compute_drift_report_from_shared(&baseline, &snapshots))
+        }
+        None => None,
+    };
 
     let mut preview = Vec::new();
     let mut seen_paths = std::collections::BTreeSet::new();
@@ -548,6 +608,9 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
         scanned_pids,
         mapped_elf_preview: preview,
         report,
+        cache_stats: Some(cache_stats),
+        host_inventory,
+        drift_report,
     };
 
     if opts.json {
@@ -561,10 +624,25 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
     print_kv(
         "Processes & Mapped ELFs",
         &format!(
-            "{} process(es) · {} executable ELF object(s) parsed via goblin",
-            output.report.processes_scanned, output.report.mapped_elf_objects
+            "{} process(es) · {} executable ELF object(s) ({} distinct in inventory)",
+            output.report.processes_scanned,
+            output.report.mapped_elf_objects,
+            output.host_inventory.len()
         ),
     );
+    if let Some(ref cs) = output.cache_stats {
+        print_kv(
+            "Selective ELF I/O & Cache",
+            &format!(
+                "{} hits · {} misses · {:.2} MiB read · {:.2} MiB skipped selectively · {:.2} MiB saved by cache",
+                cs.hits,
+                cs.misses,
+                (cs.bytes_read as f64) / (1024.0 * 1024.0),
+                (cs.selective_bytes_skipped as f64) / (1024.0 * 1024.0),
+                (cs.bytes_saved_by_cache as f64) / (1024.0 * 1024.0)
+            ),
+        );
+    }
     print_kv_ok(
         "Static CVE Noise Cut",
         &format!(
@@ -664,6 +742,29 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
         for u in &output.report.untrusted_elf_findings {
             println!("  {} {}", badge_alert("UNTRUSTED"), u.detail);
         }
+    }
+
+    if let Some(ref drift) = output.drift_report {
+        print_section("DRIFT", "Host Mapped-ELF Inventory Drift vs Baseline");
+        let sev_badge = match drift.severity {
+            DriftSeverity::None => badge_ok("NONE"),
+            DriftSeverity::Low => badge_amber("LOW"),
+            DriftSeverity::High => badge_alert("HIGH"),
+            DriftSeverity::Critical => badge_alert("CRITICAL"),
+        };
+        print_kv("Drift Severity", &sev_badge);
+        print_kv(
+            "Changes",
+            &format!(
+                "+{} injected · -{} removed · {} build-id · {} DT_NEEDED · {} deleted-exec · {} memfd-exec",
+                drift.newly_injected_elfs.len(),
+                drift.removed_elfs.len(),
+                drift.build_id_changes.len(),
+                drift.dt_needed_changes.len(),
+                drift.deleted_on_disk_mappings.len(),
+                drift.memfd_executions.len()
+            ),
+        );
     }
 
     Ok(())
@@ -1175,6 +1276,88 @@ pub fn cmd_forensics_verify(opts: ForensicsVerifyOptions) -> Result<()> {
 }
 
 // =============================================================================
+// 4B. `bulkhead forensics timeline` & `bulkhead forensics diff`
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ForensicsTimelineOptions {
+    pub bundle: PathBuf,
+    pub pubkey: Option<String>,
+    pub format: String,
+    pub json: bool,
+}
+
+pub fn cmd_forensics_timeline(opts: ForensicsTimelineOptions) -> Result<()> {
+    let fmt_norm = opts.format.trim().to_ascii_lowercase();
+    if !matches!(fmt_norm.as_str(), "text" | "mermaid" | "json") {
+        bail!(
+            "unsupported --format `{}` (expected `text`, `mermaid`, or `json`)",
+            opts.format
+        );
+    }
+    let effective_fmt = if opts.json { "json" } else { fmt_norm.as_str() };
+
+    let vk = match opts.pubkey {
+        Some(ref pk) => Some(load_verifying_key_from_arg_or_file(pk, "pubkey")?),
+        None => None,
+    };
+
+    let loaded = load_forensic_bundle_for_analysis(&opts.bundle, vk.as_ref())
+        .with_context(|| format!("failed loading forensic bundle `{}`", opts.bundle.display()))?;
+    let timeline = reconstruct_forensic_timeline(&loaded);
+
+    match effective_fmt {
+        "json" => println!("{}", timeline.render_json()?),
+        "mermaid" => print!("{}", timeline.render_mermaid()),
+        _ => print!("{}", timeline.render_text()),
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ForensicsDiffOptions {
+    pub bundle_a: PathBuf,
+    pub bundle_b: PathBuf,
+    pub pubkey: Option<String>,
+    pub pubkey_b: Option<String>,
+    pub json: bool,
+}
+
+pub fn cmd_forensics_diff(opts: ForensicsDiffOptions) -> Result<()> {
+    let vk_a = match opts.pubkey {
+        Some(ref pk) => Some(load_verifying_key_from_arg_or_file(pk, "pubkey")?),
+        None => None,
+    };
+    let vk_b = match opts.pubkey_b {
+        Some(ref pk) => Some(load_verifying_key_from_arg_or_file(pk, "pubkey_b")?),
+        None => vk_a,
+    };
+
+    let loaded_a =
+        load_forensic_bundle_for_analysis(&opts.bundle_a, vk_a.as_ref()).with_context(|| {
+            format!(
+                "failed loading baseline forensic bundle `{}`",
+                opts.bundle_a.display()
+            )
+        })?;
+    let loaded_b =
+        load_forensic_bundle_for_analysis(&opts.bundle_b, vk_b.as_ref()).with_context(|| {
+            format!(
+                "failed loading target forensic bundle `{}`",
+                opts.bundle_b.display()
+            )
+        })?;
+
+    let diff = diff_forensic_bundles(&loaded_a, &loaded_b);
+    if opts.json {
+        println!("{}", diff.render_json()?);
+    } else {
+        print!("{}", diff.render_text());
+    }
+    Ok(())
+}
+
+// =============================================================================
 // 5. `bulkhead shield verify` & `bulkhead shield shadow-test`
 // =============================================================================
 
@@ -1570,14 +1753,18 @@ pub struct ServeOptions {
     pub mode: String,
     pub max_collateral: f64,
     pub proc_root: PathBuf,
+    pub sys_root: PathBuf,
+    pub ebpf_mode: String,
     pub observed_edges_out: Option<PathBuf>,
     pub metrics_addr: Option<String>,
     pub json: bool,
 }
 
 pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
+    let ebpf_mode = opts.ebpf_mode.parse::<EbpfMode>()?;
     let mut cfg = DaemonConfig {
         mode: opts.mode.parse::<DaemonMode>()?,
+        ebpf_mode,
         node_spiffe_id: opts.node_spiffe_id,
         trigger_sock: resolve_socket_path(
             opts.trigger_sock.as_deref(),
@@ -1592,6 +1779,7 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
         bundle_path: opts.bundle,
         max_collateral_ratio: opts.max_collateral,
         proc_root: opts.proc_root,
+        sys_root: opts.sys_root,
         ..DaemonConfig::default()
     };
 
@@ -1623,6 +1811,10 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
         print_masthead("BULKHEAD LIVE CONTAINMENT DAEMON · UDS CONTROL PLANE SERVER");
         print_section("SERVING", "Live Async Tokio UDS Server Active");
         print_kv_ok("Mode", &status.mode.to_string());
+        print_kv_cyan(
+            "eBPF Mode / Tier",
+            &format!("{} ({})", status.ebpf_mode, status.ebpf_effective_tier),
+        );
         print_kv_cyan("Trigger UDS (Inbound)", &status.trigger_sock);
         print_kv_cyan("CAPLOCK UDS (Outbound)", &status.caplock_sock);
         print_kv_cyan("Node SPIFFE ID", &status.node_spiffe_id);
@@ -1682,263 +1874,11 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
 }
 
 // =============================================================================
-// 7. `bulkhead doctor`
+// 7. `bulkhead doctor` (shares `bulkhead_daemon::EbpfPreflightReport`)
 // =============================================================================
 
-/// Linux `CAP_SYS_PTRACE` capability bit (19).
-const CAP_SYS_PTRACE_BIT: u32 = 19;
-/// Linux `CAP_SYS_ADMIN` capability bit (21).
-const CAP_SYS_ADMIN_BIT: u32 = 21;
-/// Linux `CAP_PERFMON` capability bit (38).
-const CAP_PERFMON_BIT: u32 = 38;
-/// Linux `CAP_BPF` capability bit (39).
-const CAP_BPF_BIT: u32 = 39;
-
 /// Structured host Linux kernel, BTF CO-RE, BPF LSM, bpffs, and capability diagnostics.
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorDiagnostics {
-    pub version: String,
-    pub protocol_version: String,
-    pub arena_max_mb: usize,
-    pub ringbuf_backpressure_pct: u8,
-    pub kernel_release: String,
-    pub kernel_major: Option<u32>,
-    pub kernel_minor: Option<u32>,
-    pub kernel_patch: Option<u32>,
-    pub kernel_version_ok: bool,
-    pub kernel_ringbuf_ok: bool,
-    pub kernel_task_storage_ok: bool,
-    pub btf_vmlinux_present: bool,
-    pub bpf_lsm_enabled: bool,
-    pub active_lsm_list: Vec<String>,
-    pub bpffs_mounted: bool,
-    pub bpffs_writable: bool,
-    pub cgroup_v2_mounted: bool,
-    pub proc_self_readable: bool,
-    pub cap_eff_hex: String,
-    pub has_cap_bpf: bool,
-    pub has_cap_perfmon: bool,
-    pub has_cap_sys_ptrace: bool,
-    pub has_cap_sys_admin: bool,
-    pub unprivileged_bpf_disabled: Option<u8>,
-    pub readiness_tier: String,
-    pub recommendations: Vec<String>,
-}
-
-/// Parse leading `major.minor[.patch]` integers from `/proc/sys/kernel/osrelease`
-/// (e.g., `"6.8.0-155-generic"` -> `(Some(6), Some(8), Some(0))`).
-fn parse_kernel_semver(release: &str) -> (Option<u32>, Option<u32>, Option<u32>) {
-    let core = release
-        .trim()
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .next()
-        .unwrap_or("");
-    let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let patch = parts.next().and_then(|s| s.parse::<u32>().ok());
-    (major, minor, patch)
-}
-
-fn kernel_at_least(major: Option<u32>, minor: Option<u32>, req_maj: u32, req_min: u32) -> bool {
-    match (major, minor) {
-        (Some(maj), Some(min)) => (maj, min) >= (req_maj, req_min),
-        _ => false,
-    }
-}
-
-/// Inspect `<proc_root>/self/mounts` for a mounted `bpf` filesystem at `/sys/fs/bpf`
-/// (or `<sys_root>/fs/bpf`) without performing any filesystem writes.
-fn inspect_bpffs_mount(proc_root: &Path, sys_root: &Path) -> (bool, bool) {
-    let mounts_path = proc_root.join("self/mounts");
-    let Ok(raw) = fs::read_to_string(&mounts_path) else {
-        return (false, false);
-    };
-    let custom_bpffs = sys_root.join("fs/bpf");
-    let custom_bpffs_str = custom_bpffs.to_string_lossy();
-
-    for line in raw.lines() {
-        let mut fields = line.split_whitespace();
-        let _source = fields.next();
-        let Some(target) = fields.next() else {
-            continue;
-        };
-        let Some(fstype) = fields.next() else {
-            continue;
-        };
-        let opts = fields.next().unwrap_or("");
-        if fstype == "bpf" && (target == "/sys/fs/bpf" || target == custom_bpffs_str.as_ref()) {
-            let writable = opts.split(',').any(|opt| opt == "rw");
-            return (true, writable);
-        }
-    }
-    (false, false)
-}
-
-/// Parse `CapEff:` hexadecimal bitmask from `<proc_root>/self/status`.
-fn parse_cap_eff(proc_root: &Path) -> (String, u64) {
-    let status_path = proc_root.join("self/status");
-    let Ok(raw) = fs::read_to_string(&status_path) else {
-        return ("0000000000000000".to_owned(), 0);
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("CapEff:") {
-            let trimmed = rest.trim();
-            if let Ok(bits) = u64::from_str_radix(trimmed, 16) {
-                return (format!("{bits:016x}"), bits);
-            }
-        }
-    }
-    ("0000000000000000".to_owned(), 0)
-}
-
-impl DoctorDiagnostics {
-    /// Probe Linux kernel eBPF CO-RE, LSM, bpffs, cgroup v2, and process capability readiness
-    /// from explicit `proc_root` and `sys_root` paths (100% read-only & non-root safe).
-    #[must_use]
-    pub fn probe_from_roots(proc_root: &Path, sys_root: &Path) -> Self {
-        let kernel_release = fs::read_to_string(proc_root.join("sys/kernel/osrelease"))
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_else(|_| "unknown".to_owned());
-        let (kernel_major, kernel_minor, kernel_patch) = parse_kernel_semver(&kernel_release);
-        let kernel_version_ok = kernel_at_least(kernel_major, kernel_minor, 5, 7);
-        let kernel_ringbuf_ok = kernel_at_least(kernel_major, kernel_minor, 5, 8);
-        let kernel_task_storage_ok = kernel_at_least(kernel_major, kernel_minor, 5, 11);
-
-        let btf_vmlinux_present = sys_root.join("kernel/btf/vmlinux").exists();
-        let active_lsm_list: Vec<String> = fs::read_to_string(sys_root.join("kernel/security/lsm"))
-            .map(|s| {
-                s.split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let bpf_lsm_enabled = active_lsm_list.iter().any(|item| item == "bpf");
-
-        let (bpffs_mounted, bpffs_writable) = inspect_bpffs_mount(proc_root, sys_root);
-        let cgroup_v2_mounted = sys_root.join("fs/cgroup/cgroup.controllers").exists();
-        let proc_self_readable = proc_root.join("self/maps").exists();
-
-        let (cap_eff_hex, cap_eff_bits) = parse_cap_eff(proc_root);
-        let has_cap_sys_admin = (cap_eff_bits & (1u64 << CAP_SYS_ADMIN_BIT)) != 0;
-        let has_cap_bpf = ((cap_eff_bits & (1u64 << CAP_BPF_BIT)) != 0) || has_cap_sys_admin;
-        let has_cap_perfmon =
-            ((cap_eff_bits & (1u64 << CAP_PERFMON_BIT)) != 0) || has_cap_sys_admin;
-        let has_cap_sys_ptrace = (cap_eff_bits & (1u64 << CAP_SYS_PTRACE_BIT)) != 0;
-
-        let unprivileged_bpf_disabled =
-            fs::read_to_string(proc_root.join("sys/kernel/unprivileged_bpf_disabled"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u8>().ok());
-
-        let mut recommendations = Vec::new();
-        if !kernel_version_ok {
-            recommendations.push(format!(
-                "Upgrade Linux kernel to >= 5.11 (detected `{kernel_release}`) for BPF LSM, BPF_MAP_TYPE_RINGBUF (>=5.8), and BPF_MAP_TYPE_TASK_STORAGE (>=5.11)."
-            ));
-        } else if !kernel_task_storage_ok {
-            recommendations.push(format!(
-                "Upgrade Linux kernel to >= 5.11 (detected `{kernel_release}`) to enable BPF_MAP_TYPE_TASK_STORAGE per-task taint maps."
-            ));
-        }
-        if !btf_vmlinux_present {
-            recommendations.push(
-                "Enable CONFIG_DEBUG_INFO_BTF=y so /sys/kernel/btf/vmlinux is present for portable eBPF CO-RE."
-                    .to_owned(),
-            );
-        }
-        if !bpf_lsm_enabled {
-            let suggested_lsm = if active_lsm_list.is_empty() {
-                "lockdown,capability,landlock,yama,apparmor,bpf".to_owned()
-            } else {
-                format!("{},bpf", active_lsm_list.join(","))
-            };
-            recommendations.push(format!(
-                "Add `bpf` to kernel boot parameter `lsm={suggested_lsm}` (requires CONFIG_BPF_LSM=y) to enable active eBPF LSM enforcement."
-            ));
-        }
-        if !bpffs_mounted {
-            recommendations.push(
-                "Mount bpffs at /sys/fs/bpf (`mount -t bpf bpffs /sys/fs/bpf`) for pinned BULKHEAD maps and links."
-                    .to_owned(),
-            );
-        } else if !bpffs_writable {
-            recommendations.push(
-                "Remount /sys/fs/bpf read-write (`rw`) so bulkheadd can pin eBPF ringbuf and policy maps."
-                    .to_owned(),
-            );
-        }
-        if !cgroup_v2_mounted {
-            recommendations.push(
-                "Enable cgroup v2 unified hierarchy (`systemd.unified_cgroup_hierarchy=1`) for per-cgroup 70% ringbuf backpressure."
-                    .to_owned(),
-            );
-        }
-        if !has_cap_bpf || !has_cap_perfmon {
-            recommendations.push(
-                "Grant least-privilege Linux capabilities `CAP_BPF`, `CAP_PERFMON`, and `CAP_SYS_PTRACE` to bulkheadd (matching deploy/helm/bulkhead/values.yaml; never `--privileged`)."
-                    .to_owned(),
-            );
-        }
-
-        let readiness_tier = if kernel_task_storage_ok
-            && btf_vmlinux_present
-            && bpf_lsm_enabled
-            && bpffs_mounted
-            && bpffs_writable
-            && cgroup_v2_mounted
-            && has_cap_bpf
-            && has_cap_perfmon
-        {
-            "FULL_EBPF_LSM_ENFORCE"
-        } else if kernel_version_ok
-            && proc_self_readable
-            && (btf_vmlinux_present || cgroup_v2_mounted)
-        {
-            "OBSERVE_AND_USERSPACE_READY"
-        } else {
-            "DEGRADED_LEGACY_FALLBACK"
-        }
-        .to_owned();
-
-        Self {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            protocol_version: bulkhead_protocol::PROTOCOL_VERSION.to_owned(),
-            arena_max_mb: bulkhead_graph::DEFAULT_ARENA_MAX_MB,
-            ringbuf_backpressure_pct: bulkhead_graph::DEFAULT_RINGBUF_BACKPRESSURE_PCT,
-            kernel_release,
-            kernel_major,
-            kernel_minor,
-            kernel_patch,
-            kernel_version_ok,
-            kernel_ringbuf_ok,
-            kernel_task_storage_ok,
-            btf_vmlinux_present,
-            bpf_lsm_enabled,
-            active_lsm_list,
-            bpffs_mounted,
-            bpffs_writable,
-            cgroup_v2_mounted,
-            proc_self_readable,
-            cap_eff_hex,
-            has_cap_bpf,
-            has_cap_perfmon,
-            has_cap_sys_ptrace,
-            has_cap_sys_admin,
-            unprivileged_bpf_disabled,
-            readiness_tier,
-            recommendations,
-        }
-    }
-
-    /// Probe the live host `/proc` and `/sys` filesystems (100% read-only & non-root safe).
-    #[must_use]
-    pub fn probe_live() -> Self {
-        Self::probe_from_roots(Path::new("/proc"), Path::new("/sys"))
-    }
-}
+pub type DoctorDiagnostics = EbpfPreflightReport;
 
 pub fn cmd_doctor(json_mode: bool) -> Result<()> {
     let out = DoctorDiagnostics::probe_live();

@@ -8,8 +8,10 @@
 //!    suspending outbound connections on compromised non-shared PIDs and lineage epochs (plus
 //!    a [`UdsAck`] acknowledging an incoming [`ContainmentTriggerV1`]) without severing
 //!    multi-tenant shared daemons.
-//! 2. **Stage 2 (`<180 ms` Collateral-Capped Surgical Min-Cut):** Computes the minimum cut
-//!    separating compromised sources from protected sinks while enforcing the hard collateral
+//! 2. **Stage 2 (`<180 ms` Collateral-Capped Surgical Min-Cut):** Extracts the exact
+//!    forward-backward induced active subgraph between compromised sources and protected sinks
+//!    (preserving vertex-split semantics when $S_0 \cap T_0 \neq \emptyset$), builds the flat CSR
+//!    directly into [`DinicWorkspace`], and computes the minimum cut enforcing the hard collateral
 //!    blast cap (`max_collateral_ratio`, default `0.05` = `<=5%` of healthy graph edges) and
 //!    protecting `is_immutable_pool` ($w = \infty$) edges. Whenever an attacker tries to
 //!    weaponize containment into self-DoS by tainting a shared Nginx/Envoy/DB pool, Airlock
@@ -31,9 +33,157 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::dinic::{DinicNetwork, DinicWorkspace};
+#[cfg(test)]
+use crate::dinic::DinicNetwork;
+use crate::dinic::DinicWorkspace;
 use crate::error::MincutError;
 use crate::{DEFAULT_MAX_COLLATERAL_RATIO, DEFAULT_MINCUT_SLA_MS, DEFAULT_SOFT_FENCE_SLA_MS};
+
+/// Upper bound on dense direct-indexed `NodeId` slots in [`NodeStampSet`] / [`NodeStampMap`].
+/// Larger IDs fall back transparently to a hash container so memory stays strictly bounded.
+const MAX_DENSE_NODE_ID: usize = 262_144;
+
+/// Generation-stamped O(1)-reset node membership set with safe sparse overflow.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeStampSet {
+    epoch: u32,
+    stamps: Vec<u32>,
+    overflow: FxHashSet<NodeId>,
+}
+
+impl NodeStampSet {
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        if self.epoch == u32::MAX {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, id: NodeId) -> bool {
+        let idx = id.0 as usize;
+        if idx < MAX_DENSE_NODE_ID {
+            if idx >= self.stamps.len() {
+                self.stamps.resize(idx + 1, 0);
+            }
+            if self.stamps[idx] == self.epoch {
+                false
+            } else {
+                self.stamps[idx] = self.epoch;
+                true
+            }
+        } else {
+            self.overflow.insert(id)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: NodeId) -> bool {
+        let idx = id.0 as usize;
+        if idx < MAX_DENSE_NODE_ID {
+            self.stamps.get(idx).copied().unwrap_or(0) == self.epoch
+        } else {
+            self.overflow.contains(&id)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_epoch(&mut self, epoch: u32) {
+        self.epoch = epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test_epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+/// Generation-stamped O(1)-reset `NodeId -> usize` map with safe sparse overflow.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeStampMap {
+    epoch: u32,
+    entries: Vec<(u32, usize)>,
+    overflow: FxHashMap<NodeId, usize>,
+}
+
+impl NodeStampMap {
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        if self.epoch == u32::MAX {
+            self.entries.fill((0, 0));
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, id: NodeId, value: usize) {
+        let idx = id.0 as usize;
+        if idx < MAX_DENSE_NODE_ID {
+            if idx >= self.entries.len() {
+                self.entries.resize(idx + 1, (0, 0));
+            }
+            self.entries[idx] = (self.epoch, value);
+        } else {
+            self.overflow.insert(id, value);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: NodeId) -> Option<usize> {
+        let idx = id.0 as usize;
+        if idx < MAX_DENSE_NODE_ID {
+            self.entries
+                .get(idx)
+                .and_then(|&(stamp, val)| (stamp == self.epoch).then_some(val))
+        } else {
+            self.overflow.get(&id).copied()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_epoch(&mut self, epoch: u32) {
+        self.epoch = epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test_epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+/// Reusable zero-allocation scratch buffers embedded inside [`DinicWorkspace`] for
+/// [`AirlockPlanner::plan_containment_with_workspace`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlannerScratch {
+    pub(crate) soft_fence_visited: NodeStampSet,
+    pub(crate) sink_set: NodeStampSet,
+    pub(crate) overlap_set: NodeStampSet,
+    pub(crate) fwd_out: NodeStampSet,
+    pub(crate) fwd_in: NodeStampSet,
+    pub(crate) bwd_in: NodeStampSet,
+    pub(crate) verify_visited: NodeStampSet,
+    pub(crate) bfs_queue: Vec<NodeId>,
+    pub(crate) active_edge_ids: Vec<EdgeId>,
+    pub(crate) active_nodes: Vec<NodeId>,
+    pub(crate) node_to_idx: NodeStampMap,
+    pub(crate) overlap_out_idx: NodeStampMap,
+    pub(crate) edge_id_to_net_idx: FxHashMap<EdgeId, u32>,
+    pub(crate) disabled_net_indices: Vec<u32>,
+    pub(crate) cut_tags: Vec<EdgeId>,
+    pub(crate) witness_tags: Vec<EdgeId>,
+    pub(crate) blocked_edges: FxHashSet<EdgeId>,
+}
 
 /// Returns `true` if `edge` represents healthy, untainted, non-fenced business traffic,
 /// matching [`CausalGraph::stats`] `healthy_edge_count`.
@@ -337,7 +487,9 @@ impl AirlockPlanner {
         trigger_verifying_key: Option<&VerifyingKey>,
     ) -> Result<SoftFenceAction, MincutError> {
         let resolved = self.resolve_inputs(graph, request, trigger_verifying_key)?;
-        Ok(self.build_soft_fence(graph, request, &resolved))
+        let mut visited = NodeStampSet::default();
+        let mut queue = Vec::new();
+        Ok(self.build_soft_fence_with_scratch(graph, request, &resolved, &mut visited, &mut queue))
     }
 
     /// Execute full **Two-Stage Fence-Then-Prune** containment planning (Stage 1 `<5 ms` Soft-Fence,
@@ -354,7 +506,8 @@ impl AirlockPlanner {
     }
 
     /// Execute full **Two-Stage Fence-Then-Prune** containment planning reusing a caller-supplied
-    /// [`DinicWorkspace`] across Dinic and Split-Isolation iterations to minimize heap allocations.
+    /// [`DinicWorkspace`] across induced-subgraph extraction, direct CSR construction, Dinic,
+    /// and Split-Isolation iterations to minimize heap allocations.
     pub fn plan_containment_with_workspace(
         &self,
         graph: &CausalGraph,
@@ -398,82 +551,43 @@ impl AirlockPlanner {
         let resolved = self.resolve_inputs(graph, request, trigger_verifying_key)?;
 
         // === Stage 1: <5 ms Soft-Fence ===
-        let soft_fence = self.build_soft_fence(graph, request, &resolved);
+        let soft_fence = {
+            let p = &mut ws.planner;
+            self.build_soft_fence_with_scratch(
+                graph,
+                request,
+                &resolved,
+                &mut p.soft_fence_visited,
+                &mut p.bfs_queue,
+            )
+        };
 
         // === Stage 2: <180 ms Collateral-Capped Surgical Min-Cut ===
         let stage2_start = Instant::now();
         let causal_cut_id = Uuid::now_v7().to_string();
 
         let total_healthy_edges = graph.stats().healthy_edge_count;
-        let mut max_healthy_cuts = if total_healthy_edges == 0 {
-            0
-        } else {
-            (((total_healthy_edges as f64) * self.config.max_collateral_ratio).floor() as usize)
-                .min(total_healthy_edges)
-        };
-        if total_healthy_edges > 0 {
-            // Adjust for IEEE-754 rounding (e.g. `100.0 * 0.29 == 28.999999999999996`) so
-            // `healthy_edges_cut <= max_healthy_cuts` matches `collateral_ratio <= max_collateral_ratio`
-            // exactly at the boundary.
-            while max_healthy_cuts < total_healthy_edges
-                && ((max_healthy_cuts + 1) as f64) / (total_healthy_edges as f64)
-                    <= self.config.max_collateral_ratio
-            {
-                max_healthy_cuts += 1;
-            }
-            while max_healthy_cuts > 0
-                && (max_healthy_cuts as f64) / (total_healthy_edges as f64)
-                    > self.config.max_collateral_ratio
-            {
-                max_healthy_cuts -= 1;
-            }
-        }
+        let max_healthy_cuts =
+            compute_max_healthy_cuts(total_healthy_edges, self.config.max_collateral_ratio);
 
         let mut split_builders: BTreeMap<NodeId, SplitBuilder> = BTreeMap::new();
         let mut epoch_isolated_edges: BTreeSet<EdgeId> = BTreeSet::new();
         let mut directly_isolated_overlap_sources: BTreeSet<NodeId> = BTreeSet::new();
         let mut naive_cut_exceeded_cap = false;
 
-        // Validate all graph edge weights upfront so NaN / negative / -0.0 / -inf never leak
-        // into Dinic or get masked by `is_immutable_pool`.
-        let mut all_edges: Vec<&GraphEdge> = graph.edges().collect();
-        all_edges.sort_unstable_by_key(|e| e.id);
-        let mut min_pos_weight = f64::INFINITY;
-        let mut zero_weight_count = 0_usize;
-        for &edge in &all_edges {
-            if edge.weight.is_nan() || edge.weight.is_sign_negative() {
-                return Err(MincutError::InvalidCapacity {
-                    from: edge.src.0 as usize,
-                    to: edge.dst.0 as usize,
-                    capacity: edge.weight,
-                });
-            }
-            if !edge.is_immutable_pool && edge.weight.is_finite() {
-                if edge.weight == 0.0 {
-                    zero_weight_count = zero_weight_count.saturating_add(1);
-                } else if edge.weight < min_pos_weight {
-                    min_pos_weight = edge.weight;
-                }
-            }
-        }
-        let zero_weight_proxy_cap = if zero_weight_count == 0 {
-            0.0
-        } else {
-            let base = if min_pos_weight.is_finite() {
-                min_pos_weight
-            } else {
-                1.0
-            };
-            (base / ((zero_weight_count as f64) * 16.0)).max(f64::MIN_POSITIVE * 1024.0)
-        };
-
         // Handle direct overlap where a compromised source is itself marked as a protected sink.
         // We vertex-split overlapping nodes (`nid_in -> super_sink`, `super_src -> nid_out`) so
         // outgoing exfiltration edges from `nid` to OTHER sinks and incoming edges from OTHER
         // sources into `nid` are still surgically cut without creating a 0-edge infinite path.
+        ws.planner.sink_set.reset();
+        for &sink in &resolved.sinks {
+            ws.planner.sink_set.insert(sink);
+        }
+        ws.planner.overlap_set.reset();
         for &src in &resolved.sources {
-            if resolved.sinks.contains(&src) {
+            if ws.planner.sink_set.contains(src) {
                 directly_isolated_overlap_sources.insert(src);
+                ws.planner.overlap_set.insert(src);
                 if let Some(node) = graph.node(src) {
                     if node.is_shared_daemon {
                         naive_cut_exceeded_cap = true;
@@ -489,86 +603,196 @@ impl AirlockPlanner {
 
         let effective_sources: Vec<NodeId> = resolved.sources.iter().copied().collect();
         let effective_sinks: Vec<NodeId> = resolved.sinks.iter().copied().collect();
-
         let mut hard_cut_edge_ids: BTreeSet<EdgeId> = BTreeSet::new();
 
         if !effective_sources.is_empty() && !effective_sinks.is_empty() {
-            // Deterministic sorted vertex list and FxHashMap index lookup.
-            let mut all_node_ids: Vec<NodeId> = graph.nodes().map(|n| n.id).collect();
-            all_node_ids.sort_unstable();
-            let mut node_to_idx: FxHashMap<NodeId, usize> =
-                FxHashMap::with_capacity_and_hasher(all_node_ids.len(), Default::default());
-            for (idx, &nid) in all_node_ids.iter().enumerate() {
-                node_to_idx.insert(nid, idx);
-            }
-            let mut overlap_out_idx: FxHashMap<NodeId, usize> = FxHashMap::with_capacity_and_hasher(
-                directly_isolated_overlap_sources.len(),
-                Default::default(),
-            );
-            let mut next_idx = all_node_ids.len();
-            for &nid in &directly_isolated_overlap_sources {
-                overlap_out_idx.insert(nid, next_idx);
-                next_idx = next_idx.saturating_add(1);
-            }
-            let super_src = next_idx;
-            let super_sink = super_src.saturating_add(1);
+            // Exact Forward-Backward Induced-Subgraph Pruning preserving vertex-split equivalence:
+            //
+            // 1. Forward BFS from `effective_sources` via `outgoing_edges_iter`:
+            //    - `fwd_out` holds every node whose outgoing endpoint (`u_out` if `u ∈ O`, else
+            //      `u_in`) is reachable from `super_src`.
+            //    - `fwd_in` holds every node whose incoming endpoint (`v_in`) is reached via at
+            //      least one directed edge from `fwd_out`.
+            //    - When reaching an overlap node `v ∈ O`, its `v_in` has no outgoing graph edges
+            //      in the vertex-split graph, while `v_out` is already seeded from `effective_sources`.
+            {
+                let p = &mut ws.planner;
+                p.fwd_out.reset();
+                p.fwd_in.reset();
+                p.bfs_queue.clear();
+                for &src in &effective_sources {
+                    if p.fwd_out.insert(src) {
+                        p.bfs_queue.push(src);
+                    }
+                }
+                let mut q_head = 0_usize;
+                while q_head < p.bfs_queue.len() {
+                    let u = p.bfs_queue[q_head];
+                    q_head += 1;
+                    for edge in graph.outgoing_edges_iter(u) {
+                        let v = edge.dst;
+                        p.fwd_in.insert(v);
+                        if !p.overlap_set.contains(v) && p.fwd_out.insert(v) {
+                            p.bfs_queue.push(v);
+                        }
+                    }
+                }
 
-            // Build the flat-CSR Dinic network ONCE before the Split-Isolation loop and mask out
-            // epoch-isolated edges in O(1) via `disabled_mask` + reusable `ws`.
-            let estimated_edges = effective_sources
-                .len()
-                .saturating_add(effective_sinks.len())
-                .saturating_add(all_edges.len());
-            let mut net: DinicNetwork<Option<EdgeId>> =
-                DinicNetwork::with_edge_capacity(super_sink + 1, estimated_edges);
-
-            for &src in &effective_sources {
-                if let Some(&out_idx) = overlap_out_idx.get(&src) {
-                    net.add_immutable_edge(super_src, out_idx, None)?;
-                } else if let Some(&idx) = node_to_idx.get(&src) {
-                    net.add_immutable_edge(super_src, idx, None)?;
+                // 2. Backward BFS from `effective_sinks ∩ fwd_in` via `incoming_edges_iter`,
+                //    restricted to edges `(u -> v)` with `u ∈ fwd_out`:
+                //    - Every edge `(u -> v)` popped here lies on a valid `super_src ~> super_sink`
+                //      directed path in the vertex-split flow network (and is visited once).
+                //    - Non-active edges carry identically 0 flow and never cross a minimum (S, T) cut.
+                p.bwd_in.reset();
+                p.bfs_queue.clear();
+                p.active_edge_ids.clear();
+                for &sink in &effective_sinks {
+                    if p.fwd_in.contains(sink) && p.bwd_in.insert(sink) {
+                        p.bfs_queue.push(sink);
+                    }
+                }
+                let mut b_head = 0_usize;
+                while b_head < p.bfs_queue.len() {
+                    let v = p.bfs_queue[b_head];
+                    b_head += 1;
+                    for edge in graph.incoming_edges_iter(v) {
+                        let u = edge.src;
+                        if p.fwd_out.contains(u) {
+                            p.active_edge_ids.push(edge.id);
+                            if !p.overlap_set.contains(u) && p.bwd_in.insert(u) {
+                                p.bfs_queue.push(u);
+                            }
+                        }
+                    }
                 }
             }
-            for &sink in &effective_sinks {
-                if let Some(&idx) = node_to_idx.get(&sink) {
-                    net.add_immutable_edge(idx, super_sink, None)?;
+
+            if !ws.planner.active_edge_ids.is_empty() {
+                // Sort ONLY active edges and active nodes for exact deterministic parity with
+                // full-graph solving.
+                let mut min_pos_weight = f64::INFINITY;
+                let mut zero_weight_count = 0_usize;
+                let mut has_infinite_graph_edge = false;
+
+                {
+                    let p = &mut ws.planner;
+                    p.active_edge_ids.sort_unstable();
+                    p.active_nodes.clear();
+                    p.active_nodes
+                        .reserve(p.active_edge_ids.len().saturating_mul(2));
+
+                    for &eid in &p.active_edge_ids {
+                        if let Some(edge) = graph.edge(eid) {
+                            if edge.weight.is_nan() || edge.weight.is_sign_negative() {
+                                return Err(MincutError::InvalidCapacity {
+                                    from: edge.src.0 as usize,
+                                    to: edge.dst.0 as usize,
+                                    capacity: edge.weight,
+                                });
+                            }
+                            if edge.is_immutable_pool || edge.weight.is_infinite() {
+                                has_infinite_graph_edge = true;
+                            } else if edge.weight == 0.0 {
+                                zero_weight_count = zero_weight_count.saturating_add(1);
+                            } else if edge.weight < min_pos_weight {
+                                min_pos_weight = edge.weight;
+                            }
+                            p.active_nodes.push(edge.src);
+                            p.active_nodes.push(edge.dst);
+                        }
+                    }
+
+                    p.active_nodes.sort_unstable();
+                    p.active_nodes.dedup();
                 }
-            }
 
-            let mut edge_id_to_net_idx: FxHashMap<EdgeId, usize> =
-                FxHashMap::with_capacity_and_hasher(all_edges.len(), Default::default());
-            for &edge in &all_edges {
-                let u_opt = overlap_out_idx
-                    .get(&edge.src)
-                    .copied()
-                    .or_else(|| node_to_idx.get(&edge.src).copied());
-                if let (Some(u), Some(&v)) = (u_opt, node_to_idx.get(&edge.dst)) {
-                    let cap = if edge.is_immutable_pool || edge.weight == f64::INFINITY {
-                        f64::INFINITY
-                    } else if edge.weight == 0.0 {
-                        zero_weight_proxy_cap
-                    } else {
-                        edge.weight
-                    };
-                    let net_idx = net.add_edge(u, v, cap, Some(edge.id))?;
-                    edge_id_to_net_idx.insert(edge.id, net_idx);
+                let zero_weight_proxy_cap =
+                    compute_zero_weight_proxy_cap(min_pos_weight, zero_weight_count);
+
+                let (super_src, super_sink, active_edge_count) = {
+                    let p = &mut ws.planner;
+                    p.node_to_idx.reset();
+                    for (idx, &nid) in p.active_nodes.iter().enumerate() {
+                        p.node_to_idx.insert(nid, idx);
+                    }
+                    p.overlap_out_idx.reset();
+                    let mut next_idx = p.active_nodes.len();
+                    for &nid in &directly_isolated_overlap_sources {
+                        if p.node_to_idx.get(nid).is_some() {
+                            p.overlap_out_idx.insert(nid, next_idx);
+                            next_idx = next_idx.saturating_add(1);
+                        }
+                    }
+                    let super_src = next_idx;
+                    let super_sink = super_src.saturating_add(1);
+                    (super_src, super_sink, p.active_edge_ids.len())
+                };
+
+                // Build the flat CSR directly inside `ws` (zero throwaway `DinicNetwork` allocs).
+                ws.begin_direct_csr(super_sink.saturating_add(1));
+
+                for &src in &effective_sources {
+                    let target_opt = ws
+                        .planner
+                        .overlap_out_idx
+                        .get(src)
+                        .or_else(|| ws.planner.node_to_idx.get(src));
+                    if let Some(target_idx) = target_opt {
+                        ws.push_direct_edge(super_src, target_idx, f64::INFINITY, None)?;
+                    }
                 }
-            }
+                for &sink in &effective_sinks {
+                    if let Some(idx) = ws.planner.node_to_idx.get(sink) {
+                        ws.push_direct_edge(idx, super_sink, f64::INFINITY, None)?;
+                    }
+                }
 
-            let mut disabled_mask = vec![false; net.edge_count()];
-            let max_iters = all_edges.len().saturating_add(4);
-            for _iter in 0..max_iters {
-                let dinic_res =
-                    net.solve_with_disabled_mask(super_src, super_sink, &disabled_mask, ws)?;
+                ws.planner.edge_id_to_net_idx.clear();
+                for i in 0..active_edge_count {
+                    let edge_id = ws.planner.active_edge_ids[i];
+                    if let Some(edge) = graph.edge(edge_id) {
+                        let u_opt = ws
+                            .planner
+                            .overlap_out_idx
+                            .get(edge.src)
+                            .or_else(|| ws.planner.node_to_idx.get(edge.src));
+                        let v_opt = ws.planner.node_to_idx.get(edge.dst);
+                        if let (Some(u), Some(v)) = (u_opt, v_opt) {
+                            let cap = if edge.is_immutable_pool || edge.weight == f64::INFINITY {
+                                f64::INFINITY
+                            } else if edge.weight == 0.0 {
+                                zero_weight_proxy_cap
+                            } else {
+                                edge.weight
+                            };
+                            let net_idx = ws.push_direct_edge(u, v, cap, Some(edge.id))?;
+                            if let Ok(net_idx_u32) = u32::try_from(net_idx) {
+                                ws.planner.edge_id_to_net_idx.insert(edge.id, net_idx_u32);
+                            }
+                        }
+                    }
+                }
 
-                if !dinic_res.has_finite_cut {
-                    naive_cut_exceeded_cap = true;
-                    let mut protected_any = false;
-                    for witness in &dinic_res.infinite_witness_edges {
-                        if let Some(edge_id) = witness.tag {
+                // Every super_src -> super_sink path traverses at least one active graph edge
+                // because overlapping sources/sinks are vertex-split, so an all-infinite path can
+                // exist only if at least one active graph edge has infinite capacity.
+                ws.finalize_direct_csr(has_infinite_graph_edge);
+                ws.planner.disabled_net_indices.clear();
+
+                let max_iters = active_edge_count.saturating_add(4);
+                for _iter in 0..max_iters {
+                    let has_finite_cut = ws.solve_direct_csr_from_planner(super_src, super_sink)?;
+
+                    if !has_finite_cut {
+                        naive_cut_exceeded_cap = true;
+                        let mut protected_any = false;
+                        let witness_len = ws.planner.witness_tags.len();
+                        for idx in 0..witness_len {
+                            let edge_id = ws.planner.witness_tags[idx];
                             if epoch_isolated_edges.insert(edge_id) {
-                                if let Some(&net_idx) = edge_id_to_net_idx.get(&edge_id) {
-                                    disabled_mask[net_idx] = true;
+                                if let Some(&net_idx) = ws.planner.edge_id_to_net_idx.get(&edge_id)
+                                {
+                                    ws.planner.disabled_net_indices.push(net_idx);
                                 }
                                 protected_any = true;
                                 if let Some(ge) = graph.edge(edge_id) {
@@ -584,107 +808,110 @@ impl AirlockPlanner {
                                 }
                             }
                         }
+                        if !protected_any {
+                            break;
+                        }
+                        continue;
                     }
-                    if !protected_any {
-                        break;
-                    }
-                    continue;
-                }
 
-                // Collect graph edges in the finite minimum cut.
-                let mut cut_graph_edges: Vec<&GraphEdge> =
-                    Vec::with_capacity(dinic_res.cut_edges.len());
-                for ce in &dinic_res.cut_edges {
-                    if let Some(edge_id) = ce.tag {
+                    // Check 1: Never sever a healthy downstream edge leaving a declared shared daemon.
+                    // Scan `ws.planner.cut_tags` directly without allocating intermediate Vecs on
+                    // the fast path.
+                    let cut_len = ws.planner.cut_tags.len();
+                    let mut shared_daemon_moved = false;
+                    let mut collateral_count = 0_usize;
+                    for idx in 0..cut_len {
+                        let edge_id = ws.planner.cut_tags[idx];
                         if let Some(ge) = graph.edge(edge_id) {
-                            cut_graph_edges.push(ge);
-                        }
-                    }
-                }
-
-                // Check 1: Never sever a healthy downstream edge leaving a declared shared daemon.
-                let shared_daemon_healthy: Vec<&GraphEdge> = cut_graph_edges
-                    .iter()
-                    .copied()
-                    .filter(|ge| {
-                        is_collateral_healthy_edge(ge, &resolved.epochs)
-                            && graph.node(ge.src).is_some_and(|n| n.is_shared_daemon)
-                    })
-                    .collect();
-
-                if !shared_daemon_healthy.is_empty() {
-                    naive_cut_exceeded_cap = true;
-                    let mut moved = false;
-                    for ge in shared_daemon_healthy {
-                        if epoch_isolated_edges.insert(ge.id) {
-                            if let Some(&net_idx) = edge_id_to_net_idx.get(&ge.id) {
-                                disabled_mask[net_idx] = true;
+                            if is_collateral_healthy_edge(ge, &resolved.epochs) {
+                                collateral_count = collateral_count.saturating_add(1);
+                                if graph.node(ge.src).is_some_and(|n| n.is_shared_daemon) {
+                                    naive_cut_exceeded_cap = true;
+                                    if epoch_isolated_edges.insert(ge.id) {
+                                        if let Some(&net_idx) =
+                                            ws.planner.edge_id_to_net_idx.get(&ge.id)
+                                        {
+                                            ws.planner.disabled_net_indices.push(net_idx);
+                                        }
+                                        shared_daemon_moved = true;
+                                        let b = split_builders.entry(ge.src).or_insert_with(|| {
+                                            SplitBuilder::new(
+                                                ge.src,
+                                                SplitIsolationReason::SharedDaemonContagion,
+                                            )
+                                        });
+                                        b.upgrade_reason(
+                                            SplitIsolationReason::SharedDaemonContagion,
+                                        );
+                                        b.preserved_pool_edges.insert(ge.id);
+                                    }
+                                }
                             }
-                            moved = true;
-                            let b = split_builders.entry(ge.src).or_insert_with(|| {
-                                SplitBuilder::new(
-                                    ge.src,
-                                    SplitIsolationReason::SharedDaemonContagion,
-                                )
-                            });
-                            b.upgrade_reason(SplitIsolationReason::SharedDaemonContagion);
-                            b.preserved_pool_edges.insert(ge.id);
                         }
                     }
-                    if moved {
+
+                    if shared_daemon_moved {
                         continue;
                     }
-                }
 
-                // Check 2: Enforce hard collateral blast cap (`healthy_edges_cut <= max_healthy_cuts`).
-                let mut collateral_in_cut: Vec<&GraphEdge> = cut_graph_edges
-                    .iter()
-                    .copied()
-                    .filter(|ge| is_collateral_healthy_edge(ge, &resolved.epochs))
-                    .collect();
-
-                if collateral_in_cut.len() > max_healthy_cuts {
-                    naive_cut_exceeded_cap = true;
-                    // Prioritize protecting edges incident to shared daemons and highest traffic weight.
-                    collateral_in_cut.sort_by(|a, b| {
-                        let a_shared = is_edge_incident_to_shared_daemon(graph, a);
-                        let b_shared = is_edge_incident_to_shared_daemon(graph, b);
-                        b_shared
-                            .cmp(&a_shared)
-                            .then_with(|| b.weight.total_cmp(&a.weight))
-                            .then_with(|| a.id.cmp(&b.id))
-                    });
-
-                    let excess = collateral_in_cut
-                        .len()
-                        .saturating_sub(max_healthy_cuts)
-                        .max(1);
-                    let mut moved = false;
-                    for ge in collateral_in_cut.into_iter().take(excess) {
-                        if epoch_isolated_edges.insert(ge.id) {
-                            if let Some(&net_idx) = edge_id_to_net_idx.get(&ge.id) {
-                                disabled_mask[net_idx] = true;
+                    // Check 2: Enforce hard collateral blast cap (`healthy_edges_cut <= max_healthy_cuts`).
+                    if collateral_count > max_healthy_cuts {
+                        naive_cut_exceeded_cap = true;
+                        let mut collateral_in_cut: Vec<&GraphEdge> =
+                            Vec::with_capacity(collateral_count);
+                        for &edge_id in &ws.planner.cut_tags {
+                            if let Some(ge) = graph.edge(edge_id) {
+                                if is_collateral_healthy_edge(ge, &resolved.epochs) {
+                                    collateral_in_cut.push(ge);
+                                }
                             }
-                            moved = true;
-                            let daemon_id = select_split_daemon_node(graph, ge);
-                            let b = split_builders.entry(daemon_id).or_insert_with(|| {
-                                SplitBuilder::new(
-                                    daemon_id,
-                                    SplitIsolationReason::CollateralCapEnforced,
-                                )
-                            });
-                            b.upgrade_reason(SplitIsolationReason::CollateralCapEnforced);
-                            b.preserved_pool_edges.insert(ge.id);
+                        }
+                        // Prioritize protecting edges incident to shared daemons and highest traffic weight.
+                        collateral_in_cut.sort_by(|a, b| {
+                            let a_shared = is_edge_incident_to_shared_daemon(graph, a);
+                            let b_shared = is_edge_incident_to_shared_daemon(graph, b);
+                            b_shared
+                                .cmp(&a_shared)
+                                .then_with(|| b.weight.total_cmp(&a.weight))
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
+
+                        let excess = collateral_in_cut
+                            .len()
+                            .saturating_sub(max_healthy_cuts)
+                            .max(1);
+                        let mut moved = false;
+                        for ge in collateral_in_cut.into_iter().take(excess) {
+                            if epoch_isolated_edges.insert(ge.id) {
+                                if let Some(&net_idx) = ws.planner.edge_id_to_net_idx.get(&ge.id) {
+                                    ws.planner.disabled_net_indices.push(net_idx);
+                                }
+                                moved = true;
+                                let daemon_id = select_split_daemon_node(graph, ge);
+                                let b = split_builders.entry(daemon_id).or_insert_with(|| {
+                                    SplitBuilder::new(
+                                        daemon_id,
+                                        SplitIsolationReason::CollateralCapEnforced,
+                                    )
+                                });
+                                b.upgrade_reason(SplitIsolationReason::CollateralCapEnforced);
+                                b.preserved_pool_edges.insert(ge.id);
+                            }
+                        }
+                        if moved {
+                            continue;
                         }
                     }
-                    if moved {
-                        continue;
-                    }
-                }
 
-                // Converged: all hard-cut edges respect immutable pools and the collateral cap!
-                hard_cut_edge_ids = cut_graph_edges.into_iter().map(|ge| ge.id).collect();
-                break;
+                    // Converged: all hard-cut edges respect immutable pools and the collateral cap!
+                    hard_cut_edge_ids.clear();
+                    for &edge_id in &ws.planner.cut_tags {
+                        if graph.edge(edge_id).is_some() {
+                            hard_cut_edge_ids.insert(edge_id);
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -803,19 +1030,22 @@ impl AirlockPlanner {
         let split_isolation_triggered = !split_isolated_shared_daemons.is_empty();
 
         // Independent BFS proof that ZERO attacker exfiltration paths survive containment.
-        let mut blocked_for_attacker: FxHashSet<EdgeId> = FxHashSet::with_capacity_and_hasher(
-            hard_cut_edge_ids.len() + epoch_isolated_edges.len(),
-            Default::default(),
-        );
-        blocked_for_attacker.extend(hard_cut_edge_ids.iter().copied());
-        blocked_for_attacker.extend(epoch_isolated_edges.iter().copied());
-
-        let leaks_remaining = count_reachable_sinks_via_edges(
-            graph,
-            &effective_sources,
-            &resolved.sinks,
-            &blocked_for_attacker,
-        );
+        let leaks_remaining = if effective_sinks.is_empty() {
+            0
+        } else {
+            let p = &mut ws.planner;
+            p.blocked_edges.clear();
+            p.blocked_edges.extend(hard_cut_edge_ids.iter().copied());
+            p.blocked_edges.extend(epoch_isolated_edges.iter().copied());
+            count_reachable_sinks_via_edges_stamp(
+                graph,
+                &effective_sources,
+                &p.sink_set,
+                &p.blocked_edges,
+                &mut p.verify_visited,
+                &mut p.bfs_queue,
+            )
+        };
 
         let collateral_ratio = if total_healthy_edges == 0 {
             0.0
@@ -932,6 +1162,425 @@ impl AirlockPlanner {
         })
     }
 
+    /// Unpruned full-graph reference implementation used exclusively in unit/proptest parity
+    /// verification to prove 100% identical containment outputs against induced-subgraph pruning.
+    #[cfg(test)]
+    pub(crate) fn plan_containment_full_graph_reference(
+        &self,
+        graph: &CausalGraph,
+        request: &ContainmentRequest,
+    ) -> Result<ContainmentPlan, MincutError> {
+        let total_start = Instant::now();
+        let resolved = self.resolve_inputs(graph, request, None)?;
+        let mut sf_visited = NodeStampSet::default();
+        let mut sf_queue = Vec::new();
+        let soft_fence = self.build_soft_fence_with_scratch(
+            graph,
+            request,
+            &resolved,
+            &mut sf_visited,
+            &mut sf_queue,
+        );
+
+        let stage2_start = Instant::now();
+        let causal_cut_id = Uuid::now_v7().to_string();
+        let total_healthy_edges = graph.stats().healthy_edge_count;
+        let max_healthy_cuts =
+            compute_max_healthy_cuts(total_healthy_edges, self.config.max_collateral_ratio);
+
+        let mut split_builders: BTreeMap<NodeId, SplitBuilder> = BTreeMap::new();
+        let mut epoch_isolated_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut directly_isolated_overlap_sources: BTreeSet<NodeId> = BTreeSet::new();
+        let mut naive_cut_exceeded_cap = false;
+
+        let mut all_edges: Vec<&GraphEdge> = graph.edges().collect();
+        all_edges.sort_unstable_by_key(|e| e.id);
+        let mut min_pos_weight = f64::INFINITY;
+        let mut zero_weight_count = 0_usize;
+        for &edge in &all_edges {
+            if edge.weight.is_nan() || edge.weight.is_sign_negative() {
+                return Err(MincutError::InvalidCapacity {
+                    from: edge.src.0 as usize,
+                    to: edge.dst.0 as usize,
+                    capacity: edge.weight,
+                });
+            }
+            if !edge.is_immutable_pool && edge.weight.is_finite() {
+                if edge.weight == 0.0 {
+                    zero_weight_count = zero_weight_count.saturating_add(1);
+                } else if edge.weight < min_pos_weight {
+                    min_pos_weight = edge.weight;
+                }
+            }
+        }
+        let zero_weight_proxy_cap =
+            compute_zero_weight_proxy_cap(min_pos_weight, zero_weight_count);
+
+        for &src in &resolved.sources {
+            if resolved.sinks.contains(&src) {
+                directly_isolated_overlap_sources.insert(src);
+                if let Some(node) = graph.node(src) {
+                    if node.is_shared_daemon {
+                        naive_cut_exceeded_cap = true;
+                        let reason = SplitIsolationReason::SharedDaemonContagion;
+                        let b = split_builders
+                            .entry(src)
+                            .or_insert_with(|| SplitBuilder::new(src, reason));
+                        b.upgrade_reason(reason);
+                    }
+                }
+            }
+        }
+
+        let effective_sources: Vec<NodeId> = resolved.sources.iter().copied().collect();
+        let effective_sinks: Vec<NodeId> = resolved.sinks.iter().copied().collect();
+        let mut hard_cut_edge_ids: BTreeSet<EdgeId> = BTreeSet::new();
+
+        if !effective_sources.is_empty() && !effective_sinks.is_empty() {
+            let mut all_node_ids: Vec<NodeId> = graph.nodes().map(|n| n.id).collect();
+            all_node_ids.sort_unstable();
+            let mut node_to_idx: FxHashMap<NodeId, usize> =
+                FxHashMap::with_capacity_and_hasher(all_node_ids.len(), Default::default());
+            for (idx, &nid) in all_node_ids.iter().enumerate() {
+                node_to_idx.insert(nid, idx);
+            }
+            let mut overlap_out_idx: FxHashMap<NodeId, usize> = FxHashMap::with_capacity_and_hasher(
+                directly_isolated_overlap_sources.len(),
+                Default::default(),
+            );
+            let mut next_idx = all_node_ids.len();
+            for &nid in &directly_isolated_overlap_sources {
+                overlap_out_idx.insert(nid, next_idx);
+                next_idx = next_idx.saturating_add(1);
+            }
+            let super_src = next_idx;
+            let super_sink = super_src.saturating_add(1);
+
+            let estimated_edges = effective_sources
+                .len()
+                .saturating_add(effective_sinks.len())
+                .saturating_add(all_edges.len());
+            let mut net: DinicNetwork<Option<EdgeId>> =
+                DinicNetwork::with_edge_capacity(super_sink + 1, estimated_edges);
+
+            for &src in &effective_sources {
+                if let Some(&out_idx) = overlap_out_idx.get(&src) {
+                    net.add_immutable_edge(super_src, out_idx, None)?;
+                } else if let Some(&idx) = node_to_idx.get(&src) {
+                    net.add_immutable_edge(super_src, idx, None)?;
+                }
+            }
+            for &sink in &effective_sinks {
+                if let Some(&idx) = node_to_idx.get(&sink) {
+                    net.add_immutable_edge(idx, super_sink, None)?;
+                }
+            }
+
+            let mut edge_id_to_net_idx: FxHashMap<EdgeId, usize> =
+                FxHashMap::with_capacity_and_hasher(all_edges.len(), Default::default());
+            for &edge in &all_edges {
+                let u_opt = overlap_out_idx
+                    .get(&edge.src)
+                    .copied()
+                    .or_else(|| node_to_idx.get(&edge.src).copied());
+                if let (Some(u), Some(&v)) = (u_opt, node_to_idx.get(&edge.dst)) {
+                    let cap = if edge.is_immutable_pool || edge.weight == f64::INFINITY {
+                        f64::INFINITY
+                    } else if edge.weight == 0.0 {
+                        zero_weight_proxy_cap
+                    } else {
+                        edge.weight
+                    };
+                    let net_idx = net.add_edge(u, v, cap, Some(edge.id))?;
+                    edge_id_to_net_idx.insert(edge.id, net_idx);
+                }
+            }
+
+            let mut ws = DinicWorkspace::new();
+            let mut disabled_mask = vec![false; net.edge_count()];
+            let max_iters = all_edges.len().saturating_add(4);
+            for _iter in 0..max_iters {
+                let dinic_res =
+                    net.solve_with_disabled_mask(super_src, super_sink, &disabled_mask, &mut ws)?;
+
+                if !dinic_res.has_finite_cut {
+                    naive_cut_exceeded_cap = true;
+                    let mut protected_any = false;
+                    for witness in &dinic_res.infinite_witness_edges {
+                        if let Some(edge_id) = witness.tag {
+                            if epoch_isolated_edges.insert(edge_id) {
+                                if let Some(&net_idx) = edge_id_to_net_idx.get(&edge_id) {
+                                    disabled_mask[net_idx] = true;
+                                }
+                                protected_any = true;
+                                if let Some(ge) = graph.edge(edge_id) {
+                                    let daemon_id = select_split_daemon_node(graph, ge);
+                                    let b = split_builders.entry(daemon_id).or_insert_with(|| {
+                                        SplitBuilder::new(
+                                            daemon_id,
+                                            SplitIsolationReason::ImmutablePoolProtected,
+                                        )
+                                    });
+                                    b.upgrade_reason(SplitIsolationReason::ImmutablePoolProtected);
+                                    b.preserved_pool_edges.insert(edge_id);
+                                }
+                            }
+                        }
+                    }
+                    if !protected_any {
+                        break;
+                    }
+                    continue;
+                }
+
+                let mut cut_graph_edges: Vec<&GraphEdge> =
+                    Vec::with_capacity(dinic_res.cut_edges.len());
+                for ce in &dinic_res.cut_edges {
+                    if let Some(edge_id) = ce.tag {
+                        if let Some(ge) = graph.edge(edge_id) {
+                            cut_graph_edges.push(ge);
+                        }
+                    }
+                }
+
+                let shared_daemon_healthy: Vec<&GraphEdge> = cut_graph_edges
+                    .iter()
+                    .copied()
+                    .filter(|ge| {
+                        is_collateral_healthy_edge(ge, &resolved.epochs)
+                            && graph.node(ge.src).is_some_and(|n| n.is_shared_daemon)
+                    })
+                    .collect();
+
+                if !shared_daemon_healthy.is_empty() {
+                    naive_cut_exceeded_cap = true;
+                    let mut moved = false;
+                    for ge in shared_daemon_healthy {
+                        if epoch_isolated_edges.insert(ge.id) {
+                            if let Some(&net_idx) = edge_id_to_net_idx.get(&ge.id) {
+                                disabled_mask[net_idx] = true;
+                            }
+                            moved = true;
+                            let b = split_builders.entry(ge.src).or_insert_with(|| {
+                                SplitBuilder::new(
+                                    ge.src,
+                                    SplitIsolationReason::SharedDaemonContagion,
+                                )
+                            });
+                            b.upgrade_reason(SplitIsolationReason::SharedDaemonContagion);
+                            b.preserved_pool_edges.insert(ge.id);
+                        }
+                    }
+                    if moved {
+                        continue;
+                    }
+                }
+
+                let mut collateral_in_cut: Vec<&GraphEdge> = cut_graph_edges
+                    .iter()
+                    .copied()
+                    .filter(|ge| is_collateral_healthy_edge(ge, &resolved.epochs))
+                    .collect();
+
+                if collateral_in_cut.len() > max_healthy_cuts {
+                    naive_cut_exceeded_cap = true;
+                    collateral_in_cut.sort_by(|a, b| {
+                        let a_shared = is_edge_incident_to_shared_daemon(graph, a);
+                        let b_shared = is_edge_incident_to_shared_daemon(graph, b);
+                        b_shared
+                            .cmp(&a_shared)
+                            .then_with(|| b.weight.total_cmp(&a.weight))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+
+                    let excess = collateral_in_cut
+                        .len()
+                        .saturating_sub(max_healthy_cuts)
+                        .max(1);
+                    let mut moved = false;
+                    for ge in collateral_in_cut.into_iter().take(excess) {
+                        if epoch_isolated_edges.insert(ge.id) {
+                            if let Some(&net_idx) = edge_id_to_net_idx.get(&ge.id) {
+                                disabled_mask[net_idx] = true;
+                            }
+                            moved = true;
+                            let daemon_id = select_split_daemon_node(graph, ge);
+                            let b = split_builders.entry(daemon_id).or_insert_with(|| {
+                                SplitBuilder::new(
+                                    daemon_id,
+                                    SplitIsolationReason::CollateralCapEnforced,
+                                )
+                            });
+                            b.upgrade_reason(SplitIsolationReason::CollateralCapEnforced);
+                            b.preserved_pool_edges.insert(ge.id);
+                        }
+                    }
+                    if moved {
+                        continue;
+                    }
+                }
+
+                hard_cut_edge_ids = cut_graph_edges.into_iter().map(|ge| ge.id).collect();
+                break;
+            }
+        }
+
+        let initial_hard_cuts: Vec<EdgeId> = hard_cut_edge_ids.iter().copied().collect();
+        for edge_id in initial_hard_cuts {
+            if let Some(ge) = graph.edge(edge_id) {
+                if graph.node(ge.dst).is_some_and(|n| n.is_shared_daemon) {
+                    let b = split_builders.entry(ge.dst).or_insert_with(|| {
+                        SplitBuilder::new(ge.dst, SplitIsolationReason::SharedDaemonContagion)
+                    });
+                    b.severed_client_edges.insert(edge_id);
+                    for out_edge in graph.outgoing_edges_iter(ge.dst) {
+                        if out_edge.is_immutable_pool
+                            || is_collateral_healthy_edge(out_edge, &resolved.epochs)
+                        {
+                            b.preserved_pool_edges.insert(out_edge.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let split_daemon_ids: Vec<NodeId> = split_builders.keys().copied().collect();
+        for daemon_id in split_daemon_ids {
+            if let Some(b) = split_builders.get_mut(&daemon_id) {
+                for ge in graph
+                    .incoming_edges_iter(daemon_id)
+                    .chain(graph.outgoing_edges_iter(daemon_id))
+                {
+                    if ge.is_immutable_pool || ge.weight.is_infinite() {
+                        b.preserved_pool_edges.insert(ge.id);
+                    } else if !is_collateral_healthy_edge(ge, &resolved.epochs) {
+                        if !epoch_isolated_edges.contains(&ge.id) {
+                            hard_cut_edge_ids.insert(ge.id);
+                            b.severed_client_edges.insert(ge.id);
+                        }
+                    } else if epoch_isolated_edges.contains(&ge.id) {
+                        b.preserved_pool_edges.insert(ge.id);
+                    }
+                }
+            }
+        }
+
+        let mut cut_edges = Vec::with_capacity(hard_cut_edge_ids.len());
+        let mut total_cut_weight = 0.0_f64;
+        let mut healthy_edges_cut = 0_usize;
+
+        for edge_id in &hard_cut_edge_ids {
+            if let Some(ge) = graph.edge(*edge_id) {
+                let is_healthy = is_collateral_healthy_edge(ge, &resolved.epochs);
+                if is_healthy {
+                    healthy_edges_cut = healthy_edges_cut.saturating_add(1);
+                }
+                if ge.weight.is_finite() {
+                    total_cut_weight += ge.weight;
+                }
+                let src_label = graph
+                    .node(ge.src)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| format!("node:{}", ge.src.0));
+                let dst_label = graph
+                    .node(ge.dst)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| format!("node:{}", ge.dst.0));
+                cut_edges.push(PlannedCutEdge {
+                    edge_id: ge.id,
+                    src: ge.src,
+                    dst: ge.dst,
+                    src_label,
+                    dst_label,
+                    op_code: ge.op_code,
+                    lineage_epoch: ge.lineage_epoch,
+                    weight: ge.weight,
+                    is_healthy,
+                    is_immutable_pool: ge.is_immutable_pool,
+                });
+            }
+        }
+
+        let epoch_hex_list: Vec<String> = resolved
+            .epochs
+            .iter()
+            .map(|e| format!("{e:016x}"))
+            .collect();
+        let split_isolated_shared_daemons: Vec<SplitIsolationAction> = split_builders
+            .into_values()
+            .map(|b| {
+                let (daemon_pid, daemon_label) = match graph.node(b.daemon_node_id) {
+                    Some(n) => {
+                        let pid = match n.kind {
+                            NodeKind::Process { pid_tgid } => Some((pid_tgid >> 32) as u32),
+                            _ => None,
+                        };
+                        (pid, n.label.clone())
+                    }
+                    None => (None, format!("node:{}", b.daemon_node_id.0)),
+                };
+                SplitIsolationAction {
+                    daemon_node_id: b.daemon_node_id,
+                    daemon_pid,
+                    daemon_label,
+                    isolated_epochs: epoch_hex_list.clone(),
+                    severed_client_edges: b.severed_client_edges.into_iter().collect(),
+                    preserved_pool_edges: b.preserved_pool_edges.into_iter().collect(),
+                    reason: b.reason,
+                }
+            })
+            .collect();
+
+        let split_isolation_triggered = !split_isolated_shared_daemons.is_empty();
+        let mut blocked_for_attacker: FxHashSet<EdgeId> = FxHashSet::with_capacity_and_hasher(
+            hard_cut_edge_ids.len() + epoch_isolated_edges.len(),
+            Default::default(),
+        );
+        blocked_for_attacker.extend(hard_cut_edge_ids.iter().copied());
+        blocked_for_attacker.extend(epoch_isolated_edges.iter().copied());
+
+        let mut verify_visited = NodeStampSet::default();
+        let mut verify_queue = Vec::new();
+        let leaks_remaining = count_reachable_sinks_via_edges_with_scratch(
+            graph,
+            &effective_sources,
+            &resolved.sinks,
+            &blocked_for_attacker,
+            &mut verify_visited,
+            &mut verify_queue,
+        );
+
+        let collateral_ratio = if total_healthy_edges == 0 {
+            0.0
+        } else {
+            (healthy_edges_cut as f64) / (total_healthy_edges as f64)
+        };
+        let healthy_work_preserved_pct = (1.0 - collateral_ratio).clamp(0.0, 1.0) * 100.0;
+        let solve_time_us = u64::try_from(stage2_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let total_time_us = u64::try_from(total_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let soft_fenced_pids = soft_fence.soft_fenced_pids.clone();
+
+        Ok(ContainmentPlan {
+            causal_cut_id,
+            soft_fence,
+            soft_fenced_pids,
+            cut_edges,
+            split_isolated_shared_daemons,
+            total_cut_weight,
+            leaks_remaining,
+            total_healthy_edges,
+            healthy_edges_cut,
+            collateral_ratio,
+            healthy_work_preserved_pct,
+            split_isolation_triggered,
+            naive_cut_exceeded_cap,
+            solve_time_us,
+            total_time_us,
+            kill_signal: None,
+            additional_kill_signals: Vec::new(),
+        })
+    }
+
     fn resolve_inputs(
         &self,
         graph: &CausalGraph,
@@ -1012,11 +1661,13 @@ impl AirlockPlanner {
         })
     }
 
-    fn build_soft_fence(
+    fn build_soft_fence_with_scratch(
         &self,
         graph: &CausalGraph,
         request: &ContainmentRequest,
         resolved: &ResolvedInputs,
+        visited: &mut NodeStampSet,
+        queue: &mut Vec<NodeId>,
     ) -> SoftFenceAction {
         let start = Instant::now();
         let mut fenced_pids = BTreeSet::new();
@@ -1024,15 +1675,18 @@ impl AirlockPlanner {
         let mut spared_shared_pids = BTreeSet::new();
 
         // Walk compromised sources + non-shared Fork/Exec descendants; strictly spare shared daemons.
-        let mut visited = FxHashSet::default();
-        let mut queue = VecDeque::new();
+        visited.reset();
+        queue.clear();
         for &src in &resolved.sources {
             if visited.insert(src) {
-                queue.push_back(src);
+                queue.push(src);
             }
         }
 
-        while let Some(curr) = queue.pop_front() {
+        let mut q_head = 0_usize;
+        while q_head < queue.len() {
+            let curr = queue[q_head];
+            q_head += 1;
             let Some(node) = graph.node(curr) else {
                 continue;
             };
@@ -1054,7 +1708,7 @@ impl AirlockPlanner {
                     Ok(CausalOpCode::Fork | CausalOpCode::Exec)
                 ) && visited.insert(edge.dst)
                 {
-                    queue.push_back(edge.dst);
+                    queue.push(edge.dst);
                 }
             }
         }
@@ -1080,6 +1734,44 @@ impl AirlockPlanner {
             trigger_ack,
             latency_us,
         }
+    }
+}
+
+#[inline]
+fn compute_max_healthy_cuts(total_healthy_edges: usize, max_collateral_ratio: f64) -> usize {
+    if total_healthy_edges == 0 {
+        return 0;
+    }
+    let mut max_healthy_cuts = (((total_healthy_edges as f64) * max_collateral_ratio).floor()
+        as usize)
+        .min(total_healthy_edges);
+    // Adjust for IEEE-754 rounding (e.g. `100.0 * 0.29 == 28.999999999999996`) so
+    // `healthy_edges_cut <= max_healthy_cuts` matches `collateral_ratio <= max_collateral_ratio`
+    // exactly at the boundary.
+    while max_healthy_cuts < total_healthy_edges
+        && ((max_healthy_cuts + 1) as f64) / (total_healthy_edges as f64) <= max_collateral_ratio
+    {
+        max_healthy_cuts += 1;
+    }
+    while max_healthy_cuts > 0
+        && (max_healthy_cuts as f64) / (total_healthy_edges as f64) > max_collateral_ratio
+    {
+        max_healthy_cuts -= 1;
+    }
+    max_healthy_cuts
+}
+
+#[inline]
+fn compute_zero_weight_proxy_cap(min_pos_weight: f64, zero_weight_count: usize) -> f64 {
+    if zero_weight_count == 0 {
+        0.0
+    } else {
+        let base = if min_pos_weight.is_finite() {
+            min_pos_weight
+        } else {
+            1.0
+        };
+        (base / ((zero_weight_count as f64) * 16.0)).max(f64::MIN_POSITIVE * 1024.0)
     }
 }
 
@@ -1231,30 +1923,84 @@ pub(crate) fn collect_compromised_epochs(
 
 /// Independent BFS counting how many distinct `protected_sinks` remain reachable from `sources`
 /// in `graph` via at least one unblocked edge (matching vertex-split semantics for `source ∩ sink`).
-fn count_reachable_sinks_via_edges(
+/// Independent BFS counting how many distinct `protected_sinks` remain reachable from `sources`
+/// in `graph` via at least one unblocked edge (matching vertex-split semantics for `source ∩ sink`),
+/// using generation-stamped [`NodeStampSet`] buffers for O(1) sink checks and zero allocations.
+fn count_reachable_sinks_via_edges_stamp(
+    graph: &CausalGraph,
+    sources: &[NodeId],
+    sinks: &NodeStampSet,
+    blocked_edges: &FxHashSet<EdgeId>,
+    visited: &mut NodeStampSet,
+    queue: &mut Vec<NodeId>,
+) -> usize {
+    if sources.is_empty() {
+        return 0;
+    }
+    visited.reset();
+    queue.clear();
+    let has_blocked = !blocked_edges.is_empty();
+    for &s in sources {
+        for edge in graph.outgoing_edges_iter(s) {
+            if has_blocked && blocked_edges.contains(&edge.id) {
+                continue;
+            }
+            if visited.insert(edge.dst) {
+                queue.push(edge.dst);
+            }
+        }
+    }
+
+    let mut reached_sinks = 0_usize;
+    let mut q_head = 0_usize;
+    while q_head < queue.len() {
+        let u = queue[q_head];
+        q_head += 1;
+        if sinks.contains(u) {
+            reached_sinks = reached_sinks.saturating_add(1);
+        }
+        for edge in graph.outgoing_edges_iter(u) {
+            if has_blocked && blocked_edges.contains(&edge.id) {
+                continue;
+            }
+            if visited.insert(edge.dst) {
+                queue.push(edge.dst);
+            }
+        }
+    }
+    reached_sinks
+}
+
+#[cfg(test)]
+fn count_reachable_sinks_via_edges_with_scratch(
     graph: &CausalGraph,
     sources: &[NodeId],
     sinks: &BTreeSet<NodeId>,
     blocked_edges: &FxHashSet<EdgeId>,
+    visited: &mut NodeStampSet,
+    queue: &mut Vec<NodeId>,
 ) -> usize {
     if sources.is_empty() || sinks.is_empty() {
         return 0;
     }
-    let mut visited = FxHashSet::default();
-    let mut queue = VecDeque::new();
+    visited.reset();
+    queue.clear();
     for &s in sources {
         for edge in graph.outgoing_edges_iter(s) {
             if blocked_edges.contains(&edge.id) {
                 continue;
             }
             if visited.insert(edge.dst) {
-                queue.push_back(edge.dst);
+                queue.push(edge.dst);
             }
         }
     }
 
     let mut reached_sinks = 0_usize;
-    while let Some(u) = queue.pop_front() {
+    let mut q_head = 0_usize;
+    while q_head < queue.len() {
+        let u = queue[q_head];
+        q_head += 1;
         if sinks.contains(&u) {
             reached_sinks = reached_sinks.saturating_add(1);
         }
@@ -1263,7 +2009,7 @@ fn count_reachable_sinks_via_edges(
                 continue;
             }
             if visited.insert(edge.dst) {
-                queue.push_back(edge.dst);
+                queue.push(edge.dst);
             }
         }
     }

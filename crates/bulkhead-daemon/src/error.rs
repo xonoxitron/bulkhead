@@ -78,6 +78,17 @@ pub enum DaemonError {
     /// Requested `.bee` shield watchdog was not registered.
     #[error("no active watchdog registered for shield `{0}`")]
     UnknownWatchdog(String),
+
+    /// Strict eBPF CO-RE / LSM pre-flight check failed on host startup.
+    #[error(
+        "eBPF strict pre-flight failed ({} unmet prerequisites): {}",
+        reasons.len(),
+        reasons.join("; ")
+    )]
+    EbpfPreflightFailed {
+        /// Human-readable descriptions of every unmet strict eBPF prerequisite.
+        reasons: Vec<String>,
+    },
 }
 
 impl DaemonError {

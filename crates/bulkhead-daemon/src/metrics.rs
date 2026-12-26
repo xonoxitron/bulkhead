@@ -23,9 +23,13 @@ use tracing::{debug, info, warn};
 
 use crate::daemon::BulkheadDaemon;
 use crate::error::DaemonError;
+use crate::events::MAX_RETAINED_CONTAINMENT_EVENTS;
 
 /// Default loopback bind address for the Prometheus & Kubernetes probe HTTP endpoint.
 pub const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9464";
+
+/// Default maximum number of containment events returned by `GET /events` when `limit` is omitted.
+pub const DEFAULT_EVENTS_LIMIT: usize = 64;
 
 /// Maximum simultaneous HTTP scrape/probe connections accepted by the observability server.
 pub const MAX_METRICS_CONNECTIONS: usize = 32;
@@ -402,7 +406,7 @@ pub async fn run_metrics_accept_loop(
     info!(
         metrics_addr = ?local_addr,
         max_conns = MAX_METRICS_CONNECTIONS,
-        "bulkhead HTTP observability server listening (/metrics, /healthz, /readyz)"
+        "bulkhead HTTP observability server listening (/metrics, /healthz, /readyz, /events)"
     );
 
     loop {
@@ -447,7 +451,11 @@ pub async fn run_metrics_accept_loop(
 }
 
 enum ParseRequestOutcome<'a> {
-    Valid { method: &'a str, path: &'a str },
+    Valid {
+        method: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+    },
     TooLarge,
     Malformed,
 }
@@ -499,8 +507,29 @@ fn parse_request_line(raw: &[u8], too_large: bool) -> ParseRequestOutcome<'_> {
     if parts.next().is_some() || !version.starts_with("HTTP/1.") {
         return ParseRequestOutcome::Malformed;
     }
-    let path = target.split('?').next().unwrap_or(target);
-    ParseRequestOutcome::Valid { method, path }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    ParseRequestOutcome::Valid {
+        method,
+        path,
+        query,
+    }
+}
+
+fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
 }
 
 async fn write_http_response(
@@ -563,7 +592,11 @@ async fn handle_http_connection(
                 )
                 .await;
             }
-            ParseRequestOutcome::Valid { method, path } => {
+            ParseRequestOutcome::Valid {
+                method,
+                path,
+                query,
+            } => {
                 let head_only = match method {
                     "GET" => false,
                     "HEAD" => true,
@@ -618,34 +651,186 @@ async fn handle_http_connection(
                         }
                     }
                     "/readyz" => {
-                        let uptime = daemon.uptime_seconds();
-                        let version = env!("CARGO_PKG_VERSION");
-                        if daemon.is_ready() {
-                            let body = format!(
-                                "{{\"status\":\"ready\",\"version\":\"{version}\",\"uptime_seconds\":{uptime}}}\n"
-                            );
+                        let want_detail = query_param(query, "detail")
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                        if want_detail {
+                            let detail = daemon.readiness_detail();
+                            let status_line = if detail.ready {
+                                "200 OK"
+                            } else {
+                                "503 Service Unavailable"
+                            };
+                            match serde_json::to_string(&detail) {
+                                Ok(mut body) => {
+                                    body.push('\n');
+                                    write_http_response(
+                                        &mut stream,
+                                        status_line,
+                                        "application/json",
+                                        None,
+                                        &body,
+                                        head_only,
+                                    )
+                                    .await;
+                                }
+                                Err(_) => {
+                                    write_http_response(
+                                        &mut stream,
+                                        "500 Internal Server Error",
+                                        "text/plain; charset=utf-8",
+                                        None,
+                                        "failed to serialize readiness detail\n",
+                                        head_only,
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else {
+                            let uptime = daemon.uptime_seconds();
+                            let version = env!("CARGO_PKG_VERSION");
+                            if daemon.is_ready() {
+                                let body = format!(
+                                    "{{\"status\":\"ready\",\"version\":\"{version}\",\"uptime_seconds\":{uptime}}}\n"
+                                );
+                                write_http_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json",
+                                    None,
+                                    &body,
+                                    head_only,
+                                )
+                                .await;
+                            } else {
+                                let body = format!(
+                                    "{{\"status\":\"not_ready\",\"version\":\"{version}\",\"uptime_seconds\":{uptime}}}\n"
+                                );
+                                write_http_response(
+                                    &mut stream,
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    None,
+                                    &body,
+                                    head_only,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    "/events" => {
+                        let limit = match query_param(query, "limit") {
+                            Some(raw) => match raw.parse::<usize>() {
+                                Ok(v) => v.min(MAX_RETAINED_CONTAINMENT_EVENTS),
+                                Err(_) => {
+                                    write_http_response(
+                                        &mut stream,
+                                        "400 Bad Request",
+                                        "text/plain; charset=utf-8",
+                                        None,
+                                        "invalid limit query parameter\n",
+                                        head_only,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            },
+                            None => DEFAULT_EVENTS_LIMIT,
+                        };
+                        let since_seq = match query_param(query, "since_seq") {
+                            Some(raw) => match raw.parse::<u64>() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    write_http_response(
+                                        &mut stream,
+                                        "400 Bad Request",
+                                        "text/plain; charset=utf-8",
+                                        None,
+                                        "invalid since_seq query parameter\n",
+                                        head_only,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            },
+                            None => 0,
+                        };
+                        let format_ndjson = match query_param(query, "format") {
+                            None => false,
+                            Some(v) if v.eq_ignore_ascii_case("json") => false,
+                            Some(v) if v.eq_ignore_ascii_case("ndjson") => true,
+                            Some(_) => {
+                                write_http_response(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "text/plain; charset=utf-8",
+                                    None,
+                                    "unsupported format query parameter (expected json or ndjson)\n",
+                                    head_only,
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+
+                        if format_ndjson {
+                            let events = daemon.recent_events(since_seq, limit);
+                            let mut body = String::new();
+                            for ev in &events {
+                                match serde_json::to_string(ev) {
+                                    Ok(line) => {
+                                        body.push_str(&line);
+                                        body.push('\n');
+                                    }
+                                    Err(_) => {
+                                        write_http_response(
+                                            &mut stream,
+                                            "500 Internal Server Error",
+                                            "text/plain; charset=utf-8",
+                                            None,
+                                            "failed to serialize containment event\n",
+                                            head_only,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
                             write_http_response(
                                 &mut stream,
                                 "200 OK",
-                                "application/json",
+                                "application/x-ndjson",
                                 None,
                                 &body,
                                 head_only,
                             )
                             .await;
                         } else {
-                            let body = format!(
-                                "{{\"status\":\"not_ready\",\"version\":\"{version}\",\"uptime_seconds\":{uptime}}}\n"
-                            );
-                            write_http_response(
-                                &mut stream,
-                                "503 Service Unavailable",
-                                "application/json",
-                                None,
-                                &body,
-                                head_only,
-                            )
-                            .await;
+                            let envelope = daemon.events_response(since_seq, limit);
+                            match serde_json::to_string(&envelope) {
+                                Ok(mut body) => {
+                                    body.push('\n');
+                                    write_http_response(
+                                        &mut stream,
+                                        "200 OK",
+                                        "application/json",
+                                        None,
+                                        &body,
+                                        head_only,
+                                    )
+                                    .await;
+                                }
+                                Err(_) => {
+                                    write_http_response(
+                                        &mut stream,
+                                        "500 Internal Server Error",
+                                        "text/plain; charset=utf-8",
+                                        None,
+                                        "failed to serialize containment events\n",
+                                        head_only,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                     "/metrics" => {
@@ -677,4 +862,135 @@ async fn handle_http_connection(
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_request_line_preserves_query_string_and_rejects_malformed() {
+        match parse_request_line(b"GET /readyz?detail=1 HTTP/1.1\r\nHost: x\r\n\r\n", false) {
+            ParseRequestOutcome::Valid {
+                method,
+                path,
+                query,
+            } => {
+                assert_eq!(method, "GET");
+                assert_eq!(path, "/readyz");
+                assert_eq!(query, Some("detail=1"));
+            }
+            _ => panic!("expected Valid"),
+        }
+
+        match parse_request_line(
+            b"GET /events?since_seq=5&limit=20&format=ndjson HTTP/1.1\r\n\r\n",
+            false,
+        ) {
+            ParseRequestOutcome::Valid {
+                method,
+                path,
+                query,
+            } => {
+                assert_eq!(method, "GET");
+                assert_eq!(path, "/events");
+                assert_eq!(query, Some("since_seq=5&limit=20&format=ndjson"));
+            }
+            _ => panic!("expected Valid"),
+        }
+
+        match parse_request_line(b"HEAD /metrics HTTP/1.0\r\n\r\n", false) {
+            ParseRequestOutcome::Valid {
+                method,
+                path,
+                query,
+            } => {
+                assert_eq!(method, "HEAD");
+                assert_eq!(path, "/metrics");
+                assert_eq!(query, None);
+            }
+            _ => panic!("expected Valid"),
+        }
+
+        assert!(matches!(
+            parse_request_line(b"GET /metrics HTTP/1.1\r\n\r\n", true),
+            ParseRequestOutcome::TooLarge
+        ));
+        assert!(matches!(
+            parse_request_line(b"GET /metrics HTTP/2.0\r\n\r\n", false),
+            ParseRequestOutcome::Malformed
+        ));
+        assert!(matches!(
+            parse_request_line(&[0xff, 0xfe, b'\n'], false),
+            ParseRequestOutcome::Malformed
+        ));
+    }
+
+    #[test]
+    fn query_param_parses_multiple_keys_empty_segments_and_bare_flags() {
+        let q = Some("since_seq=42&detail=true&format=ndjson");
+        assert_eq!(query_param(q, "since_seq"), Some("42"));
+        assert_eq!(query_param(q, "detail"), Some("true"));
+        assert_eq!(query_param(q, "format"), Some("ndjson"));
+        assert_eq!(query_param(q, "missing"), None);
+        assert_eq!(query_param(None, "detail"), None);
+        assert_eq!(query_param(Some("&&detail=1&flag"), "detail"), Some("1"));
+        assert_eq!(query_param(Some("&&detail=1&flag"), "flag"), Some(""));
+    }
+
+    #[test]
+    fn mincut_histogram_exact_bucket_boundaries_and_overflow_bucket() {
+        let h = MincutLatencyHistogram::new();
+        h.observe_us(25);
+        h.observe_us(50);
+        h.observe_us(180_000);
+        h.observe_us(180_001);
+        h.observe_us(1_000_000);
+
+        let snap = h.snapshot();
+        assert_eq!(snap.count, 5);
+        assert_eq!(snap.sum_us, 25 + 50 + 180_000 + 180_001 + 1_000_000);
+        assert_eq!(snap.cumulative_buckets[0], 1); // <= 25
+        assert_eq!(snap.cumulative_buckets[1], 2); // <= 50
+        assert_eq!(snap.cumulative_buckets[9], 3); // <= 180_000
+        assert_eq!(snap.cumulative_buckets[10], 5); // +Inf
+    }
+
+    #[test]
+    fn prometheus_renderer_clamps_non_finite_siem_ratio_safely() {
+        for (raw, expected) in [
+            (f64::NAN, "0.000000"),
+            (f64::INFINITY, "0.000000"),
+            (f64::NEG_INFINITY, "0.000000"),
+            (1.75, "1.000000"),
+            (-0.25, "0.000000"),
+            (0.75, "0.750000"),
+        ] {
+            let snap = DaemonMetricsSnapshot {
+                edges_ingested_total: 0,
+                graph_nodes: 0,
+                graph_edges: 0,
+                graph_arena_bytes: 0,
+                ringbuf_fill_pct: 0,
+                backpressure_throttled_total: 0,
+                backpressure_pinned_bypassed_total: 0,
+                mincut_histogram: MincutLatencyHistogram::new().snapshot(),
+                siem_compression_ratio: raw,
+                alerts_jit_llm_beacon: 0,
+                alerts_jit_llm_exec_chain: 0,
+                alerts_cheat_canary_trip: 0,
+                alerts_actplane_taint_exfil: 0,
+                kill_signals_generated: 0,
+                kill_signals_delivered: 0,
+                active_shields: 0,
+                watchdog_disabled: false,
+                uptime_seconds: 0,
+            };
+            let rendered = snap.render_prometheus();
+            assert!(
+                rendered.contains(&format!("bulkhead_siem_compression_ratio {expected}\n")),
+                "raw={raw} rendered={rendered}"
+            );
+        }
+    }
 }

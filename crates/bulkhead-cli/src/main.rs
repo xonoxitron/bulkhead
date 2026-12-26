@@ -15,10 +15,11 @@ use clap::{Parser, Subcommand};
 
 use crate::bench::{cmd_bench, BenchOptions};
 use crate::commands::{
-    cmd_doctor, cmd_forensics_snap, cmd_forensics_verify, cmd_mincut_sim, cmd_ram_kev, cmd_serve,
-    cmd_shield_shadow_test, cmd_shield_verify, cmd_watch, ForensicsSnapOptions,
-    ForensicsVerifyOptions, MincutSimOptions, RamKevOptions, ServeOptions, ShieldShadowTestOptions,
-    ShieldVerifyOptions, WatchOptions,
+    cmd_doctor, cmd_forensics_diff, cmd_forensics_snap, cmd_forensics_timeline,
+    cmd_forensics_verify, cmd_mincut_sim, cmd_ram_kev, cmd_serve, cmd_shield_shadow_test,
+    cmd_shield_verify, cmd_watch, ForensicsDiffOptions, ForensicsSnapOptions,
+    ForensicsTimelineOptions, ForensicsVerifyOptions, MincutSimOptions, RamKevOptions,
+    ServeOptions, ShieldShadowTestOptions, ShieldVerifyOptions, WatchOptions,
 };
 
 /// BULKHEAD — eBPF Causal Flight Recorder & Sub-200ms Airlock Min-Cut Containment CLI.
@@ -96,6 +97,15 @@ enum Commands {
         /// Optional sysroot prefix for resolving mapped ELF paths.
         #[arg(long)]
         sysroot: Option<PathBuf>,
+        /// Path to a persistent cross-process ELF metadata cache file (atomic save + BLAKE3 verified load).
+        #[arg(long)]
+        cache_file: Option<PathBuf>,
+        /// Persist the live mapped-ELF host inventory as a deterministic baseline JSON file.
+        #[arg(long)]
+        save_baseline: Option<PathBuf>,
+        /// Diff live host mapped ELFs against a baseline JSON file (or prior `bulkhead ram-kev --json` output).
+        #[arg(long)]
+        diff: Option<PathBuf>,
     },
 
     /// Simulate Airlock collateral-capped Dinic min-cut vs Naive Quarantine vs Naive Process-Kill.
@@ -145,6 +155,12 @@ enum Commands {
         extract_to: Option<PathBuf>,
     },
 
+    /// Forensic bundle timeline reconstruction, Mermaid blast-radius visualizer, and bundle diffing.
+    Forensics {
+        #[command(subcommand)]
+        action: ForensicsCommands,
+    },
+
     /// Post-disclosure `.bee` OCI shield verification & dual-oracle / RT-5 watchdog proof.
     Shield {
         #[command(subcommand)]
@@ -186,6 +202,12 @@ enum Commands {
         /// Linux `/proc` mount root.
         #[arg(long, default_value = "/proc")]
         proc_root: PathBuf,
+        /// Linux `/sys` mount root (for eBPF pre-flight diagnostics).
+        #[arg(long, default_value = "/sys")]
+        sys_root: PathBuf,
+        /// eBPF kernel enforcement mode (`auto`, `strict`, or `userspace`).
+        #[arg(long, env = "BULKHEAD_EBPF_MODE", default_value = "auto")]
+        ebpf_mode: String,
         /// Optional path to write collected `ObservedEdgeV1` NDJSON upon graceful shutdown.
         #[arg(long)]
         observed_edges_out: Option<PathBuf>,
@@ -224,6 +246,34 @@ enum Commands {
 
     /// Run host Linux kernel, BTF CO-RE, BPF LSM, bpffs, capabilities, and cgroup v2 diagnostics.
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum ForensicsCommands {
+    /// Reconstruct chronological incident timeline and blast-radius diagram from a forensic bundle.
+    Timeline {
+        /// Path to a `.tar.gz` forensic bundle or snapshot directory.
+        bundle: PathBuf,
+        /// Optional Ed25519 verifying public key (64-char hex or file path) to require DSSE verification.
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Output format: `text`, `mermaid`, or `json` (global `--json` overrides to `json`).
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Compute deterministic blast-radius, node/edge, taint, and persistence diff between two bundles.
+    Diff {
+        /// Baseline (earlier) forensic `.tar.gz` bundle or snapshot directory.
+        bundle_a: PathBuf,
+        /// Target (later) forensic `.tar.gz` bundle or snapshot directory.
+        bundle_b: PathBuf,
+        /// Optional Ed25519 verifying public key for `bundle_a` (also used for `bundle_b` unless `--pubkey-b` is set).
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Optional separate Ed25519 verifying public key for `bundle_b`.
+        #[arg(long)]
+        pubkey_b: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -288,6 +338,9 @@ async fn main() -> anyhow::Result<()> {
             catalog,
             proc_root,
             sysroot,
+            cache_file,
+            save_baseline,
+            diff,
         } => cmd_ram_kev(RamKevOptions {
             pid,
             self_proc,
@@ -297,6 +350,9 @@ async fn main() -> anyhow::Result<()> {
             catalog,
             proc_root,
             sysroot,
+            cache_file,
+            save_baseline,
+            diff,
             json,
         }),
         Commands::MincutSim {
@@ -335,6 +391,30 @@ async fn main() -> anyhow::Result<()> {
             extract_to,
             json,
         }),
+        Commands::Forensics { action } => match action {
+            ForensicsCommands::Timeline {
+                bundle,
+                pubkey,
+                format,
+            } => cmd_forensics_timeline(ForensicsTimelineOptions {
+                bundle,
+                pubkey,
+                format,
+                json,
+            }),
+            ForensicsCommands::Diff {
+                bundle_a,
+                bundle_b,
+                pubkey,
+                pubkey_b,
+            } => cmd_forensics_diff(ForensicsDiffOptions {
+                bundle_a,
+                bundle_b,
+                pubkey,
+                pubkey_b,
+                json,
+            }),
+        },
         Commands::Shield { action } => match action {
             ShieldCommands::Verify {
                 manifest,
@@ -369,6 +449,8 @@ async fn main() -> anyhow::Result<()> {
             mode,
             max_collateral,
             proc_root,
+            sys_root,
+            ebpf_mode,
             observed_edges_out,
             metrics_addr,
         } => {
@@ -384,6 +466,8 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 max_collateral,
                 proc_root,
+                sys_root,
+                ebpf_mode,
                 observed_edges_out,
                 metrics_addr,
                 json,
@@ -479,6 +563,46 @@ mod tests {
         ])
         .expect("bench");
         let _ = Cli::try_parse_from(["bulkhead", "doctor", "--json"]).expect("doctor");
+        let _ = Cli::try_parse_from([
+            "bulkhead",
+            "ram-kev",
+            "--self",
+            "--cache-file",
+            "/tmp/kev.cache.json",
+            "--save-baseline",
+            "/tmp/base.json",
+            "--diff",
+            "/tmp/base.json",
+            "--json",
+        ])
+        .expect("ram-kev v0.3 flags");
+        let _ = Cli::try_parse_from([
+            "bulkhead",
+            "forensics",
+            "timeline",
+            "/tmp/bundle.tar.gz",
+            "--format",
+            "mermaid",
+        ])
+        .expect("forensics timeline");
+        let _ = Cli::try_parse_from([
+            "bulkhead",
+            "forensics",
+            "diff",
+            "/tmp/a.tar.gz",
+            "/tmp/b.tar.gz",
+            "--json",
+        ])
+        .expect("forensics diff");
+        let _ = Cli::try_parse_from([
+            "bulkhead",
+            "serve",
+            "--ebpf-mode",
+            "userspace",
+            "--sys-root",
+            "/sys",
+        ])
+        .expect("serve --ebpf-mode");
     }
 
     #[test]
@@ -582,6 +706,9 @@ mod tests {
             catalog: None,
             proc_root: PathBuf::from("/proc"),
             sysroot: None,
+            cache_file: None,
+            save_baseline: None,
+            diff: None,
             json: true,
         })
         .expect("ram-kev --self");
@@ -640,6 +767,9 @@ mod tests {
             catalog: Some(kev_fixture),
             proc_root: PathBuf::from("/proc"),
             sysroot: None,
+            cache_file: None,
+            save_baseline: None,
+            diff: None,
             json: true,
         })
         .expect("ram-kev --catalog fixture");
@@ -957,5 +1087,127 @@ mod tests {
         assert!(!d.bpffs_writable);
         assert_eq!(d.readiness_tier, "OBSERVE_AND_USERSPACE_READY");
         assert!(d.recommendations.iter().any(|r| r.contains("read-write")));
+    }
+
+    #[test]
+    fn cli_v03_ram_kev_cache_and_drift_unit_flow() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cache = tmp.path().join("unit_kev.cache.json");
+        let baseline = tmp.path().join("unit_baseline.json");
+
+        cmd_ram_kev(RamKevOptions {
+            pid: None,
+            self_proc: true,
+            all: false,
+            bundle: None,
+            ironforge_pubkey: None,
+            catalog: None,
+            proc_root: PathBuf::from("/proc"),
+            sysroot: None,
+            cache_file: Some(cache.clone()),
+            save_baseline: Some(baseline.clone()),
+            diff: None,
+            json: true,
+        })
+        .expect("cold ram-kev with cache + baseline");
+
+        cmd_ram_kev(RamKevOptions {
+            pid: None,
+            self_proc: true,
+            all: false,
+            bundle: None,
+            ironforge_pubkey: None,
+            catalog: None,
+            proc_root: PathBuf::from("/proc"),
+            sysroot: None,
+            cache_file: Some(cache),
+            save_baseline: None,
+            diff: Some(baseline),
+            json: false,
+        })
+        .expect("warm ram-kev with terminal diff");
+    }
+
+    #[test]
+    fn cli_v03_forensics_timeline_and_diff_unit_handlers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("etc/cron.d")).expect("mkdir");
+        fs::write(rootfs.join("etc/crontab"), b"SHELL=/bin/sh\n").expect("write");
+
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let sk_hex = hex::encode(sk.to_bytes());
+        let vk_hex = hex::encode(sk.verifying_key().as_bytes());
+        let b1 = tmp.path().join("b1.tar.gz");
+        let b2 = tmp.path().join("b2.tar.gz");
+
+        cmd_forensics_snap(ForensicsSnapOptions {
+            out: b1.clone(),
+            root: rootfs.clone(),
+            proc_root: PathBuf::from("/proc"),
+            pid: None,
+            sign_key: Some(sk_hex.clone()),
+            node_spiffe_id: DEFAULT_NODE_SPIFFE_ID.to_owned(),
+            json: true,
+        })
+        .expect("snap b1");
+
+        cmd_forensics_snap(ForensicsSnapOptions {
+            out: b2.clone(),
+            root: rootfs,
+            proc_root: PathBuf::from("/proc"),
+            pid: None,
+            sign_key: Some(sk_hex),
+            node_spiffe_id: DEFAULT_NODE_SPIFFE_ID.to_owned(),
+            json: true,
+        })
+        .expect("snap b2");
+
+        for fmt in ["text", "mermaid", "json"] {
+            cmd_forensics_timeline(ForensicsTimelineOptions {
+                bundle: b1.clone(),
+                pubkey: Some(vk_hex.clone()),
+                format: fmt.to_owned(),
+                json: false,
+            })
+            .expect("timeline format");
+        }
+        assert!(cmd_forensics_timeline(ForensicsTimelineOptions {
+            bundle: b1.clone(),
+            pubkey: None,
+            format: "xml".to_owned(),
+            json: false,
+        })
+        .is_err());
+
+        cmd_forensics_diff(ForensicsDiffOptions {
+            bundle_a: b1,
+            bundle_b: b2,
+            pubkey: Some(vk_hex),
+            pubkey_b: None,
+            json: true,
+        })
+        .expect("diff json");
+    }
+
+    #[test]
+    fn cli_v03_bench_terminal_and_mincut_ram_kev_suites_succeed() {
+        cmd_bench(BenchOptions {
+            suite: "mincut".to_owned(),
+            iterations: 2,
+            warmup: 1,
+            ram_kev_all: false,
+            json: false,
+        })
+        .expect("bench mincut terminal");
+
+        cmd_bench(BenchOptions {
+            suite: "ram-kev".to_owned(),
+            iterations: 1,
+            warmup: 0,
+            ram_kev_all: false,
+            json: false,
+        })
+        .expect("bench ram-kev terminal");
     }
 }

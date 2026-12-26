@@ -80,4 +80,22 @@ pub enum KevError {
     /// JSON encoding or decoding failure.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// Persistent RAM-KEV disk cache file failed size, schema, or BLAKE3 integrity validation.
+    #[error("corrupt RAM-KEV disk cache at `{path}`: {reason}")]
+    CacheCorrupt {
+        /// Path to the corrupted or tampered cache file.
+        path: String,
+        /// Human-readable corruption or integrity failure detail.
+        reason: String,
+    },
+
+    /// Host library baseline file failed schema or structural validation.
+    #[error("invalid host library baseline at `{path}`: {reason}")]
+    InvalidBaseline {
+        /// Path or identifier of the baseline source.
+        path: String,
+        /// Human-readable validation failure detail.
+        reason: String,
+    },
 }

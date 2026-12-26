@@ -142,6 +142,26 @@ struct socket {
 #include <stdint.h>
 #include <linux/types.h>
 
+#ifndef __always_inline
+#define __always_inline inline __attribute__((always_inline))
+#endif
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#ifndef bpf_htonl
+#define bpf_htonl(x) ((__u32)(x))
+#endif
+#ifndef bpf_ntohl
+#define bpf_ntohl(x) ((__u32)(x))
+#endif
+#else
+#ifndef bpf_htonl
+#define bpf_htonl(x) ((__u32)__builtin_bswap32((__u32)(x)))
+#endif
+#ifndef bpf_ntohl
+#define bpf_ntohl(x) ((__u32)__builtin_bswap32((__u32)(x)))
+#endif
+#endif
+
 #endif /* __BPF__ */
 
 #ifndef NULL
@@ -211,8 +231,13 @@ struct socket {
 #define BULKHEAD_OVERLAYFS_MAGIC 0x794c7630UL
 #define BULKHEAD_PIPEFS_MAGIC    0x50495045UL
 
-/* Cloud Instance Metadata Service (169.254.169.254) in big-endian/network order */
-#define BULKHEAD_IMDS_IPV4_HOST  0xA9FEA9FEU
+/* Cloud Instance Metadata Service (169.254.169.254) in host byte order */
+#define BULKHEAD_IMDS_IPV4_HOST         0xA9FEA9FEU
+/* RFC 4291 IPv4-mapped IPv6 prefix ::ffff:0:0/96 word 2 (host byte order) */
+#define BULKHEAD_IPV6_MAPPED_V4_W2_HOST 0x0000FFFFU
+/* Native AWS EC2 IPv6 IMDS endpoint fd00:ec2::254 words 0 & 3 (host order) */
+#define BULKHEAD_IMDS_IPV6_W0_HOST      0xFD000EC2U
+#define BULKHEAD_IMDS_IPV6_W3_HOST      0x00000254U
 
 /* =========================================================================
  * Wire Contract Constants (docs/protocols/AIRLOCK_MINCUT_AND_BEE.md)
@@ -496,6 +521,27 @@ struct bulkhead_endpoint_key {
 _Static_assert(sizeof(struct bulkhead_endpoint_key) == 8,
 	       "struct bulkhead_endpoint_key must be 8 bytes");
 
+/* Per-CPU lock-free ringbuf emission/drop & backpressure telemetry (v0.3.0) */
+struct bulkhead_rb_stats {
+	__u64 events_emitted;
+	__u64 ringbuf_drops;
+	__u64 backpressure_throttled;
+	__u64 backpressure_paced;
+} __attribute__((aligned(8)));
+
+_Static_assert(sizeof(struct bulkhead_rb_stats) == 32,
+	       "struct bulkhead_rb_stats must be 32 bytes");
+_Static_assert(_Alignof(struct bulkhead_rb_stats) == 8,
+	       "struct bulkhead_rb_stats must be 8-byte aligned");
+_Static_assert(offsetof(struct bulkhead_rb_stats, events_emitted) == 0,
+	       "bulkhead_rb_stats.events_emitted must be at offset 0");
+_Static_assert(offsetof(struct bulkhead_rb_stats, ringbuf_drops) == 8,
+	       "bulkhead_rb_stats.ringbuf_drops must be at offset 8");
+_Static_assert(offsetof(struct bulkhead_rb_stats, backpressure_throttled) == 16,
+	       "bulkhead_rb_stats.backpressure_throttled must be at offset 16");
+_Static_assert(offsetof(struct bulkhead_rb_stats, backpressure_paced) == 24,
+	       "bulkhead_rb_stats.backpressure_paced must be at offset 24");
+
 /* =========================================================================
  * Inline Verifier-Safe SipHash-2-4 (Fixed 15-Byte X-Caplock-Lineage Input)
  *
@@ -589,6 +635,48 @@ static __inline __u16 bulkhead_apply_hard_split(__u32 taint_c, __u16 taint_i)
 }
 
 /* =========================================================================
+ * IPv6 Dual-Stack Correlation & Cloud IMDS Defense Helpers (v0.3.0)
+ * ========================================================================= */
+
+/* Deterministic non-colliding 32-bit FNV-1a avalanche fold of 128-bit IPv6
+ * address words into the low 32 bits of `causal_edge.obj_id`. */
+static __always_inline __u32 bulkhead_ipv6_fold32(__u32 w0, __u32 w1,
+						  __u32 w2, __u32 w3)
+{
+	__u32 h = 2166136261U;
+
+	h ^= w0;
+	h *= 16777619U;
+	h ^= w1;
+	h *= 16777619U;
+	h ^= w2;
+	h *= 16777619U;
+	h ^= w3;
+	h *= 16777619U;
+	h ^= h >> 16;
+	return h;
+}
+
+/* Detect RFC 4291 IPv4-mapped IPv6 address `::ffff:0:0/96` (w3 = ipv4_be). */
+static __always_inline int bulkhead_ipv6_is_mapped_v4(__u32 w0, __u32 w1,
+						      __u32 w2)
+{
+	return (w0 == 0U &&
+		w1 == 0U &&
+		w2 == bpf_htonl(BULKHEAD_IPV6_MAPPED_V4_W2_HOST)) ? 1 : 0;
+}
+
+/* Detect native AWS EC2 IPv6 IMDS endpoint `fd00:ec2::254`. */
+static __always_inline int bulkhead_ipv6_is_ec2_imds(__u32 w0, __u32 w1,
+						     __u32 w2, __u32 w3)
+{
+	return (w0 == bpf_htonl(BULKHEAD_IMDS_IPV6_W0_HOST) &&
+		w1 == 0U &&
+		w2 == 0U &&
+		w3 == bpf_htonl(BULKHEAD_IMDS_IPV6_W3_HOST)) ? 1 : 0;
+}
+
+/* =========================================================================
  * Shared Pinned BPF Maps & RingBuf Emission Helpers (BPF-only)
  * ========================================================================= */
 #if defined(__BPF__)
@@ -600,6 +688,15 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } bulkhead_events SEC(".maps");
 
+/* Per-CPU lock-free ringbuf emission/drop & backpressure counters (v0.3.0) */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct bulkhead_rb_stats);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} bulkhead_ringbuf_stats SEC(".maps");
+
 /* Per-task kernel taint & FSM storage pinned across uprobe + LSM programs */
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -608,6 +705,20 @@ struct {
 	__type(value, struct task_taint_ctx);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } bulkhead_task_taint SEC(".maps");
+
+static __always_inline struct bulkhead_rb_stats *bulkhead_rb_stats_get(void)
+{
+	__u32 zero = 0;
+
+	return bpf_map_lookup_elem(&bulkhead_ringbuf_stats, &zero);
+}
+
+#define bulkhead_stat_inc(field)                                               \
+	do {                                                                   \
+		struct bulkhead_rb_stats *_rb_st = bulkhead_rb_stats_get();    \
+		if (_rb_st)                                                    \
+			_rb_st->field++;                                       \
+	} while (0)
 
 static __noinline __attribute__((unused)) __u64
 bulkhead_get_parent_pid_tgid(struct task_struct *task)
@@ -640,14 +751,21 @@ static __noinline __attribute__((unused)) int bulkhead_emit_edge_tctx(
 	struct causal_edge *edge;
 
 	edge = bpf_ringbuf_reserve(&bulkhead_events, sizeof(*edge), 0);
-	if (!edge)
+	if (!edge) {
+		bulkhead_stat_inc(ringbuf_drops);
 		return -1;
+	}
 
 	edge->ts_ns = bpf_ktime_get_ns();
 	edge->cgroup_id = bpf_get_current_cgroup_id();
-	edge->pid_tgid = bpf_get_current_pid_tgid();
+	if (op_code == BULKHEAD_OP_FORK) {
+		edge->pid_tgid = obj_id;
+		edge->obj_id = 0ULL;
+	} else {
+		edge->pid_tgid = bpf_get_current_pid_tgid();
+		edge->obj_id = obj_id;
+	}
 	edge->parent_pid_tgid = parent_pid_tgid;
-	edge->obj_id = obj_id;
 	if (tctx) {
 		edge->lineage_epoch = tctx->lineage_epoch;
 		edge->taint_c = tctx->taint_c;
@@ -656,7 +774,9 @@ static __noinline __attribute__((unused)) int bulkhead_emit_edge_tctx(
 	} else {
 		edge->lineage_epoch = 0ULL;
 		edge->taint_c = 0U;
-		edge->taint_i = 0U;
+		edge->taint_i = (op_code == BULKHEAD_OP_CANARY)
+					? BULKHEAD_TAINT_I_VIOLATION
+					: 0U;
 		edge->lineage_flags = 0U;
 	}
 	edge->op_code = op_code;
@@ -669,6 +789,7 @@ static __noinline __attribute__((unused)) int bulkhead_emit_edge_tctx(
 	edge->_reserved[5] = 0;
 
 	bpf_ringbuf_submit(edge, 0);
+	bulkhead_stat_inc(events_emitted);
 	return 0;
 }
 
@@ -688,8 +809,10 @@ static __always_inline int bulkhead_emit_edge(
 	struct causal_edge *edge;
 
 	edge = bpf_ringbuf_reserve(&bulkhead_events, sizeof(*edge), 0);
-	if (!edge)
+	if (!edge) {
+		bulkhead_stat_inc(ringbuf_drops);
 		return -1;
+	}
 
 	edge->ts_ns = bpf_ktime_get_ns();
 	edge->cgroup_id = bpf_get_current_cgroup_id();
@@ -710,6 +833,7 @@ static __always_inline int bulkhead_emit_edge(
 	edge->_reserved[5] = 0;
 
 	bpf_ringbuf_submit(edge, 0);
+	bulkhead_stat_inc(events_emitted);
 	return 0;
 }
 

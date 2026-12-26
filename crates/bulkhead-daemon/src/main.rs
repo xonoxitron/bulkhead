@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use bulkhead_daemon::{
     load_signing_key_from_arg_or_file, load_verifying_key_from_arg_or_file,
     parse_optional_metrics_addr, parse_session_key_hex, BulkheadDaemon, DaemonConfig, DaemonMode,
-    DEFAULT_METRICS_ADDR,
+    EbpfMode, DEFAULT_METRICS_ADDR,
 };
 use bulkhead_protocol::{ENV_BULKHEAD_TRIGGER_SOCK, ENV_CAPLOCK_CONTROL_SOCK};
 use clap::parser::ValueSource;
@@ -21,9 +21,9 @@ use tracing_subscriber::EnvFilter;
 /// Configuration precedence (highest -> lowest):
 /// 1. Explicit command-line flags
 /// 2. `--config <bulkhead.toml>` (supports both sectioned Helm ConfigMap & flat TOML)
-/// 3. Environment variables (`BULKHEAD_MODE`, `BULKHEAD_SHADOW_SIM`, `BULKHEAD_RAM_KEV`,
-///    `BULKHEAD_MAX_BLAST_PCT`, `BULKHEAD_TRIGGER_SOCK`, `CAPLOCK_CONTROL_SOCK`)
-/// 4. Built-in safe defaults (`observe`, `max_collateral_ratio = 0.05`, `70%` backpressure)
+/// 3. Environment variables (`BULKHEAD_MODE`, `BULKHEAD_EBPF_MODE`, `BULKHEAD_SHADOW_SIM`,
+///    `BULKHEAD_RAM_KEV`, `BULKHEAD_MAX_BLAST_PCT`, `BULKHEAD_TRIGGER_SOCK`, `CAPLOCK_CONTROL_SOCK`)
+/// 4. Built-in safe defaults (`observe`, `ebpf_mode = auto`, `max_collateral_ratio = 0.05`, `70%` backpressure)
 #[derive(Debug, Parser)]
 #[command(name = "bulkheadd", version, about)]
 struct DaemonArgs {
@@ -34,6 +34,10 @@ struct DaemonArgs {
     /// Operating mode (`observe` or `enforce`).
     #[arg(long, env = "BULKHEAD_MODE")]
     mode: Option<String>,
+
+    /// Linux eBPF enforcement mode (`auto`, `strict`, or `userspace`).
+    #[arg(long, env = "BULKHEAD_EBPF_MODE")]
+    ebpf_mode: Option<String>,
 
     /// Inbound Unix socket for `CAPLOCK` → `BULKHEAD` `ContainmentTriggerV1`.
     #[arg(long, env = ENV_BULKHEAD_TRIGGER_SOCK)]
@@ -78,6 +82,10 @@ struct DaemonArgs {
     /// Linux `/proc` mount root.
     #[arg(long)]
     proc_root: Option<PathBuf>,
+
+    /// Linux `/sys` mount root (for hermetic eBPF CO-RE pre-flight probing).
+    #[arg(long)]
+    sys_root: Option<PathBuf>,
 
     /// Enable zero-disruption shadow min-cut simulation (`--shadow-sim` or `--shadow-sim=false`).
     #[arg(
@@ -128,6 +136,11 @@ fn build_daemon_config(
             cfg.mode = m.parse::<DaemonMode>()?;
         }
     }
+    if !is_cli_arg(matches, "ebpf_mode") {
+        if let Some(ref em) = args.ebpf_mode {
+            cfg.ebpf_mode = em.parse::<EbpfMode>()?;
+        }
+    }
     if !is_cli_arg(matches, "trigger_sock") {
         if let Some(ref p) = args.trigger_sock {
             if !p.is_empty() {
@@ -172,6 +185,11 @@ fn build_daemon_config(
     if is_cli_arg(matches, "mode") {
         if let Some(ref m) = args.mode {
             cfg.mode = m.parse::<DaemonMode>()?;
+        }
+    }
+    if is_cli_arg(matches, "ebpf_mode") {
+        if let Some(ref em) = args.ebpf_mode {
+            cfg.ebpf_mode = em.parse::<EbpfMode>()?;
         }
     }
     if is_cli_arg(matches, "trigger_sock") {
@@ -221,6 +239,9 @@ fn build_daemon_config(
     if let Some(ref proc_root) = args.proc_root {
         cfg.proc_root = proc_root.clone();
     }
+    if let Some(ref sys_root) = args.sys_root {
+        cfg.sys_root = sys_root.clone();
+    }
     if is_cli_arg(matches, "shadow_sim") {
         if let Some(v) = args.shadow_sim {
             cfg.shadow_sim = v;
@@ -267,6 +288,8 @@ async fn main() -> anyhow::Result<()> {
         info!(
             version = env!("CARGO_PKG_VERSION"),
             mode = %status.mode,
+            ebpf_mode = %status.ebpf_mode,
+            ebpf_effective_tier = %status.ebpf_effective_tier,
             trigger_sock = %status.trigger_sock,
             caplock_sock = %status.caplock_sock,
             node_pubkey = %status.node_pubkey_hex,
@@ -436,5 +459,83 @@ metrics_addr = "127.0.0.1:9464"
         assert!(parse_and_build(&["bulkheadd", "--max-collateral", "1.5"]).is_err());
         assert!(parse_and_build(&["bulkheadd", "--max-collateral", "NaN"]).is_err());
         assert!(parse_and_build(&["bulkheadd", "--max-blast-pct", "150.0"]).is_err());
+
+        // 7. Invalid --ebpf-mode
+        assert!(parse_and_build(&["bulkheadd", "--ebpf-mode", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn bulkheadd_ebpf_mode_precedence_cli_over_config_and_sys_root_wiring() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("ebpf.toml");
+        fs::write(
+            &cfg_path,
+            "[daemon]\nebpf_mode = \"strict\"\nsys_root = \"/tmp/toml-sys\"\n",
+        )
+        .expect("write toml");
+
+        let parse_and_build = |argv: &[&str]| -> anyhow::Result<DaemonConfig> {
+            let matches = DaemonArgs::command().try_get_matches_from(argv)?;
+            let args = DaemonArgs::from_arg_matches(&matches)?;
+            build_daemon_config(&args, &matches)
+        };
+
+        // 1. Default when neither CLI nor config is provided -> EbpfMode::Auto
+        let default_cfg = parse_and_build(&["bulkheadd"]).expect("default");
+        assert_eq!(default_cfg.ebpf_mode, EbpfMode::Auto);
+        assert_eq!(default_cfg.sys_root, PathBuf::from("/sys"));
+
+        // 2. `--config` alone preserves `ebpf_mode = "strict"` & `sys_root` without clap clobber
+        let from_toml = parse_and_build(&["bulkheadd", "--config", cfg_path.to_str().expect("u8")])
+            .expect("from toml");
+        assert_eq!(from_toml.ebpf_mode, EbpfMode::Strict);
+        assert_eq!(from_toml.sys_root, PathBuf::from("/tmp/toml-sys"));
+
+        // 3. Explicit CLI `--ebpf-mode` and `--sys-root` override `--config`
+        let cli_override = parse_and_build(&[
+            "bulkheadd",
+            "--config",
+            cfg_path.to_str().expect("u8"),
+            "--ebpf-mode",
+            "userspace",
+            "--sys-root",
+            "/tmp/cli-sys",
+        ])
+        .expect("cli override");
+        assert_eq!(cli_override.ebpf_mode, EbpfMode::Userspace);
+        assert_eq!(cli_override.sys_root, PathBuf::from("/tmp/cli-sys"));
+    }
+
+    #[test]
+    fn bulkheadd_flat_toml_ebpf_mode_and_cli_auto_override_work_cleanly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("flat_ebpf.toml");
+        fs::write(
+            &cfg_path,
+            "ebpf_mode = \"userspace\"\nsys_root = \"/tmp/flat-sys\"\n",
+        )
+        .expect("write");
+
+        let parse_and_build = |argv: &[&str]| -> anyhow::Result<DaemonConfig> {
+            let matches = DaemonArgs::command().try_get_matches_from(argv)?;
+            let args = DaemonArgs::from_arg_matches(&matches)?;
+            build_daemon_config(&args, &matches)
+        };
+
+        let from_flat = parse_and_build(&["bulkheadd", "--config", cfg_path.to_str().expect("u8")])
+            .expect("flat");
+        assert_eq!(from_flat.ebpf_mode, EbpfMode::Userspace);
+        assert_eq!(from_flat.sys_root, PathBuf::from("/tmp/flat-sys"));
+
+        let back_to_auto = parse_and_build(&[
+            "bulkheadd",
+            "--config",
+            cfg_path.to_str().expect("u8"),
+            "--ebpf-mode",
+            "auto",
+        ])
+        .expect("auto override");
+        assert_eq!(back_to_auto.ebpf_mode, EbpfMode::Auto);
+        assert_eq!(back_to_auto.sys_root, PathBuf::from("/tmp/flat-sys"));
     }
 }

@@ -45,7 +45,7 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } bulkhead_canary_inodes SEC(".maps");
 
-static __always_inline __u64 actplane_inode_obj_id(struct inode *inode)
+static __noinline __u64 actplane_inode_obj_id(struct inode *inode)
 {
 	struct super_block *sb;
 	__u32 dev = 0;
@@ -169,10 +169,138 @@ static __noinline int actplane_check_backpressure(__u64 cgroup_id,
 
 	/* Cgroup exceeded window quota while ringbuf >= 70% full */
 	__sync_fetch_and_add(&cfg->throttled_count, 1U);
-	if (cfg->enforce_pace)
-		return -EBUSY;
+	{
+		struct bulkhead_rb_stats *st = bulkhead_rb_stats_get();
+
+		if (cfg->enforce_pace) {
+			if (st)
+				st->backpressure_paced++;
+			return -EBUSY;
+		}
+		if (st)
+			st->backpressure_throttled++;
+	}
 
 	return 1;
+}
+
+/* 4-argument __noinline FORK emitter (r1..r4) eliminating caller register
+ * spills in `actplane_task_alloc` while preserving explicit child pid_tgid. */
+static __noinline int bulkhead_emit_edge_fork(
+	const struct task_taint_ctx *child_ctx,
+	__u64 child_pid_tgid,
+	__u64 parent_pid_tgid,
+	__u8  flags)
+{
+	if (child_ctx) {
+		if (child_ctx->shared_daemon)
+			flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
+		if (child_ctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
+			flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+	}
+	return bulkhead_emit_edge_tctx(child_ctx, child_pid_tgid,
+				       parent_pid_tgid, BULKHEAD_OP_FORK, flags);
+}
+
+/* Shared 4-argument __noinline telemetry emitter deduplicating taint flags
+ * and parent resolution across bprm/file_open/socket_connect/mmap hooks. */
+static __noinline void actplane_emit_tainted_edge(
+	const struct task_taint_ctx *tctx,
+	__u64 obj_id,
+	__u8  op_code,
+	__u8  edge_flags)
+{
+	__u64 parent_pid_tgid;
+
+	if (tctx) {
+		if (tctx->shared_daemon)
+			edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
+		if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
+			edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+	}
+	if (tctx && tctx->parent_pid_tgid) {
+		parent_pid_tgid = tctx->parent_pid_tgid;
+	} else {
+		struct task_struct *cur = bpf_get_current_task_btf();
+		parent_pid_tgid = bulkhead_get_parent_pid_tgid(cur);
+	}
+	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
+				op_code, edge_flags);
+}
+
+/* Shared 4-argument __noinline IPv4/IPv6 dual-stack sockaddr parser & IMDS tagger */
+static __noinline __u64 actplane_parse_sockaddr(struct sockaddr *address,
+						int addrlen,
+						struct sock *sk,
+						__u8 *out_flags)
+{
+	__u16 family;
+
+	if (addrlen < (int)sizeof(struct sockaddr))
+		return 0ULL;
+
+	family = BPF_CORE_READ(address, sa_family);
+	if (family == AF_INET && addrlen >= (int)sizeof(struct sockaddr_in)) {
+		struct sockaddr_in *sin = (struct sockaddr_in *)address;
+		__u16 dport = BPF_CORE_READ(sin, sin_port);
+		__u32 daddr = BPF_CORE_READ(sin, sin_addr.s_addr);
+
+		if (daddr == bpf_htonl(BULKHEAD_IMDS_IPV4_HOST))
+			*out_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+		return ((__u64)AF_INET << 48) | ((__u64)dport << 32) | (__u64)daddr;
+	}
+	if (family == AF_INET6 && addrlen >= (int)sizeof(struct sockaddr_in6)) {
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)address;
+		struct in6_addr addr6 = {};
+		__u16 dport = BPF_CORE_READ(sin6, sin6_port);
+		__u32 w0, w1, w2, w3;
+
+		BPF_CORE_READ_INTO(&addr6, sin6, sin6_addr);
+		w0 = addr6.in6_u.u6_addr32[0];
+		w1 = addr6.in6_u.u6_addr32[1];
+		w2 = addr6.in6_u.u6_addr32[2];
+		w3 = addr6.in6_u.u6_addr32[3];
+		if (bulkhead_ipv6_is_mapped_v4(w0, w1, w2)) {
+			if (w3 == bpf_htonl(BULKHEAD_IMDS_IPV4_HOST))
+				*out_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+			return ((__u64)AF_INET << 48) |
+			       ((__u64)dport << 32) | (__u64)w3;
+		}
+		if (bulkhead_ipv6_is_ec2_imds(w0, w1, w2, w3))
+			*out_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+		return ((__u64)AF_INET6 << 48) |
+		       ((__u64)dport << 32) |
+		       (__u64)bulkhead_ipv6_fold32(w0, w1, w2, w3);
+	}
+	return ((__u64)family << 48) | (__u64)(unsigned long)sk;
+}
+
+/* Shared 4-argument __noinline inode->task CoW/pipe taint merge helper
+ * deduplicating identical merge logic across bprm_check_security & file_open. */
+static __noinline struct task_taint_ctx *
+actplane_merge_inode_taint(struct task_struct *cur,
+			   struct task_taint_ctx *tctx,
+			   const struct inode_taint_ctx *ictx,
+			   __u64 cgroup_id)
+{
+	if (!ictx)
+		return tctx;
+	if (ictx->writer_cgroup_id != 0ULL && ictx->writer_cgroup_id != cgroup_id)
+		return tctx;
+	if (!tctx)
+		tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL,
+					    BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!tctx)
+		return NULL;
+
+	if (tctx->lineage_epoch == 0ULL)
+		tctx->lineage_epoch = ictx->lineage_epoch;
+	tctx->taint_c |= ictx->taint_c;
+	tctx->taint_i = bulkhead_apply_hard_split(
+		tctx->taint_c, (__u16)(tctx->taint_i | ictx->taint_i));
+	tctx->ancestor_pinned = 1U;
+	tctx->last_stamp_ns = bpf_ktime_get_ns();
+	return tctx;
 }
 
 SEC("lsm/task_alloc")
@@ -227,19 +355,10 @@ int BPF_PROG(actplane_task_alloc, struct task_struct *task,
 
 	actplane_check_backpressure(bpf_get_current_cgroup_id(), 1, &bp_flag);
 	edge_flags |= bp_flag;
-	if (child_ctx->shared_daemon)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
-	if (child_ctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
 
 	/* Ancestor-pinned FORK edge is never dropped under backpressure */
-	bulkhead_emit_edge(child_pid_tgid, parent_pid_tgid, 0ULL,
-			   child_ctx->lineage_epoch,
-			   child_ctx->taint_c,
-			   child_ctx->taint_i,
-			   BULKHEAD_OP_FORK,
-			   edge_flags,
-			   child_ctx->lineage_flags);
+	bulkhead_emit_edge_fork(child_ctx, child_pid_tgid, parent_pid_tgid,
+				edge_flags);
 	return 0;
 }
 
@@ -254,7 +373,6 @@ int BPF_PROG(actplane_bprm_check_security, struct linux_binprm *bprm, int ret)
 	struct inode_taint_ctx *ictx;
 	__u64 cgroup_id;
 	__u64 obj_id = 0ULL;
-	__u64 parent_pid_tgid;
 	__u8 edge_flags = 0;
 	__u8 bp_flag = 0;
 	unsigned long magic = 0;
@@ -283,43 +401,21 @@ int BPF_PROG(actplane_bprm_check_security, struct linux_binprm *bprm, int ret)
 	tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL, 0);
 
 	/* If executed binary/script inode is tainted (CoW drop/memfd), stamp task */
-	if (ictx && (ictx->writer_cgroup_id == 0ULL || ictx->writer_cgroup_id == cgroup_id)) {
-		if (!tctx)
-			tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL,
-						    BPF_LOCAL_STORAGE_GET_F_CREATE);
-		if (tctx) {
-			if (tctx->lineage_epoch == 0ULL)
-				tctx->lineage_epoch = ictx->lineage_epoch;
-			tctx->taint_c |= ictx->taint_c;
-			tctx->taint_i = bulkhead_apply_hard_split(
-				tctx->taint_c, (__u16)(tctx->taint_i | ictx->taint_i));
-			tctx->ancestor_pinned = 1U;
-			tctx->last_stamp_ns = bpf_ktime_get_ns();
-		}
-	}
+	if (ictx)
+		tctx = actplane_merge_inode_taint(cur, tctx, ictx, cgroup_id);
 
 	/* Emit ancestor-pinned EXEC edge for tainted lineages or anonymous execs */
 	if (!tctx && (edge_flags & BULKHEAD_EDGE_FLAG_ANON_EXEC) == 0U)
 		return 0;
 
-	parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-				  ? tctx->parent_pid_tgid
-				  : bulkhead_get_parent_pid_tgid(cur);
-
 	actplane_check_backpressure(cgroup_id, 1, &bp_flag);
 	edge_flags |= bp_flag;
-	if (tctx) {
-		if (tctx->shared_daemon)
-			edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
-		if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
-			edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
-	}
 
-	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-				(edge_flags & BULKHEAD_EDGE_FLAG_ANON_EXEC)
-					? BULKHEAD_OP_MEMFD
-					: BULKHEAD_OP_EXEC,
-				edge_flags);
+	actplane_emit_tainted_edge(tctx, obj_id,
+				   (edge_flags & BULKHEAD_EDGE_FLAG_ANON_EXEC)
+					   ? BULKHEAD_OP_MEMFD
+					   : BULKHEAD_OP_EXEC,
+				   edge_flags);
 	return 0;
 }
 
@@ -333,10 +429,8 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 	__u32 *canary_tag;
 	__u64 cgroup_id;
 	__u64 obj_id;
-	__u64 parent_pid_tgid;
 	__u32 f_flags;
 	__u16 inode_scope_flags = 0;
-	__u8 edge_flags = 0;
 	__u8 bp_flag = 0;
 	int bp_rc;
 	int is_write;
@@ -369,20 +463,9 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 			tctx->ancestor_pinned = 1U;
 			if (tctx->fsm_state < BULKHEAD_FSM_EXFIL_ATTEMPT)
 				tctx->fsm_state = BULKHEAD_FSM_EXFIL_ATTEMPT;
-			parent_pid_tgid = tctx->parent_pid_tgid
-						  ? tctx->parent_pid_tgid
-						  : bulkhead_get_parent_pid_tgid(cur);
-			bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-						BULKHEAD_OP_CANARY,
-						BULKHEAD_EDGE_FLAG_SOFT_FENCED);
-		} else {
-			parent_pid_tgid = bulkhead_get_parent_pid_tgid(cur);
-			bulkhead_emit_edge(bpf_get_current_pid_tgid(),
-					   parent_pid_tgid, obj_id,
-					   0ULL, 0U, BULKHEAD_TAINT_I_VIOLATION,
-					   BULKHEAD_OP_CANARY,
-					   BULKHEAD_EDGE_FLAG_SOFT_FENCED, 0U);
 		}
+		actplane_emit_tainted_edge(tctx, obj_id, BULKHEAD_OP_CANARY,
+					   BULKHEAD_EDGE_FLAG_SOFT_FENCED);
 		return 0;
 	}
 
@@ -405,25 +488,9 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 		}
 	} else {
 		ictx = bpf_inode_storage_get(&bulkhead_inode_taint, inode, NULL, 0);
-		if (ictx) {
-			cgroup_id = bpf_get_current_cgroup_id();
-			if (ictx->writer_cgroup_id == 0ULL ||
-			    ictx->writer_cgroup_id == cgroup_id) {
-				if (!tctx)
-					tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL,
-								    BPF_LOCAL_STORAGE_GET_F_CREATE);
-				if (tctx) {
-					if (tctx->lineage_epoch == 0ULL)
-						tctx->lineage_epoch = ictx->lineage_epoch;
-					tctx->taint_c |= ictx->taint_c;
-					tctx->taint_i = bulkhead_apply_hard_split(
-						tctx->taint_c,
-						(__u16)(tctx->taint_i | ictx->taint_i));
-					tctx->ancestor_pinned = 1U;
-					tctx->last_stamp_ns = bpf_ktime_get_ns();
-				}
-			}
-		}
+		if (ictx)
+			tctx = actplane_merge_inode_taint(
+				cur, tctx, ictx, bpf_get_current_cgroup_id());
 	}
 
 	if (!tctx)
@@ -437,17 +504,7 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 	if (bp_rc > 0)
 		return 0;
 
-	edge_flags |= bp_flag;
-	if (tctx->shared_daemon)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
-	if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
-
-	parent_pid_tgid = tctx->parent_pid_tgid
-				  ? tctx->parent_pid_tgid
-				  : bulkhead_get_parent_pid_tgid(cur);
-	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-				BULKHEAD_OP_OPEN, edge_flags);
+	actplane_emit_tainted_edge(tctx, obj_id, BULKHEAD_OP_OPEN, bp_flag);
 	return 0;
 }
 
@@ -459,8 +516,6 @@ int BPF_PROG(actplane_socket_connect, struct socket *sock,
 	struct task_taint_ctx *tctx;
 	struct sock *sk;
 	__u64 obj_id = 0ULL;
-	__u64 parent_pid_tgid;
-	__u16 family = 0;
 	__u8 edge_flags = 0;
 	__u8 bp_flag = 0;
 
@@ -476,33 +531,15 @@ int BPF_PROG(actplane_socket_connect, struct socket *sock,
 	if (sk)
 		obj_id = (__u64)BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
 
-	if (obj_id == 0ULL && addrlen >= (int)sizeof(struct sockaddr)) {
-		family = BPF_CORE_READ(address, sa_family);
-		if (family == AF_INET && addrlen >= (int)sizeof(struct sockaddr_in)) {
-			struct sockaddr_in *sin = (struct sockaddr_in *)address;
-			__u16 dport = BPF_CORE_READ(sin, sin_port);
-			__u32 daddr = BPF_CORE_READ(sin, sin_addr.s_addr);
-			obj_id = ((__u64)family << 48) | ((__u64)dport << 32) | (__u64)daddr;
-		} else {
-			obj_id = ((__u64)family << 48) | (__u64)(unsigned long)sk;
-		}
-	}
+	if (obj_id == 0ULL)
+		obj_id = actplane_parse_sockaddr(address, addrlen, sk, &edge_flags);
 
 	/* Pin egress lineage so ancestor DAG stays intact under backpressure */
 	tctx->ancestor_pinned = 1U;
 	actplane_check_backpressure(bpf_get_current_cgroup_id(), 1, &bp_flag);
 	edge_flags |= bp_flag;
-	if (tctx->shared_daemon)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
-	if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
 
-	parent_pid_tgid = tctx->parent_pid_tgid
-				  ? tctx->parent_pid_tgid
-				  : bulkhead_get_parent_pid_tgid(cur);
-
-	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-				BULKHEAD_OP_CONNECT, edge_flags);
+	actplane_emit_tainted_edge(tctx, obj_id, BULKHEAD_OP_CONNECT, edge_flags);
 	return 0;
 }
 
@@ -514,7 +551,6 @@ int BPF_PROG(actplane_mmap_file, struct file *file, unsigned long reqprot,
 	struct task_taint_ctx *tctx;
 	struct inode *inode = NULL;
 	__u64 obj_id = 0ULL;
-	__u64 parent_pid_tgid;
 	__u8 edge_flags = 0;
 	__u8 bp_flag = 0;
 
@@ -540,19 +576,8 @@ int BPF_PROG(actplane_mmap_file, struct file *file, unsigned long reqprot,
 
 	actplane_check_backpressure(bpf_get_current_cgroup_id(), 1, &bp_flag);
 	edge_flags |= bp_flag;
-	if (tctx) {
-		if (tctx->shared_daemon)
-			edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
-		if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
-			edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
-	}
 
-	parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-				  ? tctx->parent_pid_tgid
-				  : bulkhead_get_parent_pid_tgid(cur);
-
-	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
-				BULKHEAD_OP_MMAP_X, edge_flags);
+	actplane_emit_tainted_edge(tctx, obj_id, BULKHEAD_OP_MMAP_X, edge_flags);
 	return 0;
 }
 

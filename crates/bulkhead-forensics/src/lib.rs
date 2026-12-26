@@ -12,6 +12,8 @@
 //!   verifier (`verify_forensic_bundle`) producing Ed25519-signed [`bulkhead_protocol::EuCraIncidentBundleV1`]
 //!   (`EU-2024-2847` `<24h`), DSSE-signed [`bulkhead_protocol::OcsfSecurityFinding`], signed
 //!   [`bulkhead_protocol::CausalSubgraph`], and an RFC 6962 BLAKE3 Merkle manifest.
+//! - [`timeline`]: Chronological forensic timeline reconstruction, blast-radius scoring,
+//!   injection-safe Mermaid `flowchart LR` visualization, and deterministic cross-bundle diffing.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +21,7 @@ pub mod bundle;
 pub mod error;
 pub mod persistence;
 pub mod proc_inspector;
+pub mod timeline;
 
 /// Regulatory reporting deadline in hours for active-exploitation EU CRA bundles (`EU-2024-2847`).
 pub const EU_CRA_EARLY_WARNING_HOURS: u32 = bulkhead_protocol::EU_CRA_EARLY_WARNING_HOURS;
@@ -50,6 +53,14 @@ pub use proc_inspector::{
     ProcInspector, ProcInspectorConfig, ProcessForensicSnapshot, ProcessStatus, DEFAULT_MAX_FDS,
     DEFAULT_MAX_IMAGE_CAPTURE_BYTES, DEFAULT_MAX_IMAGE_HASH_BYTES, DEFAULT_MAX_MAPS_BYTES,
     DEFAULT_MAX_TEXT_FILE_BYTES, REDACTED_ENV_VALUE,
+};
+pub use timeline::{
+    diff_forensic_bundles, load_forensic_bundle_bytes_for_analysis,
+    load_forensic_bundle_bytes_for_analysis_with_limit, load_forensic_bundle_for_analysis,
+    reconstruct_forensic_timeline, sanitize_mermaid_label, BlastRadiusDelta, BlastRadiusSummary,
+    DiffEdgeEntry, DiffFilelessMarker, DiffNodeEntry, DiffPersistenceArtifact, ForensicBundleDiff,
+    ForensicTimeline, LoadedForensicBundle, PersistenceShaChange, TaintEscalationEntry,
+    TimelineEvent, TimelineEventKind, FORENSIC_DIFF_SCHEMA_V1, FORENSIC_TIMELINE_SCHEMA_V1,
 };
 
 #[cfg(test)]

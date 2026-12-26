@@ -2,8 +2,8 @@ apiVersion: v2
 name: bulkhead
 description: BULKHEAD — Verifier-safe Linux eBPF CO-RE Causal Flight Recorder & Sub-200ms Min-Cut Containment DaemonSet (zero Ring-0 kernel modules).
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/xonoxitron/bulkhead
 sources:
   - https://github.com/xonoxitron/bulkhead

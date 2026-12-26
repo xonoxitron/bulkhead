@@ -19,8 +19,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
+pub mod drift;
 pub mod error;
 pub mod ram_kev;
+pub mod selective_elf;
 pub mod shadow_gate;
 pub mod shield;
 pub mod watchdog;
@@ -31,12 +34,32 @@ pub const MAX_BEE_SHIELD_TTL_DAYS: u16 = 14;
 /// Maximum local autonomous watchdog detachment latency in milliseconds.
 pub const MAX_WATCHDOG_DETACH_MS: u64 = 10;
 
+pub use cache::{
+    compute_entries_blake3, read_cache_envelope, write_cache_envelope_atomic, DiskCacheEntry,
+    RamKevDiskCacheEnvelope, MAX_DISK_CACHE_READ_BYTES, RAM_KEV_CACHE_SCHEMA_V1,
+    RAM_KEV_CACHE_VERSION_V1,
+};
+pub use drift::{
+    build_host_baseline_from_owned, build_host_baseline_from_shared,
+    build_host_inventory_from_owned, build_host_inventory_from_shared,
+    compute_drift_report_from_owned, compute_drift_report_from_shared, load_host_baseline_file,
+    load_host_baseline_json, save_host_baseline_file, BuildIdDrift, DeletedMappingRecord,
+    DriftSeverity, DriftedElf, DtNeededDrift, HostLibraryBaseline, HostLibraryEntry,
+    MemfdMappingRecord, RamKevDriftReport, HOST_LIBRARY_BASELINE_SCHEMA_V1,
+    MAX_BASELINE_FILE_BYTES,
+};
 pub use error::KevError;
 pub use ram_kev::{
     infer_library_patterns_from_purl, inspect_elf_bytes, inspect_elf_file, parse_proc_maps,
-    ElfCacheKey, ElfCacheStats, ElfObjectInfo, KevAdvisory, KevCatalog, KevReachabilityStatus,
-    ProcMapRegion, ProcessRamSnapshot, RamKevFinding, RamKevProfiler, RamKevReport,
-    SharedProcessRamSnapshot, DEFAULT_MAX_ELF_CACHE_ENTRIES, MAX_ELF_READ_BYTES,
+    scan_proc_maps_exec_bytes, ElfCacheKey, ElfCacheStats, ElfObjectInfo, FastExecMapsScan,
+    KevAdvisory, KevCatalog, KevReachabilityStatus, ProcMapRegion, ProcessRamSnapshot,
+    RamKevFinding, RamKevProfiler, RamKevReport, SharedProcessRamSnapshot,
+    DEFAULT_MAX_ELF_CACHE_ENTRIES, MAX_ELF_READ_BYTES,
+};
+pub use selective_elf::{
+    inspect_elf_file_selective, inspect_elf_reader, inspect_elf_reader_selective_only,
+    BoundedElfReader, SelectiveElfResult, MAX_GNU_HASH_CHAIN_WALK, MAX_SELECTIVE_ELF_BYTES,
+    MAX_SELECTIVE_ELF_FILE_SIZE, SELECTIVE_ELF_META_DOMAIN_SEP, SELECTIVE_ELF_THRESHOLD_BYTES,
 };
 pub use shadow_gate::{
     ExploitSample, ShadowGateEvaluator, ShadowGateVerdict, ShadowRejectionReason,
@@ -3054,16 +3077,26 @@ mod tests {
             .unwrap_or(path);
         let looks_so = fname.ends_with(".so") || fname.contains(".so.");
         let is_shared_library = soname.is_some() || (elf.header.e_type == ET_DYN && looks_so);
+        let mut dt_rpath = Vec::new();
+        for raw in elf.rpaths.iter().chain(elf.runpaths.iter()) {
+            for seg in raw.split(':') {
+                if !seg.is_empty() {
+                    dt_rpath.push(seg.to_owned());
+                }
+            }
+        }
         ElfObjectInfo {
             path: path.to_owned(),
             build_id,
             file_blake3: bulkhead_protocol::blake3_digest_str(bytes),
             soname,
             dt_needed,
+            dt_rpath,
             exported_symbols,
             imported_symbols,
             is_shared_library,
             is_64: elf.is_64,
+            selective_digest: false,
         }
     }
 
@@ -3654,5 +3687,2170 @@ mod tests {
         assert_eq!(r_shared.reachable_in_ram_count, 2);
         assert_eq!(r_shared.loaded_symbol_unused_count, 1);
         assert_eq!(r_shared.on_disk_not_mapped_count, 17);
+    }
+
+    // =========================================================================
+    // v0.3.0 Selective-Read ELF64/32, Zero-Alloc Byte Maps, Persistent Disk
+    // Cache, and Host Library Drift Test Suite (+19 tests)
+    // =========================================================================
+
+    struct CustomElfSpec<'a> {
+        big_endian: bool,
+        vaddr_bias: u64,
+        build_id: Option<&'a [u8]>,
+        include_pt_note: bool,
+        soname: Option<&'a str>,
+        dt_needed: &'a [&'a str],
+        dt_rpath: Option<&'a str>,
+        dt_runpath: Option<&'a str>,
+        exported_syms: &'a [&'a str],
+        imported_syms: &'a [&'a str],
+        use_gnu_hash: bool,
+        use_sysv_hash: bool,
+        strip_shdrs: bool,
+        pad_to_size: usize,
+    }
+
+    fn write_u16_e(out: &mut Vec<u8>, v: u16, be: bool) {
+        if be {
+            out.extend_from_slice(&v.to_be_bytes());
+        } else {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn write_u32_e(out: &mut Vec<u8>, v: u32, be: bool) {
+        if be {
+            out.extend_from_slice(&v.to_be_bytes());
+        } else {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn write_u64_e(out: &mut Vec<u8>, v: u64, be: bool) {
+        if be {
+            out.extend_from_slice(&v.to_be_bytes());
+        } else {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn build_synthetic_elf64_custom(spec: &CustomElfSpec<'_>) -> Vec<u8> {
+        let be = spec.big_endian;
+        let mut buf = Vec::new();
+        let ehdr_size: usize = 64;
+        let phentsize: usize = 56;
+        let has_pt_note = spec.build_id.is_some() && spec.include_pt_note;
+        let phnum: u16 = if has_pt_note { 3 } else { 2 };
+        let ph_end = ehdr_size + usize::from(phnum) * phentsize;
+        buf.resize(ph_end, 0);
+
+        let align_to = |v: &mut Vec<u8>, align: usize| {
+            let rem = v.len() % align;
+            if rem != 0 {
+                v.resize(v.len() + (align - rem), 0);
+            }
+        };
+
+        // Start PT_LOAD at file offset 0x1000 when vaddr_bias != 0 to exercise p_vaddr != p_offset.
+        let load_file_off = if spec.vaddr_bias != 0 {
+            0x1000usize
+        } else {
+            0usize
+        };
+        if buf.len() < load_file_off {
+            buf.resize(load_file_off, 0);
+        }
+        let to_vaddr =
+            |file_off: usize| -> u64 { spec.vaddr_bias + (file_off - load_file_off) as u64 };
+
+        // 1. Optional note
+        align_to(&mut buf, 4);
+        let note_off = buf.len();
+        let note_len = if let Some(bid) = spec.build_id {
+            write_u32_e(&mut buf, 4, be);
+            write_u32_e(&mut buf, bid.len() as u32, be);
+            write_u32_e(&mut buf, 3, be); // NT_GNU_BUILD_ID
+            buf.extend_from_slice(b"GNU\0");
+            buf.extend_from_slice(bid);
+            align_to(&mut buf, 4);
+            buf.len() - note_off
+        } else {
+            0
+        };
+
+        // 2. .dynstr
+        let dynstr_off = buf.len();
+        buf.push(0);
+        let add_str = |s: &str, out: &mut Vec<u8>| -> u32 {
+            let rel = (out.len() - dynstr_off) as u32;
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+            rel
+        };
+        let soname_idx = spec.soname.map(|s| add_str(s, &mut buf));
+        let rpath_idx = spec.dt_rpath.map(|s| add_str(s, &mut buf));
+        let runpath_idx = spec.dt_runpath.map(|s| add_str(s, &mut buf));
+        let needed_indices: Vec<u32> = spec
+            .dt_needed
+            .iter()
+            .map(|s| add_str(s, &mut buf))
+            .collect();
+        let export_indices: Vec<u32> = spec
+            .exported_syms
+            .iter()
+            .map(|s| add_str(s, &mut buf))
+            .collect();
+        let import_indices: Vec<u32> = spec
+            .imported_syms
+            .iter()
+            .map(|s| add_str(s, &mut buf))
+            .collect();
+        let dynstr_size = buf.len() - dynstr_off;
+
+        // 3. .dynsym (Elf64_Sym = 24 bytes each)
+        align_to(&mut buf, 8);
+        let dynsym_off = buf.len();
+        buf.extend_from_slice(&[0u8; 24]);
+        let push_sym = |out: &mut Vec<u8>, name_idx: u32, shndx: u16, value: u64, size: u64| {
+            write_u32_e(out, name_idx, be);
+            out.push((1u8 << 4) | 2u8);
+            out.push(0);
+            write_u16_e(out, shndx, be);
+            write_u64_e(out, value, be);
+            write_u64_e(out, size, be);
+        };
+        for &name_idx in &import_indices {
+            push_sym(&mut buf, name_idx, 0, 0, 0);
+        }
+        for (i, &name_idx) in export_indices.iter().enumerate() {
+            push_sym(&mut buf, name_idx, 1, 0x2000 + (i as u64) * 16, 16);
+        }
+        let dynsym_size = buf.len() - dynsym_off;
+        let total_dynsyms = (1 + import_indices.len() + export_indices.len()) as u32;
+
+        // 3a. Optional DT_GNU_HASH
+        align_to(&mut buf, 8);
+        let gnu_hash_off = if spec.use_gnu_hash {
+            let off = buf.len();
+            let symoffset = 1u32;
+            let chain_len = total_dynsyms.saturating_sub(symoffset);
+            write_u32_e(&mut buf, 1, be); // nbuckets
+            write_u32_e(&mut buf, symoffset, be); // symoffset
+            write_u32_e(&mut buf, 1, be); // bloom_size
+            write_u32_e(&mut buf, 0, be); // bloom_shift
+            write_u64_e(&mut buf, 0xffff_ffff_ffff_ffff, be); // bloom[0]
+            write_u32_e(&mut buf, if chain_len > 0 { symoffset } else { 0 }, be); // bucket[0]
+            for i in 0..chain_len {
+                let hash_val = if i + 1 == chain_len {
+                    0x1234_5671
+                } else {
+                    0x1234_5670
+                };
+                write_u32_e(&mut buf, hash_val, be);
+            }
+            Some(off)
+        } else {
+            None
+        };
+
+        // 3b. Optional SysV DT_HASH
+        align_to(&mut buf, 4);
+        let sysv_hash_off = if spec.use_sysv_hash {
+            let off = buf.len();
+            write_u32_e(&mut buf, 1, be); // nbucket
+            write_u32_e(&mut buf, total_dynsyms, be); // nchain
+            write_u32_e(&mut buf, 0, be); // bucket[0]
+            for _ in 0..total_dynsyms {
+                write_u32_e(&mut buf, 0, be);
+            }
+            Some(off)
+        } else {
+            None
+        };
+
+        // 4. .dynamic
+        align_to(&mut buf, 8);
+        let dynamic_off = buf.len();
+        let push_dyn = |out: &mut Vec<u8>, tag: u64, val: u64| {
+            write_u64_e(out, tag, be);
+            write_u64_e(out, val, be);
+        };
+        for &idx in &needed_indices {
+            push_dyn(&mut buf, 1, u64::from(idx)); // DT_NEEDED
+        }
+        if let Some(idx) = soname_idx {
+            push_dyn(&mut buf, 14, u64::from(idx)); // DT_SONAME
+        }
+        if let Some(idx) = rpath_idx {
+            push_dyn(&mut buf, 15, u64::from(idx)); // DT_RPATH
+        }
+        if let Some(idx) = runpath_idx {
+            push_dyn(&mut buf, 29, u64::from(idx)); // DT_RUNPATH
+        }
+        if let Some(off) = gnu_hash_off {
+            push_dyn(&mut buf, 0x6fff_fef5, to_vaddr(off)); // DT_GNU_HASH
+        }
+        if let Some(off) = sysv_hash_off {
+            push_dyn(&mut buf, 4, to_vaddr(off)); // DT_HASH
+        }
+        push_dyn(&mut buf, 5, to_vaddr(dynstr_off)); // DT_STRTAB
+        push_dyn(&mut buf, 6, to_vaddr(dynsym_off)); // DT_SYMTAB
+        push_dyn(&mut buf, 10, dynstr_size as u64); // DT_STRSZ
+        push_dyn(&mut buf, 11, 24); // DT_SYMENT
+        push_dyn(&mut buf, 0, 0); // DT_NULL
+        let dynamic_size = buf.len() - dynamic_off;
+        let load_end = buf.len();
+
+        // Optional payload padding BEFORE section headers (simulating multi-MiB .text/.rodata)
+        if buf.len() < spec.pad_to_size {
+            buf.resize(spec.pad_to_size, 0x90);
+        }
+
+        // 5. .shstrtab + section headers (unless stripped)
+        let (shoff, shnum, shstrndx) = if spec.strip_shdrs {
+            (0usize, 0u16, 0u16)
+        } else {
+            let shstrtab_off = buf.len();
+            buf.push(0);
+            let add_shstr = |s: &str, out: &mut Vec<u8>| -> u32 {
+                let rel = (out.len() - shstrtab_off) as u32;
+                out.extend_from_slice(s.as_bytes());
+                out.push(0);
+                rel
+            };
+            let sh_note_name = add_shstr(".note.gnu.build-id", &mut buf);
+            let sh_dynstr_name = add_shstr(".dynstr", &mut buf);
+            let sh_dynsym_name = add_shstr(".dynsym", &mut buf);
+            let sh_dynamic_name = add_shstr(".dynamic", &mut buf);
+            let sh_shstrtab_name = add_shstr(".shstrtab", &mut buf);
+            let shstrtab_size = buf.len() - shstrtab_off;
+
+            align_to(&mut buf, 8);
+            let shoff = buf.len();
+            #[allow(clippy::too_many_arguments)]
+            let push_shdr = |out: &mut Vec<u8>,
+                             name: u32,
+                             sh_type: u32,
+                             flags: u64,
+                             addr: u64,
+                             offset: u64,
+                             size: u64,
+                             link: u32,
+                             info: u32,
+                             addralign: u64,
+                             entsize: u64| {
+                write_u32_e(out, name, be);
+                write_u32_e(out, sh_type, be);
+                write_u64_e(out, flags, be);
+                write_u64_e(out, addr, be);
+                write_u64_e(out, offset, be);
+                write_u64_e(out, size, be);
+                write_u32_e(out, link, be);
+                write_u32_e(out, info, be);
+                write_u64_e(out, addralign, be);
+                write_u64_e(out, entsize, be);
+            };
+
+            push_shdr(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            push_shdr(
+                &mut buf,
+                sh_note_name,
+                if note_len > 0 { 7 } else { 1 },
+                2,
+                to_vaddr(note_off),
+                note_off as u64,
+                note_len as u64,
+                0,
+                0,
+                4,
+                0,
+            );
+            push_shdr(
+                &mut buf,
+                sh_dynstr_name,
+                3,
+                2,
+                to_vaddr(dynstr_off),
+                dynstr_off as u64,
+                dynstr_size as u64,
+                0,
+                0,
+                1,
+                0,
+            );
+            push_shdr(
+                &mut buf,
+                sh_dynsym_name,
+                11,
+                2,
+                to_vaddr(dynsym_off),
+                dynsym_off as u64,
+                dynsym_size as u64,
+                2,
+                1,
+                8,
+                24,
+            );
+            push_shdr(
+                &mut buf,
+                sh_dynamic_name,
+                6,
+                3,
+                to_vaddr(dynamic_off),
+                dynamic_off as u64,
+                dynamic_size as u64,
+                2,
+                0,
+                8,
+                16,
+            );
+            push_shdr(
+                &mut buf,
+                sh_shstrtab_name,
+                3,
+                0,
+                0,
+                shstrtab_off as u64,
+                shstrtab_size as u64,
+                0,
+                0,
+                1,
+                0,
+            );
+            (shoff, 6u16, 5u16)
+        };
+
+        // Patch ELF64 Header
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[
+            0x7f,
+            b'E',
+            b'L',
+            b'F',
+            2,
+            if be { 2 } else { 1 },
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        write_u16_e(&mut ehdr, 3, be); // ET_DYN
+        write_u16_e(&mut ehdr, if be { 22 } else { 62 }, be); // EM_S390 / EM_X86_64
+        write_u32_e(&mut ehdr, 1, be);
+        write_u64_e(&mut ehdr, 0, be);
+        write_u64_e(&mut ehdr, ehdr_size as u64, be);
+        write_u64_e(&mut ehdr, shoff as u64, be);
+        write_u32_e(&mut ehdr, 0, be);
+        write_u16_e(&mut ehdr, 64, be);
+        write_u16_e(&mut ehdr, 56, be);
+        write_u16_e(&mut ehdr, phnum, be);
+        write_u16_e(&mut ehdr, 64, be);
+        write_u16_e(&mut ehdr, shnum, be);
+        write_u16_e(&mut ehdr, shstrndx, be);
+        buf[0..64].copy_from_slice(&ehdr);
+
+        let write_phdr = |out: &mut [u8],
+                          slot: usize,
+                          p_type: u32,
+                          p_flags: u32,
+                          p_offset: u64,
+                          p_vaddr: u64,
+                          p_filesz: u64,
+                          p_align: u64| {
+            let base = 64 + slot * 56;
+            let mut ph = Vec::with_capacity(56);
+            write_u32_e(&mut ph, p_type, be);
+            write_u32_e(&mut ph, p_flags, be);
+            write_u64_e(&mut ph, p_offset, be);
+            write_u64_e(&mut ph, p_vaddr, be);
+            write_u64_e(&mut ph, p_vaddr, be);
+            write_u64_e(&mut ph, p_filesz, be);
+            write_u64_e(&mut ph, p_filesz, be);
+            write_u64_e(&mut ph, p_align, be);
+            out[base..base + 56].copy_from_slice(&ph);
+        };
+
+        let load_filesz = (load_end - load_file_off) as u64;
+        write_phdr(
+            &mut buf,
+            0,
+            1,
+            5,
+            load_file_off as u64,
+            spec.vaddr_bias,
+            load_filesz,
+            0x1000,
+        );
+        write_phdr(
+            &mut buf,
+            1,
+            2,
+            6,
+            dynamic_off as u64,
+            to_vaddr(dynamic_off),
+            dynamic_size as u64,
+            8,
+        );
+        if has_pt_note {
+            write_phdr(
+                &mut buf,
+                2,
+                4,
+                4,
+                note_off as u64,
+                to_vaddr(note_off),
+                note_len as u64,
+                4,
+            );
+        }
+
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_elf32_custom(
+        big_endian: bool,
+        vaddr_bias: u32,
+        build_id: Option<&[u8]>,
+        soname: Option<&str>,
+        dt_needed: &[&str],
+        dt_rpath: Option<&str>,
+        exported_syms: &[&str],
+        imported_syms: &[&str],
+        pad_to_size: usize,
+    ) -> Vec<u8> {
+        let be = big_endian;
+        let mut buf = Vec::new();
+        let ehdr_size: usize = 52;
+        let phentsize: usize = 32;
+        let phnum: u16 = if build_id.is_some() { 3 } else { 2 };
+        let ph_end = ehdr_size + usize::from(phnum) * phentsize;
+        buf.resize(ph_end, 0);
+
+        let align_to = |v: &mut Vec<u8>, align: usize| {
+            let rem = v.len() % align;
+            if rem != 0 {
+                v.resize(v.len() + (align - rem), 0);
+            }
+        };
+
+        let load_file_off = if vaddr_bias != 0 { 0x1000usize } else { 0usize };
+        if buf.len() < load_file_off {
+            buf.resize(load_file_off, 0);
+        }
+        let to_vaddr = |file_off: usize| -> u32 { vaddr_bias + (file_off - load_file_off) as u32 };
+
+        align_to(&mut buf, 4);
+        let note_off = buf.len();
+        let note_len = if let Some(bid) = build_id {
+            write_u32_e(&mut buf, 4, be);
+            write_u32_e(&mut buf, bid.len() as u32, be);
+            write_u32_e(&mut buf, 3, be);
+            buf.extend_from_slice(b"GNU\0");
+            buf.extend_from_slice(bid);
+            align_to(&mut buf, 4);
+            buf.len() - note_off
+        } else {
+            0
+        };
+
+        let dynstr_off = buf.len();
+        buf.push(0);
+        let add_str = |s: &str, out: &mut Vec<u8>| -> u32 {
+            let rel = (out.len() - dynstr_off) as u32;
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+            rel
+        };
+        let soname_idx = soname.map(|s| add_str(s, &mut buf));
+        let rpath_idx = dt_rpath.map(|s| add_str(s, &mut buf));
+        let needed_indices: Vec<u32> = dt_needed.iter().map(|s| add_str(s, &mut buf)).collect();
+        let export_indices: Vec<u32> = exported_syms.iter().map(|s| add_str(s, &mut buf)).collect();
+        let import_indices: Vec<u32> = imported_syms.iter().map(|s| add_str(s, &mut buf)).collect();
+        let dynstr_size = buf.len() - dynstr_off;
+
+        // Elf32_Sym = 16 bytes
+        align_to(&mut buf, 4);
+        let dynsym_off = buf.len();
+        buf.extend_from_slice(&[0u8; 16]);
+        let push_sym32 = |out: &mut Vec<u8>, name_idx: u32, value: u32, size: u32, shndx: u16| {
+            write_u32_e(out, name_idx, be);
+            write_u32_e(out, value, be);
+            write_u32_e(out, size, be);
+            out.push((1u8 << 4) | 2u8);
+            out.push(0);
+            write_u16_e(out, shndx, be);
+        };
+        for (i, &idx) in export_indices.iter().enumerate() {
+            push_sym32(&mut buf, idx, 0x1000 + (i as u32) * 16, 16, 1);
+        }
+        for &idx in &import_indices {
+            push_sym32(&mut buf, idx, 0, 0, 0);
+        }
+        let dynsym_size = buf.len() - dynsym_off;
+        let total_dynsyms = (1 + export_indices.len() + import_indices.len()) as u32;
+
+        // SysV DT_HASH
+        align_to(&mut buf, 4);
+        let hash_off = buf.len();
+        write_u32_e(&mut buf, 1, be);
+        write_u32_e(&mut buf, total_dynsyms, be);
+        write_u32_e(&mut buf, 0, be);
+        for _ in 0..total_dynsyms {
+            write_u32_e(&mut buf, 0, be);
+        }
+
+        // .dynamic (Elf32_Dyn = 8 bytes)
+        align_to(&mut buf, 4);
+        let dynamic_off = buf.len();
+        let push_dyn32 = |out: &mut Vec<u8>, tag: u32, val: u32| {
+            write_u32_e(out, tag, be);
+            write_u32_e(out, val, be);
+        };
+        for &idx in &needed_indices {
+            push_dyn32(&mut buf, 1, idx);
+        }
+        if let Some(idx) = soname_idx {
+            push_dyn32(&mut buf, 14, idx);
+        }
+        if let Some(idx) = rpath_idx {
+            push_dyn32(&mut buf, 15, idx);
+        }
+        push_dyn32(&mut buf, 4, to_vaddr(hash_off));
+        push_dyn32(&mut buf, 5, to_vaddr(dynstr_off));
+        push_dyn32(&mut buf, 6, to_vaddr(dynsym_off));
+        push_dyn32(&mut buf, 10, dynstr_size as u32);
+        push_dyn32(&mut buf, 11, 16);
+        push_dyn32(&mut buf, 0, 0);
+        let dynamic_size = buf.len() - dynamic_off;
+        let load_end = buf.len();
+
+        if buf.len() < pad_to_size {
+            buf.resize(pad_to_size, 0);
+        }
+
+        let shstrtab_off = buf.len();
+        buf.push(0);
+        let add_shstr = |s: &str, out: &mut Vec<u8>| -> u32 {
+            let rel = (out.len() - shstrtab_off) as u32;
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+            rel
+        };
+        let sh_note_name = add_shstr(".note.gnu.build-id", &mut buf);
+        let sh_dynstr_name = add_shstr(".dynstr", &mut buf);
+        let sh_dynsym_name = add_shstr(".dynsym", &mut buf);
+        let sh_dynamic_name = add_shstr(".dynamic", &mut buf);
+        let sh_shstrtab_name = add_shstr(".shstrtab", &mut buf);
+        let shstrtab_size = buf.len() - shstrtab_off;
+
+        align_to(&mut buf, 4);
+        let shoff = buf.len();
+        #[allow(clippy::too_many_arguments)]
+        let push_shdr32 = |out: &mut Vec<u8>,
+                           name: u32,
+                           sh_type: u32,
+                           flags: u32,
+                           addr: u32,
+                           offset: u32,
+                           size: u32,
+                           link: u32,
+                           info: u32,
+                           addralign: u32,
+                           entsize: u32| {
+            write_u32_e(out, name, be);
+            write_u32_e(out, sh_type, be);
+            write_u32_e(out, flags, be);
+            write_u32_e(out, addr, be);
+            write_u32_e(out, offset, be);
+            write_u32_e(out, size, be);
+            write_u32_e(out, link, be);
+            write_u32_e(out, info, be);
+            write_u32_e(out, addralign, be);
+            write_u32_e(out, entsize, be);
+        };
+        push_shdr32(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        push_shdr32(
+            &mut buf,
+            sh_note_name,
+            if note_len > 0 { 7 } else { 1 },
+            2,
+            to_vaddr(note_off),
+            note_off as u32,
+            note_len as u32,
+            0,
+            0,
+            4,
+            0,
+        );
+        push_shdr32(
+            &mut buf,
+            sh_dynstr_name,
+            3,
+            2,
+            to_vaddr(dynstr_off),
+            dynstr_off as u32,
+            dynstr_size as u32,
+            0,
+            0,
+            1,
+            0,
+        );
+        push_shdr32(
+            &mut buf,
+            sh_dynsym_name,
+            11,
+            2,
+            to_vaddr(dynsym_off),
+            dynsym_off as u32,
+            dynsym_size as u32,
+            2,
+            1,
+            4,
+            16,
+        );
+        push_shdr32(
+            &mut buf,
+            sh_dynamic_name,
+            6,
+            3,
+            to_vaddr(dynamic_off),
+            dynamic_off as u32,
+            dynamic_size as u32,
+            2,
+            0,
+            4,
+            8,
+        );
+        push_shdr32(
+            &mut buf,
+            sh_shstrtab_name,
+            3,
+            0,
+            0,
+            shstrtab_off as u32,
+            shstrtab_size as u32,
+            0,
+            0,
+            1,
+            0,
+        );
+
+        let mut ehdr = Vec::with_capacity(52);
+        ehdr.extend_from_slice(&[
+            0x7f,
+            b'E',
+            b'L',
+            b'F',
+            1, // ELFCLASS32
+            if be { 2 } else { 1 },
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        write_u16_e(&mut ehdr, 3, be); // ET_DYN
+        write_u16_e(&mut ehdr, if be { 8 } else { 3 }, be); // EM_MIPS / EM_386
+        write_u32_e(&mut ehdr, 1, be);
+        write_u32_e(&mut ehdr, 0, be);
+        write_u32_e(&mut ehdr, ehdr_size as u32, be);
+        write_u32_e(&mut ehdr, shoff as u32, be);
+        write_u32_e(&mut ehdr, 0, be);
+        write_u16_e(&mut ehdr, 52, be);
+        write_u16_e(&mut ehdr, 32, be);
+        write_u16_e(&mut ehdr, phnum, be);
+        write_u16_e(&mut ehdr, 40, be);
+        write_u16_e(&mut ehdr, 6, be);
+        write_u16_e(&mut ehdr, 5, be);
+        buf[0..52].copy_from_slice(&ehdr);
+
+        let write_phdr32 = |out: &mut [u8],
+                            slot: usize,
+                            p_type: u32,
+                            p_offset: u32,
+                            p_vaddr: u32,
+                            p_filesz: u32,
+                            p_flags: u32,
+                            p_align: u32| {
+            let base = 52 + slot * 32;
+            let mut ph = Vec::with_capacity(32);
+            write_u32_e(&mut ph, p_type, be);
+            write_u32_e(&mut ph, p_offset, be);
+            write_u32_e(&mut ph, p_vaddr, be);
+            write_u32_e(&mut ph, p_vaddr, be);
+            write_u32_e(&mut ph, p_filesz, be);
+            write_u32_e(&mut ph, p_filesz, be);
+            write_u32_e(&mut ph, p_flags, be);
+            write_u32_e(&mut ph, p_align, be);
+            out[base..base + 32].copy_from_slice(&ph);
+        };
+
+        write_phdr32(
+            &mut buf,
+            0,
+            1,
+            load_file_off as u32,
+            vaddr_bias,
+            (load_end - load_file_off) as u32,
+            5,
+            0x1000,
+        );
+        write_phdr32(
+            &mut buf,
+            1,
+            2,
+            dynamic_off as u32,
+            to_vaddr(dynamic_off),
+            dynamic_size as u32,
+            6,
+            4,
+        );
+        if note_len > 0 {
+            write_phdr32(
+                &mut buf,
+                2,
+                4,
+                note_off as u32,
+                to_vaddr(note_off),
+                note_len as u32,
+                4,
+                4,
+            );
+        }
+
+        buf
+    }
+
+    fn assert_elf_semantic_parity(selective: &ElfObjectInfo, reference: &ElfObjectInfo) {
+        assert_eq!(selective.path, reference.path);
+        assert_eq!(selective.build_id, reference.build_id);
+        assert_eq!(selective.soname, reference.soname);
+        assert_eq!(selective.dt_needed, reference.dt_needed);
+        assert_eq!(selective.dt_rpath, reference.dt_rpath);
+        assert_eq!(selective.exported_symbols, reference.exported_symbols);
+        assert_eq!(selective.imported_symbols, reference.imported_symbols);
+        assert_eq!(selective.is_shared_library, reference.is_shared_library);
+        assert_eq!(selective.is_64, reference.is_64);
+        assert!(bulkhead_protocol::is_valid_blake3_digest(
+            &selective.file_blake3
+        ));
+    }
+
+    // 1. Differential selective-read ELF vs full goblin::elf::Elf::parse on real host binaries
+    #[test]
+    fn selective_elf_matches_full_goblin_on_real_host_binaries() {
+        let maps = fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        let regions = parse_proc_maps(&maps).expect("parse maps");
+        let libc_path = regions
+            .iter()
+            .filter(|r| r.is_file_backed_exec_candidate())
+            .filter_map(|r| r.canonical_path.as_deref())
+            .find(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libc.so"))
+            })
+            .expect("live libc.so mapped")
+            .to_owned();
+
+        let mut targets = vec!["/proc/self/exe".to_owned(), libc_path];
+        if Path::new("/bin/sh").is_file() {
+            targets.push("/bin/sh".to_owned());
+        }
+
+        for target in &targets {
+            let raw = fs::read(target).expect("read host ELF");
+            let reference = full_goblin_elf_parse_reference(target, &raw);
+            let (sel_res, cache_key) = inspect_elf_file_selective(Path::new(target), target, false)
+                .expect("selective parse host ELF");
+            assert!(cache_key.is_some());
+            assert_elf_semantic_parity(&sel_res.info, &reference);
+
+            if (raw.len() as u64) > SELECTIVE_ELF_THRESHOLD_BYTES {
+                assert!(sel_res.info.selective_digest);
+                assert!(
+                    sel_res.actual_bytes_read < sel_res.file_size,
+                    "expected selective read to skip bytes on `{target}`: read={} size={}",
+                    sel_res.actual_bytes_read,
+                    sel_res.file_size
+                );
+                assert_eq!(
+                    sel_res.actual_bytes_read + sel_res.selective_bytes_skipped,
+                    sel_res.file_size
+                );
+            }
+
+            // Verify force_full_file_hash yields exact full-file BLAKE3 parity.
+            let (full_res, _) = inspect_elf_file_selective(Path::new(target), target, true)
+                .expect("full hash parse host ELF");
+            assert!(!full_res.info.selective_digest);
+            assert_eq!(full_res.info, reference);
+            assert_eq!(full_res.selective_bytes_skipped, 0);
+        }
+    }
+
+    // 2. ELF64 Big-Endian + DT_RPATH + DT_RUNPATH + PT_LOAD vaddr != offset
+    #[test]
+    fn selective_elf_elf64_be_rpath_runpath_and_nonzero_vaddr_base() {
+        let bid = hex::decode("0123456789abcdef0123456789abcdef01234567").expect("hex");
+        let bytes = build_synthetic_elf64_custom(&CustomElfSpec {
+            big_endian: true,
+            vaddr_bias: 0x0040_0000,
+            build_id: Some(&bid),
+            include_pt_note: true,
+            soname: Some("libbe64.so.1"),
+            dt_needed: &["libc.so.6", "libm.so.6"],
+            dt_rpath: Some("/opt/vendor/lib:/usr/local/lib"),
+            dt_runpath: Some("$ORIGIN/../lib"),
+            exported_syms: &["be_export_alpha", "be_export_beta"],
+            imported_syms: &["malloc", "strlen"],
+            use_gnu_hash: true,
+            use_sysv_hash: false,
+            strip_shdrs: false,
+            pad_to_size: 80 * 1024,
+        });
+        assert!((bytes.len() as u64) > SELECTIVE_ELF_THRESHOLD_BYTES);
+
+        let reference = full_goblin_elf_parse_reference("/usr/lib/libbe64.so.1", &bytes);
+        let cursor = std::io::Cursor::new(&bytes);
+        let sel = inspect_elf_reader("/usr/lib/libbe64.so.1", cursor, bytes.len() as u64, false)
+            .expect("selective ELF64 BE parse");
+
+        assert!(sel.info.is_64);
+        assert!(sel.info.selective_digest);
+        assert!(sel.selective_bytes_skipped > 60 * 1024);
+        assert_eq!(
+            sel.info.dt_rpath,
+            vec!["/opt/vendor/lib", "/usr/local/lib", "$ORIGIN/../lib"]
+        );
+        assert_elf_semantic_parity(&sel.info, &reference);
+    }
+
+    // 3. ELF32 Little-Endian & Big-Endian differential parity with vaddr != offset
+    #[test]
+    fn selective_elf_elf32_le_and_be_differential_parity() {
+        let bid = hex::decode("aabbccddeeff00112233445566778899aabbccdd").expect("hex");
+        for big_endian in [false, true] {
+            let bytes = build_synthetic_elf32_custom(
+                big_endian,
+                0x0804_8000,
+                Some(&bid),
+                Some("lib32.so.2"),
+                &["libc.so.6"],
+                Some("/opt/lib32:/lib32"),
+                &["fn32_export"],
+                &["free"],
+                72 * 1024,
+            );
+            let reference = full_goblin_elf_parse_reference("/usr/lib32/lib32.so.2", &bytes);
+            let sel = inspect_elf_reader(
+                "/usr/lib32/lib32.so.2",
+                std::io::Cursor::new(&bytes),
+                bytes.len() as u64,
+                false,
+            )
+            .expect("selective ELF32 parse");
+
+            assert!(!sel.info.is_64);
+            assert!(sel.info.selective_digest);
+            assert!(sel.selective_bytes_skipped > 50 * 1024);
+            assert_eq!(sel.info.dt_rpath, vec!["/opt/lib32", "/lib32"]);
+            assert_elf_semantic_parity(&sel.info, &reference);
+        }
+    }
+
+    // 4. Stripped sectionless ELF (e_shnum == 0) via DT_GNU_HASH and via DT_HASH
+    #[test]
+    fn selective_elf_stripped_sectionless_gnu_hash_and_sysv_hash() {
+        let bid = hex::decode("fedcba9876543210fedcba9876543210fedcba98").expect("hex");
+
+        for (use_gnu, use_sysv) in [(true, false), (false, true)] {
+            let bytes = build_synthetic_elf64_custom(&CustomElfSpec {
+                big_endian: false,
+                vaddr_bias: 0x0020_0000,
+                build_id: Some(&bid),
+                include_pt_note: true,
+                soname: Some("libstripped_dyn.so.1"),
+                dt_needed: &["libc.so.6"],
+                dt_rpath: None,
+                dt_runpath: Some("/srv/lib"),
+                exported_syms: &["stripped_api_one", "stripped_api_two"],
+                imported_syms: &["write"],
+                use_gnu_hash: use_gnu,
+                use_sysv_hash: use_sysv,
+                strip_shdrs: true,
+                pad_to_size: 72 * 1024,
+            });
+            let full_bytes_info =
+                inspect_elf_bytes("/usr/lib/libstripped_dyn.so.1", &bytes).expect("full bytes");
+            let sel = inspect_elf_reader(
+                "/usr/lib/libstripped_dyn.so.1",
+                std::io::Cursor::new(&bytes),
+                bytes.len() as u64,
+                false,
+            )
+            .expect("selective stripped parse");
+
+            assert!(sel.info.selective_digest);
+            assert!(sel.selective_bytes_skipped > 50 * 1024);
+            assert_elf_semantic_parity(&sel.info, &full_bytes_info);
+            assert!(sel.info.exports_symbol("stripped_api_one"));
+            assert!(sel.info.exports_symbol("stripped_api_two"));
+            assert!(sel.info.imports_symbol("write"));
+        }
+    }
+
+    // 5. Malicious missing-stop-bit / runaway DT_GNU_HASH chain DoS rejection
+    #[test]
+    fn selective_elf_rejects_missing_stop_bit_gnu_hash_and_caps_walk() {
+        // Build a stripped ELF64 with DT_GNU_HASH pointing right at the start of a 1.2 MiB
+        // zero/even-byte tail (bit 0 == 0 everywhere, no stop-bit!) so walking exceeds
+        // MAX_GNU_HASH_CHAIN_WALK (262,144 entries = 1,048,576 bytes).
+        let mut bytes = build_synthetic_elf64_custom(&CustomElfSpec {
+            big_endian: false,
+            vaddr_bias: 0,
+            build_id: None,
+            include_pt_note: false,
+            soname: Some("libcyclic.so"),
+            dt_needed: &[],
+            dt_rpath: None,
+            dt_runpath: None,
+            exported_syms: &["sym_a"],
+            imported_syms: &[],
+            use_gnu_hash: true,
+            use_sysv_hash: false,
+            strip_shdrs: true,
+            pad_to_size: 4096,
+        });
+
+        // Append a valid DT_GNU_HASH header at offset 4096 followed by >1.1 MiB of even 0x90 bytes
+        // (zero stop bit anywhere) and patch PT_LOAD.p_filesz + DT_GNU_HASH tag to point there!
+        let malicious_gnu_hash_off = 4096u64;
+        bytes.resize(4096, 0);
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // nbuckets = 1
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // symoffset = 1
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // bloom_size = 1
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // bloom_shift = 0
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // bloom[0]
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // bucket[0] = 1 (starts chain at index 0)
+                                                      // > 262,144 u32 entries all equal to 0x9090_9090 (bit 0 == 0 -> never terminates!)
+        bytes.resize(4096 + 28 + (MAX_GNU_HASH_CHAIN_WALK + 64) * 4, 0x90);
+
+        let total_len = bytes.len() as u64;
+        // Patch PT_LOAD (slot 0 at offset 64): p_filesz (off +32) & p_memsz (off +40)
+        bytes[64 + 32..64 + 40].copy_from_slice(&total_len.to_le_bytes());
+        bytes[64 + 40..64 + 48].copy_from_slice(&total_len.to_le_bytes());
+
+        // Patch DT_GNU_HASH (0x6fff_fef5) d_val in PT_DYNAMIC to point to malicious_gnu_hash_off
+        let tag_bytes = 0x0000_0000_6fff_fef5u64.to_le_bytes();
+        let dyn_tag_pos = bytes[..4096]
+            .windows(8)
+            .position(|w| w == tag_bytes)
+            .expect("locate DT_GNU_HASH tag");
+        bytes[dyn_tag_pos + 8..dyn_tag_pos + 16]
+            .copy_from_slice(&malicious_gnu_hash_off.to_le_bytes());
+
+        let err_sel = inspect_elf_reader_selective_only(
+            "/tmp/libcyclic.so",
+            std::io::Cursor::new(&bytes),
+            total_len,
+        )
+        .expect_err("selective reader must reject missing stop-bit DT_GNU_HASH");
+        assert!(matches!(err_sel, KevError::ElfParse { .. }));
+
+        let err_bytes = inspect_elf_bytes("/tmp/libcyclic.so", &bytes)
+            .expect_err("in-memory parser must also cap DT_GNU_HASH chain walk");
+        assert!(matches!(err_bytes, KevError::ElfParse { .. }));
+    }
+
+    // 6. SHT_NOTE-only Build-ID fallback when PT_NOTE phdr is absent
+    #[test]
+    fn selective_elf_sht_note_fallback_when_pt_note_absent() {
+        let bid = hex::decode("cafebabecafebabecafebabecafebabecafebabe").expect("hex");
+        let bytes = build_synthetic_elf64_custom(&CustomElfSpec {
+            big_endian: false,
+            vaddr_bias: 0,
+            build_id: Some(&bid),
+            include_pt_note: false,
+            soname: Some("libshtnote.so"),
+            dt_needed: &[],
+            dt_rpath: None,
+            dt_runpath: None,
+            exported_syms: &["note_fn"],
+            imported_syms: &[],
+            use_gnu_hash: false,
+            use_sysv_hash: true,
+            strip_shdrs: false,
+            pad_to_size: 72 * 1024,
+        });
+        let sel = inspect_elf_reader(
+            "/usr/lib/libshtnote.so",
+            std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            false,
+        )
+        .expect("SHT_NOTE fallback");
+        assert_eq!(
+            sel.info.build_id.as_deref(),
+            Some("cafebabecafebabecafebabecafebabecafebabe")
+        );
+    }
+
+    // 7. BoundedElfReader arithmetic/cap guards & oversized file rejection
+    #[test]
+    fn selective_elf_bounded_reader_overflow_cap_and_size_guards() {
+        let buf = vec![0u8; 256];
+        let mut reader = BoundedElfReader::new(std::io::Cursor::new(&buf), 256, 64, "/tmp/test");
+
+        // Checked u64 overflow rejected
+        assert!(matches!(
+            reader.read_range(u64::MAX - 4, 16, 64, "overflow"),
+            Err(KevError::ElfParse { .. })
+        ));
+        // Out-of-file range rejected
+        assert!(matches!(
+            reader.read_range(240, 32, 64, "eof"),
+            Err(KevError::ElfParse { .. })
+        ));
+        // Per-region cap rejected
+        assert!(matches!(
+            reader.read_range(0, 32, 16, "cap"),
+            Err(KevError::ElfParse { .. })
+        ));
+        // Cumulative budget enforced strictly
+        let first = reader.read_range(0, 48, 64, "ok1").expect("48 bytes ok");
+        assert_eq!(first.len(), 48);
+        assert_eq!(reader.total_bytes_read(), 48);
+        assert!(matches!(
+            reader.read_range(48, 32, 64, "exceeds_total"),
+            Err(KevError::ElfParse { .. })
+        ));
+
+        // File exceeding 2 GiB selective cap rejected immediately
+        let dummy = vec![0u8; 64];
+        assert!(matches!(
+            inspect_elf_reader(
+                "/tmp/huge.bin",
+                std::io::Cursor::new(&dummy),
+                MAX_SELECTIVE_ELF_FILE_SIZE + 1,
+                false
+            ),
+            Err(KevError::ElfParse { .. })
+        ));
+    }
+
+    // 8. 256-case adversarial/malformed/truncated/cyclic-GNU-hash ELF fuzz proptest
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn proptest_selective_elf_adversarial_malformed_truncated_never_panics(
+            mode in 0u8..4u8,
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+            mutations in proptest::collection::vec((0usize..4096usize, proptest::prelude::any::<u8>()), 0..24),
+            trunc_len in 0usize..4096usize,
+        ) {
+            let mut candidate = match mode {
+                0 => raw,
+                1 => {
+                    let mut base = build_synthetic_elf64_custom(&CustomElfSpec {
+                        big_endian: false,
+                        vaddr_bias: 0x1000,
+                        build_id: Some(&[0xab; 20]),
+                        include_pt_note: true,
+                        soname: Some("libfuzz.so"),
+                        dt_needed: &["libc.so.6"],
+                        dt_rpath: Some("/opt/lib"),
+                        dt_runpath: None,
+                        exported_syms: &["fuzz_export"],
+                        imported_syms: &["fuzz_import"],
+                        use_gnu_hash: true,
+                        use_sysv_hash: false,
+                        strip_shdrs: false,
+                        pad_to_size: 0,
+                    });
+                    for (idx, byte) in mutations {
+                        if !base.is_empty() {
+                            let pos = idx % base.len();
+                            base[pos] = byte;
+                        }
+                    }
+                    base
+                }
+                2 => {
+                    let base = build_synthetic_elf32_custom(
+                        true,
+                        0x4000,
+                        Some(&[0xcd; 16]),
+                        Some("libfuzz32.so"),
+                        &["libc.so.6"],
+                        None,
+                        &["f32"],
+                        &["imp32"],
+                        0,
+                    );
+                    let cut = trunc_len % (base.len() + 1);
+                    base[..cut].to_vec()
+                }
+                _ => {
+                    // Stripped ELF with fuzzed DT_GNU_HASH region
+                    let mut base = build_synthetic_elf64_custom(&CustomElfSpec {
+                        big_endian: false,
+                        vaddr_bias: 0,
+                        build_id: None,
+                        include_pt_note: false,
+                        soname: Some("libfuzz_gnu.so"),
+                        dt_needed: &[],
+                        dt_rpath: None,
+                        dt_runpath: None,
+                        exported_syms: &["g_a", "g_b"],
+                        imported_syms: &[],
+                        use_gnu_hash: true,
+                        use_sysv_hash: false,
+                        strip_shdrs: true,
+                        pad_to_size: 0,
+                    });
+                    for (idx, byte) in mutations {
+                        if !base.is_empty() {
+                            let pos = idx % base.len();
+                            base[pos] = byte;
+                        }
+                    }
+                    base
+                }
+            };
+            if candidate.len() > 8192 {
+                candidate.truncate(8192);
+            }
+            let len = candidate.len() as u64;
+            if let Ok(res) = inspect_elf_reader_selective_only(
+                "/tmp/fuzz.elf",
+                std::io::Cursor::new(&candidate),
+                len,
+            ) {
+                proptest::prop_assert!(bulkhead_protocol::is_valid_blake3_digest(
+                    &res.info.file_blake3
+                ));
+                proptest::prop_assert!(res.actual_bytes_read <= MAX_SELECTIVE_ELF_BYTES);
+            }
+        }
+    }
+
+    // 9. RamKevProfiler::with_full_file_hash vs default selective mode + selective_bytes_skipped
+    #[test]
+    fn ram_kev_profiler_selective_vs_full_file_hash_and_bytes_skipped_stats() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(proc_root.join("701")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        let bid = hex::decode("9988776655443322110099887766554433221100").expect("hex");
+        let big_elf = build_synthetic_elf64_custom(&CustomElfSpec {
+            big_endian: false,
+            vaddr_bias: 0,
+            build_id: Some(&bid),
+            include_pt_note: true,
+            soname: Some("libbig.so.1"),
+            dt_needed: &["libc.so.6"],
+            dt_rpath: None,
+            dt_runpath: None,
+            exported_syms: &["big_api"],
+            imported_syms: &["malloc"],
+            use_gnu_hash: true,
+            use_sysv_hash: false,
+            strip_shdrs: false,
+            pad_to_size: 256 * 1024,
+        });
+        let logical_size = big_elf.len() as u64;
+        fs::write(sysroot.join("usr/lib/libbig.so.1"), &big_elf).expect("write big");
+        fs::write(
+            proc_root.join("701/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 101 /usr/lib/libbig.so.1\n",
+        )
+        .expect("maps");
+
+        // Default selective profiler
+        let sel_profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        assert!(!sel_profiler.is_full_file_hash());
+        let snap1 = sel_profiler
+            .inspect_pid_shared(701)
+            .expect("selective cold");
+        assert!(snap1.mapped_elfs[0].selective_digest);
+        let st1 = sel_profiler.cache_stats();
+        assert_eq!(st1.misses, 1);
+        assert!(st1.bytes_read < 64 * 1024);
+        assert!(st1.selective_bytes_skipped > 180 * 1024);
+        assert_eq!(st1.bytes_read + st1.selective_bytes_skipped, logical_size);
+
+        // Warm hit credits full logical file size in bytes_saved_by_cache
+        let _ = sel_profiler
+            .inspect_pid_shared(701)
+            .expect("selective warm");
+        let st2 = sel_profiler.cache_stats();
+        assert_eq!(st2.hits, 1);
+        assert_eq!(st2.bytes_saved_by_cache, logical_size);
+
+        // Full-file hash mode
+        let full_profiler = RamKevProfiler::with_proc_root(&proc_root)
+            .with_sysroot(&sysroot)
+            .with_full_file_hash(true);
+        assert!(full_profiler.is_full_file_hash());
+        let snap_full = full_profiler.inspect_pid_shared(701).expect("full cold");
+        assert!(!snap_full.mapped_elfs[0].selective_digest);
+        assert_eq!(
+            snap_full.mapped_elfs[0].file_blake3,
+            bulkhead_protocol::blake3_digest_str(&big_elf)
+        );
+        let st_full = full_profiler.cache_stats();
+        assert_eq!(st_full.bytes_read, logical_size);
+        assert_eq!(st_full.selective_bytes_skipped, 0);
+    }
+
+    // 10. 256-case differential scan_proc_maps_exec_bytes vs parse_proc_maps proptest
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn proptest_scan_proc_maps_exec_bytes_matches_parse_proc_maps(
+            entries in proptest::collection::vec(
+                (
+                    0u64..0x0000_7fff_0000_0000u64,
+                    0u64..0x0010_0000u64,
+                    0u8..16u8,
+                    0u64..0x0010_0000u64,
+                    0u16..0x0fffu16,
+                    0u16..0x0fffu16,
+                    0u64..10_000_000u64,
+                    0u8..5u8,
+                    arb_ascii_path_segment(),
+                    proptest::prelude::any::<bool>(),
+                ),
+                0..16,
+            ),
+        ) {
+            let mut text = String::new();
+            for (start, delta, perms_bits, offset, maj, min, inode, path_kind, seg, deleted) in entries {
+                let r = (perms_bits & 1) != 0;
+                let w = (perms_bits & 2) != 0;
+                let x = (perms_bits & 4) != 0;
+                let shared = (perms_bits & 8) != 0;
+                let end = start.saturating_add(delta);
+                let perms = format!(
+                    "{}{}{}{}",
+                    if r { 'r' } else { '-' },
+                    if w { 'w' } else { '-' },
+                    if x { 'x' } else { '-' },
+                    if shared { 's' } else { 'p' },
+                );
+                let dev = format!("{maj:02x}:{min:02x}");
+                let pathname = match path_kind {
+                    0 => None,
+                    1 => {
+                        let p = format!("/usr/lib/{seg}");
+                        if deleted { Some(format!("{p} (deleted)")) } else { Some(p) }
+                    }
+                    2 => Some("[vdso]".to_owned()),
+                    3 => {
+                        let p = format!("/memfd:{seg}");
+                        if deleted { Some(format!("{p} (deleted)")) } else { Some(p) }
+                    }
+                    _ => Some("anon_inode:[eventfd]".to_owned()),
+                };
+                if let Some(ref p) = pathname {
+                    text.push_str(&format!("{start:x}-{end:x} {perms} {offset:08x} {dev} {inode}   {p}\n"));
+                } else {
+                    text.push_str(&format!("{start:x}-{end:x} {perms} {offset:08x} {dev} {inode}\n"));
+                }
+            }
+
+            let parsed = parse_proc_maps(&text).expect("valid maps");
+            let mut expected_exec = std::collections::BTreeSet::new();
+            let mut expected_deleted = std::collections::BTreeSet::new();
+            let mut expected_memfd = std::collections::BTreeSet::new();
+            for reg in &parsed {
+                if !reg.is_readable_executable() {
+                    continue;
+                }
+                let Some(canon) = reg.canonical_path.as_deref() else {
+                    continue;
+                };
+                if canon.starts_with("/memfd:") {
+                    expected_memfd.insert(canon.to_owned());
+                } else if canon.starts_with('/') {
+                    expected_exec.insert(canon.to_owned());
+                    if reg.is_deleted {
+                        expected_deleted.insert(canon.to_owned());
+                    }
+                }
+            }
+
+            let fast = scan_proc_maps_exec_bytes(text.as_bytes());
+            proptest::prop_assert_eq!(
+                fast.exec_file_paths,
+                expected_exec.into_iter().collect::<Vec<_>>()
+            );
+            proptest::prop_assert_eq!(
+                fast.deleted_exec_paths,
+                expected_deleted.into_iter().collect::<Vec<_>>()
+            );
+            proptest::prop_assert_eq!(
+                fast.memfd_exec_paths,
+                expected_memfd.into_iter().collect::<Vec<_>>()
+            );
+        }
+
+        // 11. 256-case arbitrary raw bytes proptest on scan_proc_maps_exec_bytes
+        #[test]
+        fn proptest_scan_proc_maps_exec_bytes_arbitrary_bytes_never_panics(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+        ) {
+            let scan = scan_proc_maps_exec_bytes(&raw);
+            for p in &scan.exec_file_paths {
+                proptest::prop_assert!(p.starts_with('/'));
+                proptest::prop_assert!(!p.starts_with("/memfd:"));
+            }
+            for p in &scan.memfd_exec_paths {
+                proptest::prop_assert!(p.starts_with("/memfd:"));
+            }
+        }
+    }
+
+    // 12. Parallel Phase 1A (>= 8 PIDs) + Parallel Deduplicated Phase 1B stat (>= 64 unique paths)
+    #[test]
+    fn ram_kev_parallel_phase1a_and_parallel_dedup_stat_64_plus_paths() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        for i in 0..72u8 {
+            let bid = vec![i.wrapping_add(1); 20];
+            let name = format!("libdedup_{i:02}.so");
+            let elf =
+                build_synthetic_elf64(Some(&bid), Some(&name), &[], &[&format!("fn_{i:02}")], &[]);
+            fs::write(sysroot.join(format!("usr/lib/{name}")), &elf).expect("write elf");
+        }
+
+        // 16 PIDs each mapping 9 overlapping ELFs (covering all 72 unique paths) + deleted/memfd
+        for pid_idx in 0..16u32 {
+            let pid = 2000 + pid_idx;
+            let pdir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&pdir).expect("mkdir pid");
+            let mut maps = String::new();
+            for j in 0..9u32 {
+                let lib_idx = (pid_idx * 5 + j) % 72;
+                maps.push_str(&format!(
+                    "7f0000{j:02}0000-7f0000{j:02}5000 r-xp 00000000 fc:01 {} /usr/lib/libdedup_{lib_idx:02}.so\n",
+                    100 + lib_idx
+                ));
+            }
+            if pid_idx == 0 {
+                maps.push_str(
+                    "7f0001000000-7f0001002000 r-xp 00000000 fc:01 999 /tmp/unlinked.so (deleted)\n\
+                     7f0002000000-7f0002002000 rwxp 00000000 00:00 0 /memfd:stage2 (deleted)\n",
+                );
+            }
+            fs::write(pdir.join("maps"), maps).expect("write maps");
+        }
+
+        let par_profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let seq_profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+
+        let par_snaps = par_profiler
+            .inspect_all_readable_pids_shared()
+            .expect("parallel shared");
+        let seq_snaps: Vec<SharedProcessRamSnapshot> = (2000u32..2016)
+            .map(|pid| seq_profiler.inspect_pid_shared(pid).expect("seq shared"))
+            .collect();
+
+        assert_eq!(par_snaps, seq_snaps);
+        assert_eq!(par_profiler.cache_stats().misses, 72);
+        assert_eq!(par_snaps[0].deleted_exec_paths, vec!["/tmp/unlinked.so"]);
+        assert_eq!(par_snaps[0].memfd_exec_paths, vec!["/memfd:stage2"]);
+    }
+
+    // 13. Persistent disk cache save/load round-trip, 0o600 permissions, warm hits, JCS parity
+    #[test]
+    fn disk_cache_save_load_roundtrip_warm_hit_and_rfc8785_jcs_parity() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        let cache_path = tmp.path().join("cache/ram_kev.cache.json");
+        fs::create_dir_all(proc_root.join("801")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        let small_bid = hex::decode("11223344556677889900aabbccddeeff00112233").expect("hex");
+        let big_bid = hex::decode("ffeeddccbbaa99887766554433221100ffeeddcc").expect("hex");
+        let small_elf = build_synthetic_elf64(
+            Some(&small_bid),
+            Some("libsmall.so.1"),
+            &["libc.so.6"],
+            &["small_fn"],
+            &["malloc"],
+        );
+        let big_elf = build_synthetic_elf64_custom(&CustomElfSpec {
+            big_endian: false,
+            vaddr_bias: 0,
+            build_id: Some(&big_bid),
+            include_pt_note: true,
+            soname: Some("liblarge.so.1"),
+            dt_needed: &["libsmall.so.1"],
+            dt_rpath: Some("/opt/custom/lib"),
+            dt_runpath: None,
+            exported_syms: &["large_fn"],
+            imported_syms: &["small_fn"],
+            use_gnu_hash: true,
+            use_sysv_hash: false,
+            strip_shdrs: false,
+            pad_to_size: 96 * 1024,
+        });
+        fs::write(sysroot.join("usr/lib/libsmall.so.1"), &small_elf).expect("write small");
+        fs::write(sysroot.join("usr/lib/liblarge.so.1"), &big_elf).expect("write big");
+        fs::write(
+            proc_root.join("801/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 1 /usr/lib/libsmall.so.1\n\
+             7f0000300000-7f0000400000 r-xp 00000000 fc:01 2 /usr/lib/liblarge.so.1\n",
+        )
+        .expect("write maps");
+
+        // Process A scans cold and saves persistent disk cache.
+        let profiler_a = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let cold_snaps = profiler_a
+            .inspect_all_readable_pids_shared()
+            .expect("cold scan");
+        assert_eq!(profiler_a.cache_stats().misses, 2);
+
+        let saved_count = profiler_a
+            .save_cache_file(&cache_path)
+            .expect("save cache file");
+        assert_eq!(saved_count, 2);
+
+        // Enforce 0o600 permissions & no leftover .tmp files.
+        let mode = fs::metadata(&cache_path)
+            .expect("stat cache")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let sibling_count = fs::read_dir(cache_path.parent().expect("parent"))
+            .expect("read_dir")
+            .count();
+        assert_eq!(sibling_count, 1);
+
+        // Verify streaming canonical BLAKE3 digest equals exact RFC 8785 JCS digest!
+        let env = read_cache_envelope(&cache_path)
+            .expect("read env")
+            .expect("present");
+        assert_eq!(env.schema, RAM_KEV_CACHE_SCHEMA_V1);
+        assert_eq!(env.version, RAM_KEV_CACHE_VERSION_V1);
+        let jcs = bulkhead_protocol::canonicalize_jcs(&env.entries).expect("canonicalize_jcs");
+        assert_eq!(
+            env.entries_blake3,
+            bulkhead_protocol::blake3_digest_str(jcs.as_bytes())
+        );
+
+        // Fresh Process B loads cache file -> 0 misses, 2 hits, identical snapshots!
+        let profiler_b = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let loaded_count = profiler_b
+            .load_cache_file(&cache_path)
+            .expect("load cache file");
+        assert_eq!(loaded_count, 2);
+
+        let warm_snaps = profiler_b
+            .inspect_all_readable_pids_shared()
+            .expect("warm scan from disk cache");
+        assert_eq!(warm_snaps, cold_snaps);
+        let stats_b = profiler_b.cache_stats();
+        assert_eq!(stats_b.misses, 0);
+        assert_eq!(stats_b.hits, 2);
+        assert_eq!(
+            stats_b.bytes_saved_by_cache,
+            (small_elf.len() + big_elf.len()) as u64
+        );
+    }
+
+    // 14. Persistent disk cache missing file -> Ok(0) & corruption/tampering -> KevError::CacheCorrupt
+    #[test]
+    fn disk_cache_missing_file_and_corruption_detection() {
+        let tmp = TempDir::new().expect("tempdir");
+        let profiler = RamKevProfiler::new();
+
+        // Missing file returns Ok(0) cleanly
+        let missing = tmp.path().join("does_not_exist.json");
+        assert_eq!(profiler.load_cache_file(&missing).expect("missing ok"), 0);
+
+        // Save a valid cache envelope to tamper with
+        let valid_path = tmp.path().join("valid.json");
+        let dummy_elf = inspect_elf_bytes(
+            "/usr/lib/libdummy.so",
+            &build_synthetic_elf64(None, Some("libdummy.so"), &[], &["ok"], &[]),
+        )
+        .expect("dummy elf");
+        let entries = vec![DiskCacheEntry {
+            key: ElfCacheKey {
+                dev: 1,
+                ino: 2,
+                size: 100,
+                mtime_sec: 1000,
+                mtime_nsec: 0,
+            },
+            file_bytes: 100,
+            is_et_dyn: true,
+            info: dummy_elf,
+        }];
+        let digest = compute_entries_blake3(&entries).expect("digest");
+        let env = RamKevDiskCacheEnvelope {
+            schema: RAM_KEV_CACHE_SCHEMA_V1.to_owned(),
+            version: RAM_KEV_CACHE_VERSION_V1,
+            saved_at_secs: 1_798_000_000,
+            entry_count: 1,
+            entries,
+            entries_blake3: digest,
+        };
+        write_cache_envelope_atomic(&env, &valid_path).expect("write valid");
+        assert_eq!(
+            profiler.load_cache_file(&valid_path).expect("load valid"),
+            1
+        );
+
+        // 1. Tampered payload -> BLAKE3 mismatch -> CacheCorrupt
+        let mut tampered = env.clone();
+        tampered.entries[0].file_bytes = 999;
+        let tampered_path = tmp.path().join("tampered.json");
+        fs::write(&tampered_path, serde_json::to_vec(&tampered).expect("ser")).expect("write");
+        assert!(matches!(
+            profiler.load_cache_file(&tampered_path),
+            Err(KevError::CacheCorrupt { .. })
+        ));
+
+        // 2. Wrong schema -> CacheCorrupt
+        let mut bad_schema = env.clone();
+        bad_schema.schema = "bulkhead.ram_kev.cache/v99".to_owned();
+        let bad_schema_path = tmp.path().join("bad_schema.json");
+        fs::write(
+            &bad_schema_path,
+            serde_json::to_vec(&bad_schema).expect("ser"),
+        )
+        .expect("write");
+        assert!(matches!(
+            profiler.load_cache_file(&bad_schema_path),
+            Err(KevError::CacheCorrupt { .. })
+        ));
+
+        // 3. Wrong version -> CacheCorrupt
+        let mut bad_ver = env.clone();
+        bad_ver.version = 2;
+        let bad_ver_path = tmp.path().join("bad_ver.json");
+        fs::write(&bad_ver_path, serde_json::to_vec(&bad_ver).expect("ser")).expect("write");
+        assert!(matches!(
+            profiler.load_cache_file(&bad_ver_path),
+            Err(KevError::CacheCorrupt { .. })
+        ));
+
+        // 4. Entry count mismatch -> CacheCorrupt
+        let mut bad_cnt = env;
+        bad_cnt.entry_count = 42;
+        let bad_cnt_path = tmp.path().join("bad_cnt.json");
+        fs::write(&bad_cnt_path, serde_json::to_vec(&bad_cnt).expect("ser")).expect("write");
+        assert!(matches!(
+            profiler.load_cache_file(&bad_cnt_path),
+            Err(KevError::CacheCorrupt { .. })
+        ));
+
+        // 5. Truncated / corrupt JSON -> CacheCorrupt
+        let trunc_path = tmp.path().join("trunc.json");
+        fs::write(&trunc_path, b"{\"schema\":\"bulkhead").expect("write");
+        assert!(matches!(
+            profiler.load_cache_file(&trunc_path),
+            Err(KevError::CacheCorrupt { .. })
+        ));
+
+        // 6. Non-regular file (directory) -> CacheCorrupt
+        assert!(matches!(
+            profiler.load_cache_file(tmp.path()),
+            Err(KevError::CacheCorrupt { .. })
+        ));
+    }
+
+    // 15. Persistent disk cache invalidates cleanly when binary is replaced between processes
+    #[test]
+    fn disk_cache_invalidates_when_binary_changes_between_processes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        let cache_path = tmp.path().join("cache.json");
+        fs::create_dir_all(proc_root.join("901")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        let bid_v1 = hex::decode("1111111111111111111111111111111111111111").expect("hex");
+        let bid_v2 = hex::decode("2222222222222222222222222222222222222222").expect("hex");
+        let elf_v1 = build_synthetic_elf64(Some(&bid_v1), Some("libupd.so"), &[], &["v1"], &[]);
+        let elf_v2 = build_synthetic_elf64(Some(&bid_v2), Some("libupd.so"), &[], &["v2"], &[]);
+
+        let lib_path = sysroot.join("usr/lib/libupd.so");
+        fs::write(&lib_path, &elf_v1).expect("write v1");
+        fs::write(
+            proc_root.join("901/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 10 /usr/lib/libupd.so\n",
+        )
+        .expect("maps");
+
+        let p1 = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let s1 = p1.inspect_pid_shared(901).expect("scan v1");
+        assert_eq!(
+            s1.mapped_elfs[0].build_id.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        p1.save_cache_file(&cache_path).expect("save v1 cache");
+
+        // Atomic upgrade replaces inode on disk
+        let staged = sysroot.join("usr/lib/libupd.so.new");
+        fs::write(&staged, &elf_v2).expect("write v2");
+        fs::rename(&staged, &lib_path).expect("rename v2");
+
+        // Process 2 loads v1 disk cache, detects inode mismatch, parses v2 cleanly
+        let p2 = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        assert_eq!(p2.load_cache_file(&cache_path).expect("load"), 1);
+        let s2 = p2.inspect_pid_shared(901).expect("scan v2");
+        assert_eq!(
+            s2.mapped_elfs[0].build_id.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+        assert!(s2.mapped_elfs[0].exports_symbol("v2"));
+        assert_eq!(p2.cache_stats().misses, 1);
+        assert_eq!(p2.cache_stats().hits, 0);
+    }
+
+    // 16. Host library baseline save/load + CLI `host_inventory` compatibility + zero-drift
+    #[test]
+    fn host_library_drift_zero_drift_and_baseline_persistence() {
+        let tmp = TempDir::new().expect("tempdir");
+        let base_path = tmp.path().join("baseline.json");
+
+        let elf_a = std::sync::Arc::new(
+            inspect_elf_bytes(
+                "/usr/lib/libssl.so.3",
+                &build_synthetic_elf64(
+                    Some(&[0xaa; 20]),
+                    Some("libssl.so.3"),
+                    &["libcrypto.so.3"],
+                    &["SSL_read"],
+                    &[],
+                ),
+            )
+            .expect("elf_a"),
+        );
+        let snaps = vec![SharedProcessRamSnapshot {
+            pid: 100,
+            exe_path: Some("/app/api".to_owned()),
+            mapped_elfs: vec![elf_a],
+            skipped_exec_paths: Vec::new(),
+            deleted_exec_paths: Vec::new(),
+            memfd_exec_paths: Vec::new(),
+        }];
+
+        let baseline = build_host_baseline_from_shared("all-readable-pids", &snaps, 1_798_234_800);
+        assert_eq!(baseline.schema, HOST_LIBRARY_BASELINE_SCHEMA_V1);
+        assert_eq!(baseline.libraries.len(), 1);
+        save_host_baseline_file(&baseline, &base_path).expect("save baseline");
+
+        let reloaded = load_host_baseline_file(&base_path).expect("load baseline");
+        assert_eq!(reloaded, baseline);
+
+        let zero_drift = compute_drift_report_from_shared(&reloaded, &snaps);
+        assert!(!zero_drift.drift_detected);
+        assert_eq!(zero_drift.severity, DriftSeverity::None);
+        assert_eq!(zero_drift.severity.to_string(), "NONE");
+
+        // Also accept CLI `bulkhead ram-kev --json` output containing `host_inventory`!
+        let cli_json = serde_json::json!({
+            "target_scope": "self",
+            "scanned_pids": [100],
+            "report": { "processes_scanned": 1 },
+            "host_inventory": baseline.libraries,
+        })
+        .to_string();
+        let from_cli = load_host_baseline_json(&cli_json, "cli.json").expect("load cli json");
+        assert_eq!(from_cli.scope, "self");
+        assert_eq!(from_cli.processes_scanned, 1);
+        assert_eq!(from_cli.libraries, baseline.libraries);
+
+        // Reject unknown schema or unrelated JSON object
+        assert!(matches!(
+            load_host_baseline_json(r#"{"schema":"wrong/v1","libraries":[]}"#, "bad"),
+            Err(KevError::InvalidBaseline { .. })
+        ));
+        assert!(matches!(
+            load_host_baseline_json(r#"{"unrelated":123}"#, "bad2"),
+            Err(KevError::InvalidBaseline { .. })
+        ));
+    }
+
+    // 17. Host library drift: removed (Low), newly injected (High), Build-ID & DT_NEEDED (Critical)
+    #[test]
+    fn host_library_drift_detects_injection_removal_build_id_and_dt_needed() {
+        let base_ssl = std::sync::Arc::new(
+            inspect_elf_bytes(
+                "/usr/lib/libssl.so.3",
+                &build_synthetic_elf64(
+                    Some(&[0x11; 20]),
+                    Some("libssl.so.3"),
+                    &["libcrypto.so.3", "libc.so.6"],
+                    &["SSL_do_handshake"],
+                    &[],
+                ),
+            )
+            .expect("base_ssl"),
+        );
+        let base_z = std::sync::Arc::new(
+            inspect_elf_bytes(
+                "/usr/lib/libz.so.1",
+                &build_synthetic_elf64(
+                    Some(&[0x22; 20]),
+                    Some("libz.so.1"),
+                    &[],
+                    &["inflate"],
+                    &[],
+                ),
+            )
+            .expect("base_z"),
+        );
+        let base_snaps = vec![SharedProcessRamSnapshot {
+            pid: 500,
+            exe_path: Some("/app/svc".to_owned()),
+            mapped_elfs: vec![base_ssl.clone(), base_z],
+            skipped_exec_paths: Vec::new(),
+            deleted_exec_paths: Vec::new(),
+            memfd_exec_paths: Vec::new(),
+        }];
+        let baseline = build_host_baseline_from_shared("all", &base_snaps, 1_798_000_000);
+
+        // Case A: Only removed library -> Low
+        let removed_snaps = vec![SharedProcessRamSnapshot {
+            pid: 500,
+            exe_path: Some("/app/svc".to_owned()),
+            mapped_elfs: vec![base_ssl.clone()],
+            skipped_exec_paths: Vec::new(),
+            deleted_exec_paths: Vec::new(),
+            memfd_exec_paths: Vec::new(),
+        }];
+        let r_removed = compute_drift_report_from_shared(&baseline, &removed_snaps);
+        assert!(r_removed.drift_detected);
+        assert_eq!(r_removed.severity, DriftSeverity::Low);
+        assert_eq!(r_removed.removed_elfs.len(), 1);
+        assert_eq!(r_removed.removed_elfs[0].path, "/usr/lib/libz.so.1");
+
+        // Case B: Newly injected rogue .so -> High
+        let injected_so = std::sync::Arc::new(
+            inspect_elf_bytes(
+                "/tmp/libpreload_evil.so",
+                &build_synthetic_elf64(
+                    Some(&[0xee; 20]),
+                    Some("libpreload_evil.so"),
+                    &[],
+                    &["hook"],
+                    &[],
+                ),
+            )
+            .expect("evil"),
+        );
+        let mut injected_snaps = base_snaps.clone();
+        injected_snaps[0].mapped_elfs.push(injected_so);
+        let r_inj = compute_drift_report_from_shared(&baseline, &injected_snaps);
+        assert!(r_inj.drift_detected);
+        assert_eq!(r_inj.severity, DriftSeverity::High);
+        assert_eq!(r_inj.newly_injected_elfs.len(), 1);
+        assert_eq!(r_inj.newly_injected_elfs[0].path, "/tmp/libpreload_evil.so");
+
+        // Case C: Build-ID mutation + DT_NEEDED mutation -> Critical
+        let mutated_ssl = std::sync::Arc::new(
+            inspect_elf_bytes(
+                "/usr/lib/libssl.so.3",
+                &build_synthetic_elf64(
+                    Some(&[0x99; 20]),
+                    Some("libssl.so.3"),
+                    &["libcrypto.so.3", "libbackdoor.so"],
+                    &["SSL_do_handshake"],
+                    &[],
+                ),
+            )
+            .expect("mutated_ssl"),
+        );
+        let mut mutated_snaps = base_snaps;
+        mutated_snaps[0].mapped_elfs[0] = mutated_ssl;
+        let r_mut = compute_drift_report_from_shared(&baseline, &mutated_snaps);
+        assert!(r_mut.drift_detected);
+        assert_eq!(r_mut.severity, DriftSeverity::Critical);
+        assert_eq!(r_mut.build_id_changes.len(), 1);
+        assert_eq!(r_mut.dt_needed_changes.len(), 1);
+        assert_eq!(r_mut.dt_needed_changes[0].added, vec!["libbackdoor.so"]);
+        assert_eq!(r_mut.dt_needed_changes[0].removed, vec!["libc.so.6"]);
+    }
+
+    // 18. Host library drift: deleted-on-disk (High) & /memfd:* execution (Critical) end-to-end
+    #[test]
+    fn host_library_drift_detects_deleted_on_disk_and_memfd_executions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(proc_root.join("3001")).expect("p1");
+        fs::create_dir_all(proc_root.join("3002")).expect("p2");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("lib");
+
+        let good_elf =
+            build_synthetic_elf64(Some(&[0x44; 20]), Some("libgood.so"), &[], &["good"], &[]);
+        fs::write(sysroot.join("usr/lib/libgood.so"), &good_elf).expect("write good");
+
+        // Clean baseline
+        fs::write(
+            proc_root.join("3001/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 1 /usr/lib/libgood.so\n",
+        )
+        .expect("maps1");
+        fs::write(
+            proc_root.join("3002/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 1 /usr/lib/libgood.so\n",
+        )
+        .expect("maps2");
+
+        let profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let clean_snaps = profiler
+            .inspect_all_readable_pids_shared()
+            .expect("clean scan");
+        let baseline = build_host_baseline_from_shared("all", &clean_snaps, 1_798_000_000);
+
+        // PID 3001 gets a deleted-on-disk executable mapping -> High
+        fs::write(
+            proc_root.join("3001/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 1 /usr/lib/libgood.so\n\
+             7f0000300000-7f0000310000 r-xp 00000000 fc:01 2 /tmp/libevasion.so (deleted)\n",
+        )
+        .expect("maps1 del");
+        let shared_del = profiler.inspect_all_readable_pids_shared().expect("del");
+        let owned_del = profiler.inspect_all_readable_pids().expect("del owned");
+        let drift_del_s = compute_drift_report_from_shared(&baseline, &shared_del);
+        let drift_del_o = compute_drift_report_from_owned(&baseline, &owned_del);
+        assert_eq!(drift_del_s, drift_del_o);
+        assert_eq!(drift_del_s.severity, DriftSeverity::High);
+        assert_eq!(drift_del_s.deleted_on_disk_mappings.len(), 1);
+        assert_eq!(
+            drift_del_s.deleted_on_disk_mappings[0].path,
+            "/tmp/libevasion.so"
+        );
+
+        // PID 3002 executes anonymous /memfd:fileless_stage2 -> Critical
+        fs::write(
+            proc_root.join("3002/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 1 /usr/lib/libgood.so\n\
+             7f0000400000-7f0000410000 rwxp 00000000 00:00 0 /memfd:fileless_stage2 (deleted)\n",
+        )
+        .expect("maps2 memfd");
+        let shared_memfd = profiler.inspect_all_readable_pids_shared().expect("memfd");
+        let owned_memfd = profiler.inspect_all_readable_pids().expect("memfd owned");
+        let drift_memfd_s = compute_drift_report_from_shared(&baseline, &shared_memfd);
+        let drift_memfd_o = compute_drift_report_from_owned(&baseline, &owned_memfd);
+        assert_eq!(drift_memfd_s, drift_memfd_o);
+        assert_eq!(drift_memfd_s.severity, DriftSeverity::Critical);
+        assert_eq!(drift_memfd_s.memfd_executions.len(), 1);
+        assert_eq!(
+            drift_memfd_s.memfd_executions[0].memfd_name,
+            "/memfd:fileless_stage2"
+        );
+    }
+
+    // 19. v0.2.0 JSON backwards compatibility for additive v0.3.0 fields
+    #[test]
+    fn v02_json_deserializes_cleanly_into_v03_structs() {
+        let v02_elf_json = r#"{
+            "path": "/usr/lib/libssl.so.3",
+            "build_id": "4e9a1122",
+            "file_blake3": "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+            "soname": "libssl.so.3",
+            "dt_needed": ["libc.so.6"],
+            "exported_symbols": ["SSL_read"],
+            "imported_symbols": ["malloc"],
+            "is_shared_library": true,
+            "is_64": true
+        }"#;
+        let elf: ElfObjectInfo =
+            serde_json::from_str(v02_elf_json).expect("v0.2 ElfObjectInfo json");
+        assert!(elf.dt_rpath.is_empty());
+        assert!(!elf.selective_digest);
+
+        let v02_stats_json = r#"{
+            "hits": 10,
+            "misses": 2,
+            "cached_entries": 2,
+            "bytes_read": 4096,
+            "bytes_saved_by_cache": 20480
+        }"#;
+        let stats: ElfCacheStats =
+            serde_json::from_str(v02_stats_json).expect("v0.2 ElfCacheStats json");
+        assert_eq!(stats.selective_bytes_skipped, 0);
+
+        let v02_snap_json = r#"{
+            "pid": 42,
+            "exe_path": "/app/server",
+            "mapped_elfs": [],
+            "skipped_exec_paths": []
+        }"#;
+        let snap: SharedProcessRamSnapshot =
+            serde_json::from_str(v02_snap_json).expect("v0.2 SharedProcessRamSnapshot json");
+        assert!(snap.deleted_exec_paths.is_empty());
+        assert!(snap.memfd_exec_paths.is_empty());
+    }
+
+    // 20. Exotic SHN_XINDEX layout fallback & >16 MiB exotic rejection
+    #[test]
+    fn selective_elf_exotic_shn_xindex_fallback_and_over_16mib_rejection() {
+        let mut bytes = build_synthetic_elf64_custom(&CustomElfSpec {
+            big_endian: false,
+            vaddr_bias: 0,
+            build_id: Some(&[0x5a; 20]),
+            include_pt_note: true,
+            soname: Some("libexotic.so"),
+            dt_needed: &["libc.so.6"],
+            dt_rpath: None,
+            dt_runpath: None,
+            exported_syms: &["exotic_fn"],
+            imported_syms: &["malloc"],
+            use_gnu_hash: true,
+            use_sysv_hash: false,
+            strip_shdrs: true,
+            pad_to_size: 72 * 1024,
+        });
+        // Set e_shnum (bytes 60..62) to SHN_XINDEX (0xFF00) with e_shoff == 0 so fallback parses
+        // cleanly via inspect_elf_bytes_detailed for files <= 16 MiB!
+        bytes[60..62].copy_from_slice(&0xFF00u16.to_le_bytes());
+
+        let res = inspect_elf_reader(
+            "/usr/lib/libexotic.so",
+            std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            false,
+        )
+        .expect("exotic <= 16 MiB cleanly falls back");
+        assert!(!res.info.selective_digest);
+        assert!(res.info.exports_symbol("exotic_fn"));
+        assert!(res.info.imports_symbol("malloc"));
+
+        // Declared file_size > 16 MiB with SHN_XINDEX must fail closed without OOM!
+        let err = inspect_elf_reader(
+            "/usr/lib/libexotic_huge.so",
+            std::io::Cursor::new(&bytes),
+            20 * 1024 * 1024,
+            false,
+        )
+        .expect_err("exotic > 16 MiB rejected");
+        assert!(matches!(err, KevError::ElfParse { .. }));
+    }
+
+    // 21. Small-file fast path parity & non-regular file rejection
+    #[test]
+    fn selective_elf_small_file_fast_path_and_non_regular_file_rejection() {
+        let tmp = TempDir::new().expect("tempdir");
+        let small = build_synthetic_elf64(
+            Some(&[0x33; 20]),
+            Some("libtiny.so"),
+            &["libc.so.6"],
+            &["tiny_export"],
+            &["free"],
+        );
+        assert!((small.len() as u64) <= SELECTIVE_ELF_THRESHOLD_BYTES);
+
+        let file_path = tmp.path().join("libtiny.so");
+        fs::write(&file_path, &small).expect("write small");
+
+        let (res, key) = inspect_elf_file_selective(&file_path, "/usr/lib/libtiny.so", false)
+            .expect("small fast path");
+        assert!(key.is_some());
+        assert!(!res.info.selective_digest);
+        assert_eq!(res.actual_bytes_read, small.len() as u64);
+        assert_eq!(res.selective_bytes_skipped, 0);
+        assert_eq!(
+            res.info.file_blake3,
+            bulkhead_protocol::blake3_digest_str(&small)
+        );
+
+        // Non-regular file (directory) must fail closed
+        assert!(matches!(
+            inspect_elf_file_selective(tmp.path(), "/tmp/dir", false),
+            Err(KevError::ElfParse { .. })
+        ));
+    }
+
+    // 22. scan_proc_maps_exec_bytes edge cases (spaces, tabs, CRLF, dedup, non-rx exclusions)
+    #[test]
+    fn scan_proc_maps_exec_bytes_edge_cases_spaces_tabs_crlf_and_dedup() {
+        let sample = concat!(
+            "55550000-55554000\tr-xp\t00001000\tfc:01\t10\t/opt/my app/lib foo.so\r\n",
+            "55554000-55558000 r-xs 00002000 fc:01 10   /opt/my app/lib foo.so\r\n",
+            "55558000-5555c000 rwxp 00000000 fc:01 11   /tmp/drop dir/evil.so (deleted)\r\n",
+            "5555c000-55560000 r--p 00000000 fc:01 12   /usr/lib/readonly.so\r\n",
+            "55560000-55564000 --xp 00000000 fc:01 13   /usr/lib/exec_no_read.so\r\n",
+            "55564000-55568000 r-xp 00000000 00:00 0    [vdso]\r\n",
+            "55568000-5556c000 r-xp 00000000 00:00 0    /memfd:jit_a (deleted)\r\n",
+            "5556c000-55570000 rwxp 00000000 00:00 0    /memfd:jit_b\r\n",
+            "55570000-55574000 r-xp 00000000 00:00 0    /memfd:jit_a\r\n",
+        );
+
+        let scan = scan_proc_maps_exec_bytes(sample.as_bytes());
+        assert_eq!(
+            scan.exec_file_paths,
+            vec!["/opt/my app/lib foo.so", "/tmp/drop dir/evil.so"]
+        );
+        assert_eq!(scan.deleted_exec_paths, vec!["/tmp/drop dir/evil.so"]);
+        assert_eq!(scan.memfd_exec_paths, vec!["/memfd:jit_a", "/memfd:jit_b"]);
+    }
+
+    // 23. Disk cache max_entries bound enforcement & atomic overwrite with 0o600 permissions
+    #[test]
+    fn disk_cache_max_entries_bound_and_atomic_overwrite_perms() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cache_path = tmp.path().join("bounded.cache.json");
+
+        let mut entries = Vec::new();
+        for i in 1u64..=4 {
+            let info = inspect_elf_bytes(
+                format!("/usr/lib/libb{i}.so"),
+                &build_synthetic_elf64(
+                    Some(&[i as u8; 20]),
+                    Some(&format!("libb{i}.so")),
+                    &[],
+                    &["f"],
+                    &[],
+                ),
+            )
+            .expect("elf");
+            entries.push(DiskCacheEntry {
+                key: ElfCacheKey {
+                    dev: 1,
+                    ino: i,
+                    size: 512,
+                    mtime_sec: 1_798_000_000,
+                    mtime_nsec: 0,
+                },
+                file_bytes: 512,
+                is_et_dyn: true,
+                info,
+            });
+        }
+        let digest = compute_entries_blake3(&entries).expect("digest");
+        let env = RamKevDiskCacheEnvelope {
+            schema: RAM_KEV_CACHE_SCHEMA_V1.to_owned(),
+            version: RAM_KEV_CACHE_VERSION_V1,
+            saved_at_secs: 1_798_000_000,
+            entry_count: entries.len(),
+            entries,
+            entries_blake3: digest,
+        };
+        write_cache_envelope_atomic(&env, &cache_path).expect("write first");
+
+        // Load 4 entries into a profiler bounded to max 2 entries
+        let bounded_profiler = RamKevProfiler::new().with_max_cache_entries(2);
+        let loaded = bounded_profiler
+            .load_cache_file(&cache_path)
+            .expect("load bounded");
+        assert_eq!(loaded, 2);
+        assert_eq!(bounded_profiler.cache_stats().cached_entries, 2);
+
+        // Save back atomically overwriting the existing 4-entry file with 2 entries, keeping 0o600
+        let saved = bounded_profiler
+            .save_cache_file(&cache_path)
+            .expect("atomic overwrite");
+        assert_eq!(saved, 2);
+        let mode = fs::metadata(&cache_path)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let reloaded = read_cache_envelope(&cache_path)
+            .expect("read")
+            .expect("present");
+        assert_eq!(reloaded.entry_count, 2);
+    }
+
+    // 24. Host library drift multi-PID dedup and case-insensitive Build-ID normalization
+    #[test]
+    fn host_library_drift_multi_pid_dedup_and_case_insensitive_build_id() {
+        let elf_lower = std::sync::Arc::new(
+            inspect_elf_bytes(
+                "/usr/lib/libcore.so.1",
+                &build_synthetic_elf64(
+                    Some(&[0xab; 20]),
+                    Some("libcore.so.1"),
+                    &["libc.so.6"],
+                    &["core_fn"],
+                    &[],
+                ),
+            )
+            .expect("elf"),
+        );
+        let mut elf_upper = (*elf_lower).clone();
+        elf_upper.build_id = elf_upper.build_id.map(|s| s.to_ascii_uppercase());
+        let elf_upper = std::sync::Arc::new(elf_upper);
+
+        let base_snaps = vec![
+            SharedProcessRamSnapshot {
+                pid: 30,
+                exe_path: None,
+                mapped_elfs: vec![elf_lower.clone()],
+                skipped_exec_paths: Vec::new(),
+                deleted_exec_paths: Vec::new(),
+                memfd_exec_paths: Vec::new(),
+            },
+            SharedProcessRamSnapshot {
+                pid: 10,
+                exe_path: None,
+                mapped_elfs: vec![elf_lower],
+                skipped_exec_paths: Vec::new(),
+                deleted_exec_paths: Vec::new(),
+                memfd_exec_paths: Vec::new(),
+            },
+        ];
+        let baseline = build_host_baseline_from_shared("all", &base_snaps, 1_798_000_000);
+        assert_eq!(baseline.libraries.len(), 1);
+        assert_eq!(baseline.libraries[0].mapped_pids, vec![10, 30]);
+
+        let live_snaps = vec![SharedProcessRamSnapshot {
+            pid: 20,
+            exe_path: None,
+            mapped_elfs: vec![elf_upper],
+            skipped_exec_paths: Vec::new(),
+            deleted_exec_paths: Vec::new(),
+            memfd_exec_paths: Vec::new(),
+        }];
+        let drift = compute_drift_report_from_shared(&baseline, &live_snaps);
+        assert!(!drift.drift_detected);
+        assert_eq!(drift.severity, DriftSeverity::None);
+        assert!(drift.build_id_changes.is_empty());
     }
 }

@@ -53,14 +53,19 @@ bulkhead demo
 bulkhead watch --replay examples/27s_breakout_edges.ndjson --shadow-sim --ram-kev
 bulkhead watch --live-proc --ram-kev
 
-# Audit live running ELF processes and loaded shared objects for RAM-reachable KEVs
+# Audit live running ELF processes and loaded shared objects for RAM-reachable KEVs & host drift
 bulkhead ram-kev --self --catalog examples/sample_kev_catalog.json
-bulkhead ram-kev --all
+bulkhead ram-kev --all --cache-file /tmp/bulkhead-kev.cache.json --save-baseline /tmp/host-base.json
+bulkhead ram-kev --all --cache-file /tmp/bulkhead-kev.cache.json --diff /tmp/host-base.json --json
+
+# Reconstruct chronological timeline / Mermaid blast-radius diagram or diff two forensic bundles
+bulkhead forensics timeline /tmp/incident.tar.gz --format mermaid
+bulkhead forensics diff /tmp/incident_a.tar.gz /tmp/incident_b.tar.gz --json
 
 # Simulate collateral-capped Airlock Dinic min-cut vs Naive Process-Kill vs Host Quarantine
 bulkhead mincut-sim --builtin-27s-breakout --max-collateral 0.05
 
-# Run built-in hot-path performance & RAM-KEV cache benchmarks
+# Run built-in hot-path performance (incl. 10k-node Min-Cut) & RAM-KEV selective/disk-cache benchmarks
 bulkhead bench --json
 bulkhead bench --suite ram-kev --ram-kev-all --json
 
@@ -70,19 +75,22 @@ bulkhead doctor --json
 
 ---
 
-## 4. Kubernetes Helm Deployment (with Probes & Prometheus `ServiceMonitor`)
+## 4. Kubernetes Helm Deployment (`v0.3.0`, Probes, `NetworkPolicy`, `PDB` & `ServiceMonitor`)
 
-Install the least-privilege DaemonSet across EKS, AKS, GKE, or bare-metal Linux 5.7+ clusters (with built-in `/healthz` liveness, `/readyz` readiness, loopback `/metrics` on port `9464`, and optional Prometheus Operator `ServiceMonitor`):
+Install the least-privilege DaemonSet across EKS, AKS, GKE, or bare-metal Linux 5.7+ clusters (with built-in `/healthz` liveness, `/readyz` + `/readyz?detail=1` readiness, bounded `/events`, loopback `/metrics` on port `9464`, `--ebpf-mode`, and optional `NetworkPolicy`, `PodDisruptionBudget`, and Prometheus Operator `ServiceMonitor`):
 
 ```bash
 helm install bulkhead ./deploy/helm/bulkhead \
   --namespace bulkhead-system \
   --create-namespace \
   --set daemon.mode=observe \
+  --set daemon.ebpfMode=auto \
   --set daemon.shadowSim=true \
   --set daemon.ramKev=true \
   --set metrics.bindAddress=0.0.0.0 \
-  --set metrics.serviceMonitor.enabled=true
+  --set metrics.serviceMonitor.enabled=true \
+  --set networkPolicy.enabled=true \
+  --set podDisruptionBudget.enabled=true
 ```
 
 ### Validating the Helm Chart Locally

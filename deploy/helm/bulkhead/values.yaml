@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/xonoxitron/bulkhead
-  tag: "0.2.0"
+  tag: "0.3.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -19,6 +19,8 @@ rbac:
 daemon:
   # observe | enforce
   mode: "observe"
+  # auto | strict | userspace
+  ebpfMode: "auto"
   shadowSim: true
   ramKev: true
   maxBlastPct: 1.0
@@ -103,3 +105,32 @@ updateStrategy:
   type: RollingUpdate
   rollingUpdate:
     maxUnavailable: 1
+
+# Optional Kubernetes NetworkPolicy restricting /metrics ingress (and optional egress).
+# Note: enforcement on hostNetwork: true pods depends on cluster CNI policy capabilities.
+networkPolicy:
+  enabled: false
+  ingress:
+    # Namespace names allowed to scrape /metrics (matched via kubernetes.io/metadata.name),
+    # or a map of namespace matchLabels. When empty (with empty allowedPodLabels), restricts
+    # metrics ingress to pods in the release namespace.
+    allowedNamespaces: []
+    # Pod label selectors allowed to scrape /metrics (e.g. { app.kubernetes.io/name: prometheus }).
+    allowedPodLabels: {}
+  egress:
+    enabled: false
+    # Allow cluster DNS resolution (UDP/TCP port 53) when egress policy is enabled.
+    allowDns: true
+    # Optional OCSF / OTel export destination CIDRs (e.g. ["10.96.0.0/12"]).
+    ocsfCidrs: []
+    # TCP port for OCSF export egress rules when ocsfCidrs is non-empty.
+    ocsfPort: 443
+    # Optional additional raw Kubernetes NetworkPolicyEgressRule items (e.g. kube-apiserver).
+    extraRules: []
+
+# Optional PodDisruptionBudget (policy/v1).
+# Setting maxUnavailable overrides minAvailable so both are never emitted simultaneously.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+  maxUnavailable: null

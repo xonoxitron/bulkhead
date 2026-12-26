@@ -30,6 +30,8 @@ pub const DEFAULT_ARENA_MAX_MB: usize = 80;
 const ESTIMATED_BYTES_PER_NODE: usize = 256;
 /// Approximate memory accounting per graph edge entry (struct + adjacency slots).
 const ESTIMATED_BYTES_PER_EDGE: usize = 128;
+/// Worst-case arena byte footprint added by a single ingested edge (2 new nodes + 1 new edge).
+const WORST_CASE_EDGE_ARENA_BYTES: usize = 2 * ESTIMATED_BYTES_PER_NODE + ESTIMATED_BYTES_PER_EDGE;
 
 const KIND_TAG_PROCESS: u8 = 1;
 const KIND_TAG_SOCKET: u8 = 2;
@@ -37,6 +39,24 @@ const KIND_TAG_FILE: u8 = 3;
 const KIND_TAG_MEMFD: u8 = 4;
 const KIND_TAG_BPF_PROG: u8 = 5;
 const KIND_TAG_CANARY: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EdgeDedupKey {
+    src_dst: u64,
+    lineage_epoch: u64,
+    op_code: u8,
+}
+
+impl EdgeDedupKey {
+    #[inline]
+    fn new(src: NodeId, dst: NodeId, op_code: u8, lineage_epoch: u64) -> Self {
+        Self {
+            src_dst: (u64::from(src.0) << 32) | u64::from(dst.0),
+            lineage_epoch,
+            op_code,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointLookup<'a> {
@@ -369,20 +389,27 @@ pub fn is_well_known_protected_sink(uri: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct CausalGraph {
     config: GraphConfig,
-    next_node_id: u32,
-    next_edge_id: u32,
-    nodes: FxHashMap<NodeId, GraphNode>,
-    edges: FxHashMap<EdgeId, GraphEdge>,
+    /// Dense 1-based slot arena (`slot = id.0 as usize`; index `0` is an unused sentinel).
+    nodes: Vec<Option<GraphNode>>,
+    free_node_slots: Vec<u32>,
+    live_node_count: usize,
+    /// Dense 1-based edge slot arena (`slot = id.0 as usize`; index `0` is an unused sentinel).
+    edges: Vec<Option<GraphEdge>>,
+    free_edge_slots: Vec<u32>,
+    live_edge_count: usize,
     nodes_by_kernel_key: FxHashMap<(u8, u64), NodeId>,
     external_sinks_by_uri: FxHashMap<Arc<str>, NodeId>,
     processes_by_pid: FxHashMap<u64, NodeId>,
-    parent_of: FxHashMap<NodeId, NodeId>,
+    /// Parent lineage slot array parallel to `nodes` (O(1) direct indexing).
+    parent_of: Vec<Option<NodeId>>,
     nodes_by_cgroup: FxHashMap<u64, FxHashSet<NodeId>>,
     nodes_by_epoch: FxHashMap<u64, FxHashSet<NodeId>>,
     epochs_of_node: FxHashMap<NodeId, FxHashSet<u64>>,
-    outgoing: FxHashMap<NodeId, Vec<EdgeId>>,
-    incoming: FxHashMap<NodeId, Vec<EdgeId>>,
-    edge_dedup: FxHashMap<(NodeId, NodeId, u8, u64), EdgeId>,
+    /// Outgoing adjacency list parallel to `nodes` (O(1) direct indexing).
+    outgoing: Vec<Vec<EdgeId>>,
+    /// Incoming adjacency list parallel to `nodes` (O(1) direct indexing).
+    incoming: Vec<Vec<EdgeId>>,
+    edge_dedup: FxHashMap<EdgeDedupKey, EdgeId>,
     immutable_pools: FxHashSet<String>,
     shared_daemon_procs: FxHashSet<String>,
     raw_events_ingested: u64,
@@ -399,19 +426,21 @@ impl CausalGraph {
     pub fn new(config: GraphConfig) -> Self {
         Self {
             config,
-            next_node_id: 1,
-            next_edge_id: 1,
-            nodes: FxHashMap::default(),
-            edges: FxHashMap::default(),
+            nodes: vec![None],
+            free_node_slots: Vec::new(),
+            live_node_count: 0,
+            edges: vec![None],
+            free_edge_slots: Vec::new(),
+            live_edge_count: 0,
             nodes_by_kernel_key: FxHashMap::default(),
             external_sinks_by_uri: FxHashMap::default(),
             processes_by_pid: FxHashMap::default(),
-            parent_of: FxHashMap::default(),
+            parent_of: vec![None],
             nodes_by_cgroup: FxHashMap::default(),
             nodes_by_epoch: FxHashMap::default(),
             epochs_of_node: FxHashMap::default(),
-            outgoing: FxHashMap::default(),
-            incoming: FxHashMap::default(),
+            outgoing: vec![Vec::new()],
+            incoming: vec![Vec::new()],
             edge_dedup: FxHashMap::default(),
             immutable_pools: FxHashSet::default(),
             shared_daemon_procs: FxHashSet::default(),
@@ -424,6 +453,21 @@ impl CausalGraph {
         }
     }
 
+    #[inline]
+    fn node_ref(&self, id: NodeId) -> Option<&GraphNode> {
+        self.nodes.get(id.0 as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn node_mut(&mut self, id: NodeId) -> Option<&mut GraphNode> {
+        self.nodes.get_mut(id.0 as usize).and_then(Option::as_mut)
+    }
+
+    #[inline]
+    fn edge_ref(&self, id: EdgeId) -> Option<&GraphEdge> {
+        self.edges.get(id.0 as usize).and_then(Option::as_ref)
+    }
+
     /// Access graph configuration.
     #[must_use]
     pub const fn config(&self) -> &GraphConfig {
@@ -433,10 +477,12 @@ impl CausalGraph {
     /// Estimated current arena memory footprint in bytes.
     #[must_use]
     pub fn estimated_memory_bytes(&self) -> usize {
-        self.nodes
-            .len()
+        self.live_node_count
             .saturating_mul(ESTIMATED_BYTES_PER_NODE)
-            .saturating_add(self.edges.len().saturating_mul(ESTIMATED_BYTES_PER_EDGE))
+            .saturating_add(
+                self.live_edge_count
+                    .saturating_mul(ESTIMATED_BYTES_PER_EDGE),
+            )
     }
 
     /// Register an additional immutable shared-daemon pool pattern (`w = ∞`),
@@ -447,7 +493,7 @@ impl CausalGraph {
             return;
         }
         let mut newly_immutable: FxHashSet<NodeId> = FxHashSet::default();
-        for node in self.nodes.values_mut() {
+        for node in self.nodes.iter_mut().flatten() {
             if !node.is_immutable_pool_node
                 && crate::matcher::sink_matches_pattern(&node.label, &pool)
             {
@@ -458,7 +504,7 @@ impl CausalGraph {
         if newly_immutable.is_empty() {
             return;
         }
-        for edge in self.edges.values_mut() {
+        for edge in self.edges.iter_mut().flatten() {
             if newly_immutable.contains(&edge.dst) {
                 if !edge.is_immutable_pool {
                     edge.is_immutable_pool = true;
@@ -484,7 +530,7 @@ impl CausalGraph {
 
         // Retroactively recompute cached node flags and annotate already-resident edges.
         let mut immutable_node_ids: FxHashSet<NodeId> = FxHashSet::default();
-        for node in self.nodes.values_mut() {
+        for node in self.nodes.iter_mut().flatten() {
             if self.shared_daemon_procs.contains(&node.label) {
                 node.is_shared_daemon = true;
             }
@@ -497,7 +543,8 @@ impl CausalGraph {
                 immutable_node_ids.insert(node.id);
             }
         }
-        for edge in self.edges.values_mut() {
+        let nodes = &self.nodes;
+        for edge in self.edges.iter_mut().flatten() {
             if immutable_node_ids.contains(&edge.dst) {
                 if !edge.is_immutable_pool {
                     edge.is_immutable_pool = true;
@@ -506,9 +553,10 @@ impl CausalGraph {
                 }
                 edge.weight = f64::INFINITY;
             }
-            if let (Some(src_n), Some(dst_n)) =
-                (self.nodes.get(&edge.src), self.nodes.get(&edge.dst))
-            {
+            if let (Some(src_n), Some(dst_n)) = (
+                nodes.get(edge.src.0 as usize).and_then(Option::as_ref),
+                nodes.get(edge.dst.0 as usize).and_then(Option::as_ref),
+            ) {
                 let matched = handoff.expected_service_edges.iter().any(|rule| {
                     rule.proc == src_n.label
                         && rule
@@ -579,7 +627,7 @@ impl CausalGraph {
         let existing_src_id = self.lookup_node_id(src_lookup);
         let existing_dst_id = self.lookup_node_id(dst_lookup);
 
-        let existing_dst_node = existing_dst_id.and_then(|id| self.nodes.get(&id));
+        let existing_dst_node = existing_dst_id.and_then(|id| self.node_ref(id));
         let is_immutable_pool = if meta.is_immutable_pool {
             true
         } else if self.immutable_pools.is_empty() {
@@ -635,41 +683,51 @@ impl CausalGraph {
             }
         };
 
-        // Compute exact arena headroom required for this edge so we strictly enforce
-        // `nodes.len() <= max_nodes` and `estimated_memory_bytes() <= max_arena_bytes`, while
-        // still permitting updates to already-resident nodes/edges when pinned nodes fill the budget.
-        let new_nodes = usize::from(existing_src_id.is_none())
-            + usize::from(existing_dst_id.is_none() && dst_lookup != src_lookup);
-        let preview_src_epoch = existing_src_id
-            .and_then(|id| self.nodes.get(&id))
-            .map_or(0, |n| n.lineage_epoch);
-        let preview_dst_epoch = existing_dst_id
-            .and_then(|id| self.nodes.get(&id))
-            .map_or(0, |n| n.lineage_epoch);
-        let preview_epoch = if edge.lineage_epoch != 0 {
-            edge.lineage_epoch
-        } else if preview_src_epoch != 0 {
-            preview_src_epoch
+        // Fast-path arena budget check: skip speculative `edge_dedup.contains_key` pre-check
+        // whenever worst-case growth (+2 nodes, +1 edge = +640B) fits within configured bounds.
+        let evicted_nodes = if self.live_node_count.saturating_add(2) <= self.config.max_nodes
+            && self
+                .estimated_memory_bytes()
+                .saturating_add(WORST_CASE_EDGE_ARENA_BYTES)
+                <= self.config.max_arena_bytes
+        {
+            0
         } else {
-            preview_dst_epoch
-        };
-        let edge_exists = match (existing_src_id, existing_dst_id) {
-            (Some(s), Some(d)) => {
-                self.edge_dedup
-                    .contains_key(&(s, d, edge.op_code, preview_epoch))
-            }
-            _ => false,
-        };
-        let needed_bytes = new_nodes
-            .saturating_mul(ESTIMATED_BYTES_PER_NODE)
-            .saturating_add(usize::from(!edge_exists).saturating_mul(ESTIMATED_BYTES_PER_EDGE));
+            let new_nodes = usize::from(existing_src_id.is_none())
+                + usize::from(existing_dst_id.is_none() && dst_lookup != src_lookup);
+            let preview_src_epoch = existing_src_id
+                .and_then(|id| self.node_ref(id))
+                .map_or(0, |n| n.lineage_epoch);
+            let preview_dst_epoch = existing_dst_id
+                .and_then(|id| self.node_ref(id))
+                .map_or(0, |n| n.lineage_epoch);
+            let preview_epoch = if edge.lineage_epoch != 0 {
+                edge.lineage_epoch
+            } else if preview_src_epoch != 0 {
+                preview_src_epoch
+            } else {
+                preview_dst_epoch
+            };
+            let edge_exists = match (existing_src_id, existing_dst_id) {
+                (Some(s), Some(d)) => self.edge_dedup.contains_key(&EdgeDedupKey::new(
+                    s,
+                    d,
+                    edge.op_code,
+                    preview_epoch,
+                )),
+                _ => false,
+            };
+            let needed_bytes = new_nodes
+                .saturating_mul(ESTIMATED_BYTES_PER_NODE)
+                .saturating_add(usize::from(!edge_exists).saturating_mul(ESTIMATED_BYTES_PER_EDGE));
 
-        let evicted_nodes = self.enforce_arena_budget_for(
-            new_nodes,
-            needed_bytes,
-            existing_src_id,
-            existing_dst_id,
-        )?;
+            self.enforce_arena_budget_for(
+                new_nodes,
+                needed_bytes,
+                existing_src_id,
+                existing_dst_id,
+            )?
+        };
         self.raw_events_ingested = self.raw_events_ingested.saturating_add(1);
 
         let (src_id, dst_id) = if is_process_lineage_op {
@@ -692,7 +750,7 @@ impl CausalGraph {
                     parent_label,
                     edge.cgroup_id,
                     edge.ts_ns,
-                )
+                )?
             };
 
             let child_id = if let Some(id) = existing_dst_id {
@@ -711,32 +769,34 @@ impl CausalGraph {
                     child_label,
                     edge.cgroup_id,
                     edge.ts_ns,
-                )
+                )?
             };
 
             // Update child metadata only when actually changed (zero-alloc on steady-state hits).
-            if let Some(ref p) = meta.proc_path {
-                let label_changed = self
-                    .nodes
-                    .get(&child_id)
-                    .is_some_and(|n| n.label.as_str() != p.as_str());
-                let is_shared = self.shared_daemon_procs.contains(p.as_str());
-                let is_pool = if label_changed {
-                    self.matches_immutable_pool(p)
+            let label_change = if let Some(ref p) = meta.proc_path {
+                if self
+                    .node_ref(child_id)
+                    .is_some_and(|n| n.label.as_str() != p.as_str())
+                {
+                    let is_shared = self.shared_daemon_procs.contains(p.as_str());
+                    let is_pool =
+                        !self.immutable_pools.is_empty() && self.matches_immutable_pool(p);
+                    Some((p, is_shared, is_pool))
                 } else {
-                    false
-                };
-                if let Some(child) = self.nodes.get_mut(&child_id) {
-                    if label_changed {
-                        child.label = p.clone();
-                        child.is_immutable_pool_node = is_pool;
-                    }
+                    None
+                }
+            } else {
+                None
+            };
+            let mut child_alive = false;
+            if let Some(child) = self.node_mut(child_id) {
+                if let Some((p, is_shared, is_pool)) = label_change {
+                    child.label = p.clone();
+                    child.is_immutable_pool_node = is_pool;
                     if is_shared {
                         child.is_shared_daemon = true;
                     }
                 }
-            }
-            if let Some(child) = self.nodes.get_mut(&child_id) {
                 if let Some(ref bid) = meta.elf_build_id {
                     if child.elf_build_id.as_deref() != Some(bid.as_str()) {
                         child.elf_build_id = Some(bid.clone());
@@ -745,16 +805,24 @@ impl CausalGraph {
                 if meta.is_shared_daemon || edge.is_shared_daemon() {
                     child.is_shared_daemon = true;
                 }
+                child_alive = child.alive;
             }
 
             // Register parent -> child lineage (preventing parent_of cycles on reused PIDs)
             // and pin ancestors while child is alive.
             if parent_id != child_id
-                && !self.parent_of.contains_key(&child_id)
+                && self
+                    .parent_of
+                    .get(child_id.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_none()
                 && !self.is_ancestor_in_parent_tree(child_id, parent_id)
             {
-                self.parent_of.insert(child_id, parent_id);
-                if self.nodes.get(&child_id).is_some_and(|n| n.alive) {
+                if let Some(parent_slot) = self.parent_of.get_mut(child_id.0 as usize) {
+                    *parent_slot = Some(parent_id);
+                }
+                if child_alive {
                     self.increment_ancestor_descendants(parent_id);
                 }
             }
@@ -775,31 +843,32 @@ impl CausalGraph {
                     proc_label,
                     edge.cgroup_id,
                     edge.ts_ns,
-                )
+                )?
             };
 
-            if let Some(ref p) = meta.proc_path {
-                let label_changed = self
-                    .nodes
-                    .get(&src_id)
-                    .is_some_and(|n| n.label.as_str() != p.as_str());
-                let is_shared = self.shared_daemon_procs.contains(p.as_str());
-                let is_pool = if label_changed {
-                    self.matches_immutable_pool(p)
+            let label_change = if let Some(ref p) = meta.proc_path {
+                if self
+                    .node_ref(src_id)
+                    .is_some_and(|n| n.label.as_str() != p.as_str())
+                {
+                    let is_shared = self.shared_daemon_procs.contains(p.as_str());
+                    let is_pool =
+                        !self.immutable_pools.is_empty() && self.matches_immutable_pool(p);
+                    Some((p, is_shared, is_pool))
                 } else {
-                    false
-                };
-                if let Some(src) = self.nodes.get_mut(&src_id) {
-                    if label_changed {
-                        src.label = p.clone();
-                        src.is_immutable_pool_node = is_pool;
-                    }
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(src) = self.node_mut(src_id) {
+                if let Some((p, is_shared, is_pool)) = label_change {
+                    src.label = p.clone();
+                    src.is_immutable_pool_node = is_pool;
                     if is_shared {
                         src.is_shared_daemon = true;
                     }
                 }
-            }
-            if let Some(src) = self.nodes.get_mut(&src_id) {
                 if let Some(ref bid) = meta.elf_build_id {
                     if src.elf_build_id.as_deref() != Some(bid.as_str()) {
                         src.elf_build_id = Some(bid.clone());
@@ -816,16 +885,15 @@ impl CausalGraph {
                 src_id
             } else {
                 let (dst_kind, dst_label) = Self::target_node_kind_and_label(op, edge, meta);
-                self.create_node(dst_kind, dst_label, edge.cgroup_id, edge.ts_ns)
+                self.create_node(dst_kind, dst_label, edge.cgroup_id, edge.ts_ns)?
             };
 
-            if let Some(dst) = self.nodes.get_mut(&dst_id) {
+            if let Some(dst) = self.node_mut(dst_id) {
                 if !dst.is_protected_sink
                     && (meta.is_protected_sink
-                        || meta
-                            .sink_uri
-                            .as_deref()
-                            .is_some_and(is_well_known_protected_sink))
+                        || meta.sink_uri.as_deref().is_some_and(|uri| {
+                            dst.label.as_str() != uri && is_well_known_protected_sink(uri)
+                        }))
                 {
                     dst.is_protected_sink = true;
                 }
@@ -834,21 +902,19 @@ impl CausalGraph {
         };
 
         // === ActPlane Monotonic (C, I) Taint Propagation ===
-        let (src_c, src_i, src_epoch) = self
-            .nodes
-            .get(&src_id)
+        let (src_c, src_i, src_prev_epoch) = self
+            .node_ref(src_id)
             .map_or((0, 0, 0), |n| (n.taint_c, n.taint_i, n.lineage_epoch));
-        let (dst_c, dst_i, dst_epoch) = self
-            .nodes
-            .get(&dst_id)
+        let (dst_c, dst_i, dst_prev_epoch) = self
+            .node_ref(dst_id)
             .map_or((0, 0, 0), |n| (n.taint_c, n.taint_i, n.lineage_epoch));
 
         let effective_epoch = if edge.lineage_epoch != 0 {
             edge.lineage_epoch
-        } else if src_epoch != 0 {
-            src_epoch
+        } else if src_prev_epoch != 0 {
+            src_prev_epoch
         } else {
-            dst_epoch
+            dst_prev_epoch
         };
 
         // Monotonic lattice join (bitwise OR): child/target cannot clear parent/subject taint.
@@ -876,8 +942,8 @@ impl CausalGraph {
             || joined_c != 0
             || effective_epoch != 0;
 
-        // Update source node state.
-        if let Some(src) = self.nodes.get_mut(&src_id) {
+        // Update source node state via direct O(1) slot indexing.
+        if let Some(src) = self.node_mut(src_id) {
             src.first_seen_ns = src.first_seen_ns.min(edge.ts_ns);
             src.last_seen_ns = src.last_seen_ns.max(edge.ts_ns);
             src.edge_flags |= edge.flags;
@@ -901,7 +967,7 @@ impl CausalGraph {
         }
 
         // Update destination node state (skipping global taint write on immutable shared pools per RT-8).
-        if let Some(dst) = self.nodes.get_mut(&dst_id) {
+        if let Some(dst) = self.node_mut(dst_id) {
             dst.first_seen_ns = dst.first_seen_ns.min(edge.ts_ns);
             dst.last_seen_ns = dst.last_seen_ns.max(edge.ts_ns);
             dst.edge_flags |= edge.flags;
@@ -922,26 +988,36 @@ impl CausalGraph {
         }
 
         // Index epoch membership for fast O(1) subtree/epoch lookups and exact cleanup on eviction.
+        // Fast-skip when endpoints already had `effective_epoch` indexed as their primary epoch.
         if effective_epoch != 0 {
-            let epoch_set = self.nodes_by_epoch.entry(effective_epoch).or_default();
-            epoch_set.insert(src_id);
-            self.epochs_of_node
-                .entry(src_id)
-                .or_default()
-                .insert(effective_epoch);
-            if !is_immutable_pool {
-                epoch_set.insert(dst_id);
-                self.epochs_of_node
-                    .entry(dst_id)
-                    .or_default()
-                    .insert(effective_epoch);
+            let need_src = src_prev_epoch != effective_epoch;
+            let need_dst =
+                !is_immutable_pool && dst_id != src_id && dst_prev_epoch != effective_epoch;
+            if need_src || need_dst {
+                let epoch_set = self.nodes_by_epoch.entry(effective_epoch).or_default();
+                if need_src && epoch_set.insert(src_id) {
+                    self.epochs_of_node
+                        .entry(src_id)
+                        .or_default()
+                        .insert(effective_epoch);
+                }
+                if need_dst && epoch_set.insert(dst_id) {
+                    self.epochs_of_node
+                        .entry(dst_id)
+                        .or_default()
+                        .insert(effective_epoch);
+                }
             }
         }
 
         // Create or collapse deduplicated directed edge.
-        let dedup_key = (src_id, dst_id, edge.op_code, effective_epoch);
+        let dedup_key = EdgeDedupKey::new(src_id, dst_id, edge.op_code, effective_epoch);
         let edge_id = if let Some(&existing_id) = self.edge_dedup.get(&dedup_key) {
-            if let Some(existing) = self.edges.get_mut(&existing_id) {
+            if let Some(existing) = self
+                .edges
+                .get_mut(existing_id.0 as usize)
+                .and_then(Option::as_mut)
+            {
                 let was_healthy = is_graph_edge_healthy(existing);
                 existing.count = existing.count.saturating_add(1);
                 existing.first_seen_ns = existing.first_seen_ns.min(edge.ts_ns);
@@ -972,11 +1048,17 @@ impl CausalGraph {
             }
             existing_id
         } else {
-            while self.edges.contains_key(&EdgeId(self.next_edge_id)) {
-                self.next_edge_id = self.next_edge_id.wrapping_add(1).max(1);
-            }
-            let id = EdgeId(self.next_edge_id);
-            self.next_edge_id = self.next_edge_id.wrapping_add(1).max(1);
+            let id = if let Some(slot_u32) = self.free_edge_slots.pop() {
+                EdgeId(slot_u32)
+            } else {
+                let slot = self.edges.len();
+                let slot_u32 =
+                    u32::try_from(slot).map_err(|_| GraphError::ArenaBudgetExhausted {
+                        budget_bytes: self.config.max_arena_bytes,
+                    })?;
+                self.edges.push(None);
+                EdgeId(slot_u32)
+            };
             let ge = GraphEdge {
                 id,
                 src: src_id,
@@ -1000,10 +1082,17 @@ impl CausalGraph {
             if ge.is_immutable_pool {
                 self.immutable_pool_edge_count = self.immutable_pool_edge_count.saturating_add(1);
             }
-            self.edges.insert(id, ge);
+            if let Some(entry) = self.edges.get_mut(id.0 as usize) {
+                *entry = Some(ge);
+            }
+            self.live_edge_count = self.live_edge_count.saturating_add(1);
             self.edge_dedup.insert(dedup_key, id);
-            self.outgoing.entry(src_id).or_default().push(id);
-            self.incoming.entry(dst_id).or_default().push(id);
+            if let Some(out) = self.outgoing.get_mut(src_id.0 as usize) {
+                out.push(id);
+            }
+            if let Some(inc) = self.incoming.get_mut(dst_id.0 as usize) {
+                inc.push(id);
+            }
             id
         };
 
@@ -1022,6 +1111,9 @@ impl CausalGraph {
     #[inline]
     fn lookup_node_id(&self, key: EndpointLookup<'_>) -> Option<NodeId> {
         match key {
+            EndpointLookup::Kernel(KIND_TAG_PROCESS, pid) => {
+                self.processes_by_pid.get(&pid).copied()
+            }
             EndpointLookup::Kernel(tag, id) => self.nodes_by_kernel_key.get(&(tag, id)).copied(),
             EndpointLookup::ExternalSink(uri) => self.external_sinks_by_uri.get(uri).copied(),
         }
@@ -1092,7 +1184,7 @@ impl CausalGraph {
             if curr == candidate_ancestor {
                 return true;
             }
-            if let Some(&parent) = self.parent_of.get(&curr) {
+            if let Some(parent) = self.parent_of.get(curr.0 as usize).copied().flatten() {
                 curr = parent;
             } else {
                 break;
@@ -1173,12 +1265,26 @@ impl CausalGraph {
         }
     }
 
-    fn create_node(&mut self, kind: NodeKind, label: String, cgroup_id: u64, ts_ns: u64) -> NodeId {
-        while self.nodes.contains_key(&NodeId(self.next_node_id)) {
-            self.next_node_id = self.next_node_id.wrapping_add(1).max(1);
-        }
-        let id = NodeId(self.next_node_id);
-        self.next_node_id = self.next_node_id.wrapping_add(1).max(1);
+    fn create_node(
+        &mut self,
+        kind: NodeKind,
+        label: String,
+        cgroup_id: u64,
+        ts_ns: u64,
+    ) -> Result<NodeId, GraphError> {
+        let id = if let Some(slot_u32) = self.free_node_slots.pop() {
+            NodeId(slot_u32)
+        } else {
+            let slot = self.nodes.len();
+            let slot_u32 = u32::try_from(slot).map_err(|_| GraphError::ArenaBudgetExhausted {
+                budget_bytes: self.config.max_arena_bytes,
+            })?;
+            self.nodes.push(None);
+            self.outgoing.push(Vec::new());
+            self.incoming.push(Vec::new());
+            self.parent_of.push(None);
+            NodeId(slot_u32)
+        };
         let is_shared_daemon = self.shared_daemon_procs.contains(&label);
         let is_protected_sink = is_well_known_protected_sink(&label);
         let is_immutable_pool_node =
@@ -1186,8 +1292,6 @@ impl CausalGraph {
 
         match &kind {
             NodeKind::Process { pid_tgid } => {
-                self.nodes_by_kernel_key
-                    .insert((KIND_TAG_PROCESS, *pid_tgid), id);
                 self.processes_by_pid.insert(*pid_tgid, id);
             }
             NodeKind::Socket { sock_cookie } => {
@@ -1240,17 +1344,20 @@ impl CausalGraph {
             .entry(cgroup_id)
             .or_default()
             .insert(id);
-        self.nodes.insert(id, node);
-        id
+        if let Some(entry) = self.nodes.get_mut(id.0 as usize) {
+            *entry = Some(node);
+        }
+        self.live_node_count = self.live_node_count.saturating_add(1);
+        Ok(id)
     }
 
     fn increment_ancestor_descendants(&mut self, mut curr: NodeId) {
         let mut visited = SmallVisited::new();
         while visited.insert(curr) {
-            if let Some(node) = self.nodes.get_mut(&curr) {
+            if let Some(node) = self.node_mut(curr) {
                 node.active_descendants = node.active_descendants.saturating_add(1);
             }
-            if let Some(&parent) = self.parent_of.get(&curr) {
+            if let Some(parent) = self.parent_of.get(curr.0 as usize).copied().flatten() {
                 curr = parent;
             } else {
                 break;
@@ -1264,7 +1371,7 @@ impl CausalGraph {
         let Some(&node_id) = self.processes_by_pid.get(&pid_tgid) else {
             return;
         };
-        let was_alive = if let Some(node) = self.nodes.get_mut(&node_id) {
+        let was_alive = if let Some(node) = self.node_mut(node_id) {
             let prev = node.alive;
             node.alive = false;
             prev
@@ -1275,23 +1382,22 @@ impl CausalGraph {
             return;
         }
         let mut visited = SmallVisited::new();
-        let mut curr = self.parent_of.get(&node_id).copied();
+        let mut curr = self.parent_of.get(node_id.0 as usize).copied().flatten();
         while let Some(ancestor) = curr {
             if !visited.insert(ancestor) {
                 break;
             }
-            if let Some(node) = self.nodes.get_mut(&ancestor) {
+            if let Some(node) = self.node_mut(ancestor) {
                 node.active_descendants = node.active_descendants.saturating_sub(1);
             }
-            curr = self.parent_of.get(&ancestor).copied();
+            curr = self.parent_of.get(ancestor.0 as usize).copied().flatten();
         }
     }
 
     /// Explicitly mark a node as a protected high-value sink (`T` in Airlock min-cut).
     pub fn mark_protected_sink(&mut self, node_id: NodeId) -> Result<(), GraphError> {
         let node = self
-            .nodes
-            .get_mut(&node_id)
+            .node_mut(node_id)
             .ok_or(GraphError::UnknownNode(node_id.0))?;
         node.is_protected_sink = true;
         Ok(())
@@ -1300,8 +1406,7 @@ impl CausalGraph {
     /// Explicitly pin a node as an eviction-proof causal ancestor.
     pub fn pin_node(&mut self, node_id: NodeId) -> Result<(), GraphError> {
         let node = self
-            .nodes
-            .get_mut(&node_id)
+            .node_mut(node_id)
             .ok_or(GraphError::UnknownNode(node_id.0))?;
         if !node.pinned_ancestor {
             node.pinned_ancestor = true;
@@ -1318,7 +1423,7 @@ impl CausalGraph {
         keep_dst: Option<NodeId>,
     ) -> Result<usize, GraphError> {
         let fits = |g: &Self| {
-            g.nodes.len().saturating_add(new_nodes) <= g.config.max_nodes
+            g.live_node_count.saturating_add(new_nodes) <= g.config.max_nodes
                 && g.estimated_memory_bytes().saturating_add(needed_bytes)
                     <= g.config.max_arena_bytes
         };
@@ -1334,7 +1439,8 @@ impl CausalGraph {
         // Collect unpinned benign eviction candidates excluding endpoints of the incoming edge.
         let mut candidates: Vec<(u64, NodeId)> = self
             .nodes
-            .values()
+            .iter()
+            .flatten()
             .filter(|n| {
                 !n.is_eviction_protected() && Some(n.id) != keep_src && Some(n.id) != keep_dst
             })
@@ -1351,8 +1457,7 @@ impl CausalGraph {
         // linear-time quickselect (`select_nth_unstable_by_key`), then sort ONLY that evicted
         // prefix for deterministic `(last_seen_ns, id.0)` eviction order.
         let node_deficit = self
-            .nodes
-            .len()
+            .live_node_count
             .saturating_add(new_nodes)
             .saturating_sub(self.config.max_nodes);
         let byte_deficit = self
@@ -1402,16 +1507,16 @@ impl CausalGraph {
     }
 
     fn remove_node_and_incident_edges(&mut self, node_id: NodeId) {
-        let Some(node) = self.nodes.remove(&node_id) else {
+        let slot = node_id.0 as usize;
+        let Some(node) = self.nodes.get_mut(slot).and_then(Option::take) else {
             return;
         };
+        self.live_node_count = self.live_node_count.saturating_sub(1);
         if node.pinned_ancestor {
             self.pinned_ancestor_count = self.pinned_ancestor_count.saturating_sub(1);
         }
         match &node.kind {
             NodeKind::Process { pid_tgid } => {
-                self.nodes_by_kernel_key
-                    .remove(&(KIND_TAG_PROCESS, *pid_tgid));
                 self.processes_by_pid.remove(pid_tgid);
             }
             NodeKind::Socket { sock_cookie } => {
@@ -1437,7 +1542,7 @@ impl CausalGraph {
                 self.external_sinks_by_uri.remove(uri.as_str());
             }
         }
-        if let Some(parent) = self.parent_of.remove(&node_id) {
+        if let Some(parent) = self.parent_of.get_mut(slot).and_then(Option::take) {
             if node.alive {
                 let mut visited = SmallVisited::new();
                 let mut curr = Some(parent);
@@ -1445,10 +1550,10 @@ impl CausalGraph {
                     if !visited.insert(ancestor) {
                         break;
                     }
-                    if let Some(anc) = self.nodes.get_mut(&ancestor) {
+                    if let Some(anc) = self.node_mut(ancestor) {
                         anc.active_descendants = anc.active_descendants.saturating_sub(1);
                     }
-                    curr = self.parent_of.get(&ancestor).copied();
+                    curr = self.parent_of.get(ancestor.0 as usize).copied().flatten();
                 }
             }
         }
@@ -1477,15 +1582,22 @@ impl CausalGraph {
             }
         }
 
-        let mut incident = Vec::new();
-        if let Some(out) = self.outgoing.remove(&node_id) {
-            incident.extend(out);
-        }
-        if let Some(inc) = self.incoming.remove(&node_id) {
-            incident.extend(inc);
-        }
-        for edge_id in incident {
-            if let Some(edge) = self.edges.remove(&edge_id) {
+        let out_edges = self
+            .outgoing
+            .get_mut(slot)
+            .map(core::mem::take)
+            .unwrap_or_default();
+        let in_edges = self
+            .incoming
+            .get_mut(slot)
+            .map(core::mem::take)
+            .unwrap_or_default();
+
+        for edge_id in out_edges {
+            let e_slot = edge_id.0 as usize;
+            if let Some(edge) = self.edges.get_mut(e_slot).and_then(Option::take) {
+                self.live_edge_count = self.live_edge_count.saturating_sub(1);
+                self.free_edge_slots.push(edge_id.0);
                 if is_graph_edge_healthy(&edge) {
                     self.healthy_edge_count = self.healthy_edge_count.saturating_sub(1);
                 }
@@ -1493,16 +1605,55 @@ impl CausalGraph {
                     self.immutable_pool_edge_count =
                         self.immutable_pool_edge_count.saturating_sub(1);
                 }
-                self.edge_dedup
-                    .remove(&(edge.src, edge.dst, edge.op_code, edge.lineage_epoch));
-                if let Some(out) = self.outgoing.get_mut(&edge.src) {
-                    out.retain(|&e| e != edge_id);
-                }
-                if let Some(inc) = self.incoming.get_mut(&edge.dst) {
-                    inc.retain(|&e| e != edge_id);
+                self.edge_dedup.remove(&EdgeDedupKey::new(
+                    edge.src,
+                    edge.dst,
+                    edge.op_code,
+                    edge.lineage_epoch,
+                ));
+                if edge.dst != node_id {
+                    let dst_slot = edge.dst.0 as usize;
+                    if let Some(inc) = self.incoming.get_mut(dst_slot) {
+                        inc.retain(|&e| e != edge_id);
+                    }
+                    if let Some(parent_slot) = self
+                        .parent_of
+                        .get_mut(dst_slot)
+                        .filter(|p| **p == Some(node_id))
+                    {
+                        *parent_slot = None;
+                    }
                 }
             }
         }
+
+        for edge_id in in_edges {
+            let e_slot = edge_id.0 as usize;
+            if let Some(edge) = self.edges.get_mut(e_slot).and_then(Option::take) {
+                self.live_edge_count = self.live_edge_count.saturating_sub(1);
+                self.free_edge_slots.push(edge_id.0);
+                if is_graph_edge_healthy(&edge) {
+                    self.healthy_edge_count = self.healthy_edge_count.saturating_sub(1);
+                }
+                if edge.is_immutable_pool {
+                    self.immutable_pool_edge_count =
+                        self.immutable_pool_edge_count.saturating_sub(1);
+                }
+                self.edge_dedup.remove(&EdgeDedupKey::new(
+                    edge.src,
+                    edge.dst,
+                    edge.op_code,
+                    edge.lineage_epoch,
+                ));
+                if edge.src != node_id {
+                    if let Some(out) = self.outgoing.get_mut(edge.src.0 as usize) {
+                        out.retain(|&e| e != edge_id);
+                    }
+                }
+            }
+        }
+
+        self.free_node_slots.push(node_id.0);
     }
 
     // === Query & Traversal APIs for `bh-mincut`, `bh-sniffer`, `bh-forensics`, `bh-kev` ===
@@ -1510,23 +1661,23 @@ impl CausalGraph {
     /// Fetch a node by ID.
     #[must_use]
     pub fn node(&self, id: NodeId) -> Option<&GraphNode> {
-        self.nodes.get(&id)
+        self.node_ref(id)
     }
 
     /// Fetch an edge by ID.
     #[must_use]
     pub fn edge(&self, id: EdgeId) -> Option<&GraphEdge> {
-        self.edges.get(&id)
+        self.edge_ref(id)
     }
 
     /// Iterate over all resident nodes.
     pub fn nodes(&self) -> impl Iterator<Item = &GraphNode> {
-        self.nodes.values()
+        self.nodes.iter().filter_map(Option::as_ref)
     }
 
     /// Iterate over all resident edges.
     pub fn edges(&self) -> impl Iterator<Item = &GraphEdge> {
-        self.edges.values()
+        self.edges.iter().filter_map(Option::as_ref)
     }
 
     /// Look up a process node ID by kernel `pid_tgid`.
@@ -1543,20 +1694,20 @@ impl CausalGraph {
 
     /// Iterate over outgoing directed edges from `node_id` without allocating.
     pub fn outgoing_edges_iter(&self, node_id: NodeId) -> impl Iterator<Item = &GraphEdge> {
-        self.outgoing
-            .get(&node_id)
-            .into_iter()
-            .flat_map(|ids| ids.iter())
-            .filter_map(|id| self.edges.get(id))
+        let ids = self
+            .outgoing
+            .get(node_id.0 as usize)
+            .map_or(&[][..], Vec::as_slice);
+        ids.iter().filter_map(|&id| self.edge_ref(id))
     }
 
     /// Iterate over incoming directed edges into `node_id` without allocating.
     pub fn incoming_edges_iter(&self, node_id: NodeId) -> impl Iterator<Item = &GraphEdge> {
-        self.incoming
-            .get(&node_id)
-            .into_iter()
-            .flat_map(|ids| ids.iter())
-            .filter_map(|id| self.edges.get(id))
+        let ids = self
+            .incoming
+            .get(node_id.0 as usize)
+            .map_or(&[][..], Vec::as_slice);
+        ids.iter().filter_map(|&id| self.edge_ref(id))
     }
 
     /// Return outgoing directed edges from `node_id`.
@@ -1600,7 +1751,8 @@ impl CausalGraph {
     pub fn protected_sinks(&self) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = self
             .nodes
-            .values()
+            .iter()
+            .flatten()
             .filter(|n| n.is_protected_sink)
             .map(|n| n.id)
             .collect();
@@ -1613,7 +1765,8 @@ impl CausalGraph {
     pub fn shared_daemon_nodes(&self) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = self
             .nodes
-            .values()
+            .iter()
+            .flatten()
             .filter(|n| n.is_shared_daemon)
             .map(|n| n.id)
             .collect();
@@ -1624,7 +1777,7 @@ impl CausalGraph {
     /// Traverse upstream causal ancestors of `start` via BFS over incoming edges.
     #[must_use]
     pub fn ancestors_of(&self, start: NodeId) -> Vec<NodeId> {
-        let mut visited = FxHashSet::default();
+        let mut visited = SmallVisited::new();
         let mut queue = VecDeque::new();
         let mut result = Vec::new();
         visited.insert(start);
@@ -1644,7 +1797,7 @@ impl CausalGraph {
     /// Traverse downstream causal descendants of `start` via BFS over outgoing edges.
     #[must_use]
     pub fn descendants_of(&self, start: NodeId) -> Vec<NodeId> {
-        let mut visited = FxHashSet::default();
+        let mut visited = SmallVisited::new();
         let mut queue = VecDeque::new();
         let mut result = Vec::new();
         visited.insert(start);
@@ -1664,13 +1817,13 @@ impl CausalGraph {
     /// Returns `true` if there is a directed causal path from `src` to `dst` (early-exit BFS).
     #[must_use]
     pub fn has_path(&self, src: NodeId, dst: NodeId) -> bool {
-        if !self.nodes.contains_key(&src) || !self.nodes.contains_key(&dst) {
+        if self.node_ref(src).is_none() || self.node_ref(dst).is_none() {
             return false;
         }
         if src == dst {
             return true;
         }
-        let mut visited = FxHashSet::default();
+        let mut visited = SmallVisited::new();
         let mut queue = VecDeque::new();
         visited.insert(src);
         queue.push_back(src);
@@ -1694,7 +1847,7 @@ impl CausalGraph {
     pub fn extract_subgraph(&self, seed_nodes: &[NodeId], node_spiffe_id: &str) -> CausalSubgraph {
         let mut selected: BTreeSet<NodeId> = BTreeSet::new();
         for &seed in seed_nodes {
-            if self.nodes.contains_key(&seed) {
+            if self.node_ref(seed).is_some() {
                 selected.insert(seed);
                 for a in self.ancestors_of(seed) {
                     selected.insert(a);
@@ -1713,7 +1866,7 @@ impl CausalGraph {
         let mut ancestor_pinned_count = 0u64;
 
         for &nid in &selected {
-            if let Some(n) = self.nodes.get(&nid) {
+            if let Some(n) = self.node_ref(nid) {
                 let first_ms = n.first_seen_ns / 1_000_000;
                 let last_ms = n.last_seen_ns / 1_000_000;
                 window_start_ms = window_start_ms.min(first_ms);
@@ -1744,28 +1897,30 @@ impl CausalGraph {
 
         let mut subgraph_edges = Vec::new();
         let mut raw_events = 0u64;
-        for edge in self.edges.values() {
-            if selected.contains(&edge.src) && selected.contains(&edge.dst) {
-                raw_events = raw_events.saturating_add(edge.count);
-                let first_ms = edge.first_seen_ns / 1_000_000;
-                let last_ms = edge.last_seen_ns / 1_000_000;
-                window_start_ms = window_start_ms.min(first_ms);
-                window_end_ms = window_end_ms.max(last_ms);
-                let op_label = CausalOpCode::try_from(edge.op_code)
-                    .map_or("UNKNOWN", CausalOpCode::as_str)
-                    .to_owned();
-                subgraph_edges.push(CausalSubgraphEdge {
-                    src_node_id: edge.src.0,
-                    dst_node_id: edge.dst.0,
-                    op: op_label,
-                    count: edge.count,
-                    taint_c: edge.taint_c,
-                    taint_i: edge.taint_i,
-                    first_seen_ms: first_ms,
-                    last_seen_ms: last_ms,
-                    matches_baseline: edge.matches_baseline,
-                    ancestor_pinned: edge.pinned,
-                });
+        for &nid in &selected {
+            for edge in self.outgoing_edges_iter(nid) {
+                if selected.contains(&edge.dst) {
+                    raw_events = raw_events.saturating_add(edge.count);
+                    let first_ms = edge.first_seen_ns / 1_000_000;
+                    let last_ms = edge.last_seen_ns / 1_000_000;
+                    window_start_ms = window_start_ms.min(first_ms);
+                    window_end_ms = window_end_ms.max(last_ms);
+                    let op_label = CausalOpCode::try_from(edge.op_code)
+                        .map_or("UNKNOWN", CausalOpCode::as_str)
+                        .to_owned();
+                    subgraph_edges.push(CausalSubgraphEdge {
+                        src_node_id: edge.src.0,
+                        dst_node_id: edge.dst.0,
+                        op: op_label,
+                        count: edge.count,
+                        taint_c: edge.taint_c,
+                        taint_i: edge.taint_i,
+                        first_seen_ms: first_ms,
+                        last_seen_ms: last_ms,
+                        matches_baseline: edge.matches_baseline,
+                        ancestor_pinned: edge.pinned,
+                    });
+                }
             }
         }
         subgraph_edges.sort_by(|a, b| {
@@ -1820,8 +1975,8 @@ impl CausalGraph {
     #[must_use]
     pub fn stats(&self) -> GraphStats {
         GraphStats {
-            node_count: self.nodes.len(),
-            edge_count: self.edges.len(),
+            node_count: self.live_node_count,
+            edge_count: self.live_edge_count,
             raw_events_ingested: self.raw_events_ingested,
             pinned_ancestor_count: self.pinned_ancestor_count,
             evicted_node_count: self.evicted_node_count,
@@ -2180,12 +2335,21 @@ mod tests {
         assert!(graph.node(pinned.dst_node).is_some());
 
         // Cgroup 500 was completely evicted AND leaked empty map entry was removed!
-        assert!(graph.node(cg500.src_node).is_none());
+        // Note: dense slot-arena reuses freed slot IDs, so verify by kernel key & cgroup ownership.
+        assert!(graph.process_node(pt(500)).is_none());
+        assert!(graph
+            .node(cg500.src_node)
+            .is_none_or(|n| n.cgroup_id != 500));
         assert!(graph.nodes_for_cgroup(500).is_empty());
         assert!(!graph.nodes_by_cgroup.contains_key(&500));
 
         // Multi-epoch dst node eviction left ZERO dangling NodeIds in nodes_by_epoch!
-        assert!(graph.node(shared_file_node).is_none());
+        assert!(!graph
+            .nodes_by_kernel_key
+            .contains_key(&(KIND_TAG_FILE, 999)));
+        assert!(graph
+            .node(shared_file_node)
+            .is_none_or(|n| n.kind != NodeKind::File { dev_ino: 999 }));
         assert!(!graph.nodes_for_epoch(0xAAA1).contains(&shared_file_node));
         assert!(!graph.nodes_for_epoch(0xAAA2).contains(&shared_file_node));
         assert!(!graph.epochs_of_node.contains_key(&shared_file_node));
@@ -2560,5 +2724,632 @@ mod tests {
         assert!(graph.edge(o3.edge_id).expect("pg edge").is_immutable_pool);
         assert_eq!(graph.stats().immutable_pool_edge_count, 2);
         assert_o1_stats_exact_parity(&graph);
+    }
+
+    fn assert_slot_arena_integrity(graph: &CausalGraph) {
+        // Index 0 sentinel invariants
+        assert!(graph.nodes.first().is_some_and(Option::is_none));
+        assert!(graph.edges.first().is_some_and(Option::is_none));
+        assert_eq!(graph.outgoing.len(), graph.nodes.len());
+        assert_eq!(graph.incoming.len(), graph.nodes.len());
+        assert_eq!(graph.parent_of.len(), graph.nodes.len());
+        assert!(graph.outgoing[0].is_empty());
+        assert!(graph.incoming[0].is_empty());
+        assert!(graph.parent_of[0].is_none());
+
+        // Exact free-list & live slot accounting (zero leaks, zero duplicate free slots)
+        assert_eq!(graph.live_node_count, graph.nodes().count());
+        assert_eq!(graph.live_edge_count, graph.edges().count());
+        assert_eq!(
+            graph.live_node_count + graph.free_node_slots.len() + 1,
+            graph.nodes.len(),
+            "node slot accounting diverged"
+        );
+        assert_eq!(
+            graph.live_edge_count + graph.free_edge_slots.len() + 1,
+            graph.edges.len(),
+            "edge slot accounting diverged"
+        );
+
+        let mut seen_free_nodes = FxHashSet::default();
+        for &slot_u32 in &graph.free_node_slots {
+            assert_ne!(slot_u32, 0, "sentinel slot 0 must never enter free list");
+            assert!(
+                seen_free_nodes.insert(slot_u32),
+                "duplicate slot {slot_u32} in free_node_slots"
+            );
+            let slot = slot_u32 as usize;
+            assert!(graph.nodes[slot].is_none());
+            assert!(graph.outgoing[slot].is_empty());
+            assert!(graph.incoming[slot].is_empty());
+            assert!(graph.parent_of[slot].is_none());
+        }
+
+        let mut seen_free_edges = FxHashSet::default();
+        for &slot_u32 in &graph.free_edge_slots {
+            assert_ne!(
+                slot_u32, 0,
+                "sentinel edge slot 0 must never enter free list"
+            );
+            assert!(
+                seen_free_edges.insert(slot_u32),
+                "duplicate edge slot {slot_u32} in free_edge_slots"
+            );
+            assert!(graph.edges[slot_u32 as usize].is_none());
+        }
+
+        // Adjacency, parent_of, and edge_dedup orphan-freedom checks
+        let mut total_out_refs = 0usize;
+        let mut total_in_refs = 0usize;
+        for (slot, maybe_node) in graph.nodes.iter().enumerate().skip(1) {
+            if let Some(node) = maybe_node {
+                assert_eq!(node.id.0 as usize, slot);
+                if let Some(parent) = graph.parent_of[slot] {
+                    assert_ne!(parent, node.id, "parent_of self-cycle at slot {slot}");
+                    assert!(
+                        graph.node(parent).is_some(),
+                        "dangling parent_of {parent:?} on node {:?}",
+                        node.id
+                    );
+                }
+                for &eid in &graph.outgoing[slot] {
+                    let e = graph.edge(eid).expect("orphaned outgoing EdgeId reference");
+                    assert_eq!(e.src, node.id);
+                    total_out_refs += 1;
+                }
+                for &eid in &graph.incoming[slot] {
+                    let e = graph.edge(eid).expect("orphaned incoming EdgeId reference");
+                    assert_eq!(e.dst, node.id);
+                    total_in_refs += 1;
+                }
+            } else {
+                assert!(graph.outgoing[slot].is_empty());
+                assert!(graph.incoming[slot].is_empty());
+                assert!(graph.parent_of[slot].is_none());
+            }
+        }
+        assert_eq!(total_out_refs, graph.live_edge_count);
+        assert_eq!(total_in_refs, graph.live_edge_count);
+
+        assert_eq!(graph.edge_dedup.len(), graph.live_edge_count);
+        for (e_slot, maybe_edge) in graph.edges.iter().enumerate().skip(1) {
+            if let Some(edge) = maybe_edge {
+                assert_eq!(edge.id.0 as usize, e_slot);
+                assert!(graph.node(edge.src).is_some());
+                assert!(graph.node(edge.dst).is_some());
+                let key = EdgeDedupKey::new(edge.src, edge.dst, edge.op_code, edge.lineage_epoch);
+                assert_eq!(graph.edge_dedup.get(&key), Some(&edge.id));
+            }
+        }
+
+        // Secondary index orphan-freedom checks
+        for &nid in graph.processes_by_pid.values() {
+            assert!(graph.node(nid).is_some());
+        }
+        for &nid in graph.nodes_by_kernel_key.values() {
+            assert!(graph.node(nid).is_some());
+        }
+        for &nid in graph.external_sinks_by_uri.values() {
+            assert!(graph.node(nid).is_some());
+        }
+        for set in graph.nodes_by_cgroup.values() {
+            assert!(!set.is_empty());
+            for &nid in set {
+                assert!(graph.node(nid).is_some());
+            }
+        }
+        for set in graph.nodes_by_epoch.values() {
+            assert!(!set.is_empty());
+            for &nid in set {
+                assert!(graph.node(nid).is_some());
+            }
+        }
+        for (&nid, eps) in &graph.epochs_of_node {
+            assert!(graph.node(nid).is_some());
+            assert!(!eps.is_empty());
+            for &ep in eps {
+                assert!(graph
+                    .nodes_by_epoch
+                    .get(&ep)
+                    .is_some_and(|s| s.contains(&nid)));
+            }
+        }
+
+        assert_o1_stats_exact_parity(graph);
+    }
+
+    #[test]
+    fn arena_stress_100k_edges_memory_cap_pinned_survival_freelist_reuse_and_zero_orphans() {
+        let cfg = GraphConfig {
+            max_arena_bytes: 1024 * 1024,
+            max_nodes: 1_024,
+            evict_batch_size: 64,
+            default_edge_weight: 1.0,
+        };
+        let mut graph = CausalGraph::new(cfg.clone());
+        graph.add_immutable_pool("tcp://postgres-ledger:*");
+
+        // Plant 32 ancestor-pinned causal roots + 4 immutable shared-daemon pools.
+        let mut pinned_roots = Vec::with_capacity(32);
+        for r in 0..32u32 {
+            let root = graph
+                .ingest_edge_with_meta(
+                    &CausalEdge {
+                        ts_ns: 1_000 + u64::from(r),
+                        cgroup_id: 10,
+                        pid_tgid: pt(100 + r),
+                        parent_pid_tgid: pt(50 + r),
+                        obj_id: 0,
+                        lineage_epoch: 0xBEEF_0000_0000_0000 | u64::from(r + 1),
+                        taint_c: if r % 4 == 0 { TAINT_C_PII } else { 0 },
+                        taint_i: TAINT_I_UNTRUSTED,
+                        op_code: CausalOpCode::Fork.as_u8(),
+                        flags: 0,
+                        lineage_flags: 0,
+                        _reserved: [0; 6],
+                    },
+                    &EdgeEnrichment {
+                        parent_proc_path: Some(format!("/app/root-{r}")),
+                        proc_path: Some(format!("/app/child-{r}")),
+                        ..Default::default()
+                    },
+                )
+                .expect("pinned root");
+            pinned_roots.push((root.src_node, root.dst_node));
+        }
+
+        for p in 0..4u32 {
+            graph
+                .ingest_edge_with_meta(
+                    &CausalEdge {
+                        ts_ns: 2_000 + u64::from(p),
+                        cgroup_id: 20,
+                        pid_tgid: pt(500 + p),
+                        parent_pid_tgid: pt(1),
+                        obj_id: 0,
+                        lineage_epoch: 0,
+                        taint_c: 0,
+                        taint_i: TAINT_I_SIGNED,
+                        op_code: CausalOpCode::Connect.as_u8(),
+                        flags: CausalEdgeFlags::SHARED_DAEMON.bits(),
+                        lineage_flags: 0,
+                        _reserved: [0; 6],
+                    },
+                    &EdgeEnrichment {
+                        proc_path: Some(format!("/usr/sbin/daemon-{p}")),
+                        sink_uri: Some(format!("tcp://postgres-ledger:543{p}")),
+                        is_shared_daemon: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("pool edge");
+        }
+
+        // Stream 100,000 edges with intense churn + dedup + soft-fencing + exits.
+        for i in 0..100_000u64 {
+            let (pid, obj_id, flags, op_code) = if i % 4 == 0 {
+                let p = 10_000 + (i as u32);
+                (p, 200_000 + i, 0u8, CausalOpCode::Open.as_u8())
+            } else if i % 4 == 1 {
+                let slot = (i % 64) as u32;
+                let f = if i % 101 == 0 {
+                    CausalEdgeFlags::SOFT_FENCED.bits()
+                } else {
+                    0
+                };
+                (
+                    2_000 + slot,
+                    60_000 + u64::from(slot),
+                    f,
+                    CausalOpCode::Tls.as_u8(),
+                )
+            } else if i % 4 == 2 {
+                let p = 500_000 + (i as u32);
+                (p, 700_000 + i, 0u8, CausalOpCode::Connect.as_u8())
+            } else {
+                let slot = (i % 32) as u32;
+                (
+                    3_000 + slot,
+                    80_000 + u64::from(slot),
+                    0u8,
+                    CausalOpCode::Open.as_u8(),
+                )
+            };
+
+            let edge = CausalEdge {
+                ts_ns: 10_000 + i * 10,
+                cgroup_id: 100 + (i % 48),
+                pid_tgid: pt(pid),
+                parent_pid_tgid: 0,
+                obj_id,
+                lineage_epoch: 0,
+                taint_c: 0,
+                taint_i: TAINT_I_SIGNED,
+                op_code,
+                flags,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            graph.ingest_edge(&edge).expect("100k ingest");
+
+            assert!(graph.estimated_memory_bytes() <= cfg.max_arena_bytes);
+            assert!(graph.stats().node_count <= cfg.max_nodes);
+            if i % 20_000 == 0 {
+                assert_slot_arena_integrity(&graph);
+            }
+        }
+
+        // Strict backing Vec length caps proving free-list slot reuse prevented unbounded growth!
+        assert!(
+            graph.nodes.len() <= cfg.max_nodes + 1,
+            "nodes Vec grew beyond max_nodes + 1: {} > {}",
+            graph.nodes.len(),
+            cfg.max_nodes + 1
+        );
+        let max_possible_edges = cfg.max_arena_bytes / ESTIMATED_BYTES_PER_EDGE;
+        assert!(
+            graph.edges.len() <= max_possible_edges + 1,
+            "edges Vec grew unboundedly: {} > {}",
+            graph.edges.len(),
+            max_possible_edges + 1
+        );
+
+        let stats = graph.stats();
+        assert_eq!(stats.raw_events_ingested, 100_036);
+        assert!(stats.evicted_node_count > 40_000);
+        assert_eq!(stats.immutable_pool_edge_count, 4);
+        assert_slot_arena_integrity(&graph);
+
+        for (src, dst) in pinned_roots {
+            assert!(graph.node(src).is_some());
+            assert!(graph.node(dst).is_some());
+            assert!(graph.has_path(src, dst));
+        }
+    }
+
+    #[test]
+    fn slot_reuse_clears_dangling_parent_of_when_exited_child_survives_parent_eviction() {
+        let mut graph = CausalGraph::new(GraphConfig {
+            max_arena_bytes: 8 * ESTIMATED_BYTES_PER_NODE + 8 * ESTIMATED_BYTES_PER_EDGE,
+            max_nodes: 8,
+            evict_batch_size: 1,
+            default_edge_weight: 1.0,
+        });
+
+        // Create parent P -> child C, then manually unpin both so P can be evicted after C exits.
+        let fork = graph
+            .ingest_edge(&fork_edge(10, 20, 100, 1))
+            .expect("fork 10->20");
+        let parent_id = fork.src_node;
+        let child_id = fork.dst_node;
+        assert_eq!(graph.parent_of[child_id.0 as usize], Some(parent_id));
+
+        // Child exits -> parent.active_descendants drops to 0.
+        graph.mark_process_exited(pt(20));
+        assert_eq!(graph.node(parent_id).expect("parent").active_descendants, 0);
+
+        // Give child a newer timestamp than parent and clear pinned flags to simulate benign eviction.
+        if let Some(p) = graph
+            .nodes
+            .get_mut(parent_id.0 as usize)
+            .and_then(Option::as_mut)
+        {
+            if p.pinned_ancestor {
+                p.pinned_ancestor = false;
+                graph.pinned_ancestor_count -= 1;
+            }
+            p.last_seen_ns = 100;
+        }
+        if let Some(c) = graph
+            .nodes
+            .get_mut(child_id.0 as usize)
+            .and_then(Option::as_mut)
+        {
+            if c.pinned_ancestor {
+                c.pinned_ancestor = false;
+                graph.pinned_ancestor_count -= 1;
+            }
+            c.last_seen_ns = 999_999;
+        }
+
+        // Evict parent directly and verify child's `parent_of` was scrubbed to None BEFORE slot reuse!
+        graph.remove_node_and_incident_edges(parent_id);
+        assert_eq!(graph.parent_of[child_id.0 as usize], None);
+        assert!(graph.free_node_slots.contains(&parent_id.0));
+
+        // Reuse parent's freed slot with an unrelated process X; child must NOT point to X!
+        let reused = graph
+            .ingest_edge(&open_edge(999, 888, 500, 2, 0))
+            .expect("reuse slot");
+        assert_eq!(reused.src_node, parent_id);
+        assert_eq!(graph.parent_of[child_id.0 as usize], None);
+        assert_slot_arena_integrity(&graph);
+    }
+
+    #[test]
+    fn self_loop_eviction_does_not_double_free_edge_slot() {
+        let mut graph = CausalGraph::default();
+        let sl = graph
+            .ingest_edge(&fork_edge(77, 77, 1_000, 1))
+            .expect("self loop");
+        assert_eq!(sl.src_node, sl.dst_node);
+        assert_eq!(graph.live_node_count, 1);
+        assert_eq!(graph.live_edge_count, 1);
+
+        graph.remove_node_and_incident_edges(sl.src_node);
+        assert_eq!(graph.live_node_count, 0);
+        assert_eq!(graph.live_edge_count, 0);
+        assert_eq!(graph.free_node_slots, vec![sl.src_node.0]);
+        assert_eq!(graph.free_edge_slots, vec![sl.edge_id.0]);
+        assert_slot_arena_integrity(&graph);
+
+        // Next node and edge cleanly reuse slot 1 without corruption.
+        let next = graph
+            .ingest_edge(&open_edge(88, 123, 2_000, 1, 0))
+            .expect("reuse after self loop");
+        assert_eq!(next.src_node, sl.src_node);
+        assert_eq!(next.edge_id, sl.edge_id);
+        assert_slot_arena_integrity(&graph);
+    }
+
+    #[test]
+    fn fast_path_budget_skip_matches_cold_path_near_ceiling_deterministically() {
+        // Budget allows exactly 6 nodes and 4 edges; tie-break eviction order by (last_seen_ns, id.0).
+        let cfg = GraphConfig {
+            max_arena_bytes: 6 * ESTIMATED_BYTES_PER_NODE + 4 * ESTIMATED_BYTES_PER_EDGE,
+            max_nodes: 6,
+            evict_batch_size: 2,
+            default_edge_weight: 1.0,
+        };
+        let mut graph = CausalGraph::new(cfg.clone());
+
+        // Insert 3 pairs with identical timestamp ts=1_000 -> fills all 6 node slots (IDs 1..=6).
+        let o1 = graph
+            .ingest_edge(&open_edge(1, 101, 1_000, 1, 0))
+            .expect("p1");
+        let o2 = graph
+            .ingest_edge(&open_edge(2, 102, 1_000, 1, 0))
+            .expect("p2");
+        let o3 = graph
+            .ingest_edge(&open_edge(3, 103, 1_000, 1, 0))
+            .expect("p3");
+        assert_eq!(graph.stats().node_count, 6);
+        assert_eq!(graph.stats().evicted_node_count, 0);
+
+        // Dedup hit on existing edge at full ceiling MUST succeed with 0 evictions!
+        let hit = graph
+            .ingest_edge(&open_edge(2, 102, 1_000, 1, 0))
+            .expect("dedup hit at ceiling");
+        assert_eq!(hit.evicted_nodes, 0);
+        assert_eq!(hit.edge_id, o2.edge_id);
+
+        // Adding a 4th pair crosses ceiling -> deterministic (last_seen_ns, id.0) evicts smallest IDs (o1.src=1, o1.dst=2)!
+        let o4 = graph
+            .ingest_edge(&open_edge(4, 104, 2_000, 1, 0))
+            .expect("p4");
+        assert_eq!(o4.evicted_nodes, 2);
+        assert!(
+            graph.process_node(pt(1)).is_none(),
+            "oldest ID 1 evicted first"
+        );
+        assert!(graph.process_node(pt(2)).is_some(), "newer ID preserved");
+        assert!(graph.process_node(pt(3)).is_some(), "newer ID preserved");
+        assert!(graph.process_node(pt(4)).is_some(), "new node admitted");
+        assert_eq!(o1.src_node.0, 1);
+        assert_eq!(o3.src_node.0, 5);
+        assert!(graph.nodes.len() <= cfg.max_nodes + 1);
+        assert_slot_arena_integrity(&graph);
+    }
+
+    #[test]
+    fn protected_sink_detection_on_late_uri_enrichment_vs_steady_state_skip() {
+        let mut graph = CausalGraph::default();
+        let sock_edge = CausalEdge {
+            ts_ns: 1_000,
+            cgroup_id: 1,
+            pid_tgid: pt(50),
+            parent_pid_tgid: pt(1),
+            obj_id: 0xDEAD,
+            lineage_epoch: 0,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            op_code: CausalOpCode::Connect.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        };
+
+        // First seen WITHOUT sink_uri -> default label "sock:dead", not protected yet.
+        let o1 = graph.ingest_edge(&sock_edge).expect("initial sock");
+        assert!(!graph.node(o1.dst_node).expect("dst").is_protected_sink);
+
+        // Second hit on SAME socket WITH late IMDS URI enrichment (dst.label != uri) -> MUST detect!
+        let o2 = graph
+            .ingest_edge_with_meta(
+                &sock_edge,
+                &EdgeEnrichment {
+                    sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("late imds");
+        assert_eq!(o1.dst_node, o2.dst_node);
+        assert!(graph.node(o2.dst_node).expect("dst").is_protected_sink);
+
+        // Steady-state hit where dst.label == uri (both protected and benign) remains exact.
+        let benign_edge = CausalEdge {
+            obj_id: 0xBEEF,
+            ..sock_edge
+        };
+        let b1 = graph
+            .ingest_edge_with_meta(
+                &benign_edge,
+                &EdgeEnrichment {
+                    sink_uri: Some("tls://payments.internal:443".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("benign 1");
+        assert!(!graph.node(b1.dst_node).expect("b1").is_protected_sink);
+        let b2 = graph
+            .ingest_edge_with_meta(
+                &benign_edge,
+                &EdgeEnrichment {
+                    sink_uri: Some("tls://payments.internal:443".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("benign 2");
+        assert_eq!(b1.dst_node, b2.dst_node);
+        assert!(!graph.node(b2.dst_node).expect("b2").is_protected_sink);
+        assert_slot_arena_integrity(&graph);
+    }
+
+    #[test]
+    fn epoch_index_fast_skip_preserves_multi_epoch_membership_and_immutable_pool_isolation() {
+        let mut graph = CausalGraph::default();
+        graph.add_immutable_pool("tcp://postgres-ledger:*");
+
+        let e1 = open_edge(70, 700, 1_000, 1, 0x1111_0000_0000_0001);
+        let o1 = graph.ingest_edge(&e1).expect("epoch 1 first");
+        // Repeat same epoch -> exercises fast-skip when src_prev_epoch == effective_epoch!
+        let o1_dup = graph
+            .ingest_edge(&open_edge(70, 700, 2_000, 1, 0x1111_0000_0000_0001))
+            .expect("epoch 1 repeat");
+        assert_eq!(o1.edge_id, o1_dup.edge_id);
+
+        // Secondary epoch on same src & dst -> MUST still be indexed in both epochs!
+        let o2 = graph
+            .ingest_edge(&open_edge(70, 700, 3_000, 1, 0x2222_0000_0000_0002))
+            .expect("epoch 2");
+        assert_eq!(o1.src_node, o2.src_node);
+        assert_eq!(o1.dst_node, o2.dst_node);
+
+        assert_eq!(
+            graph.nodes_for_epoch(0x1111_0000_0000_0001),
+            vec![o1.src_node, o1.dst_node]
+        );
+        assert_eq!(
+            graph.nodes_for_epoch(0x2222_0000_0000_0002),
+            vec![o1.src_node, o1.dst_node]
+        );
+
+        // Edge carrying an epoch to an immutable pool MUST index src but NOT pool dst!
+        let pool_out = graph
+            .ingest_edge_with_meta(
+                &CausalEdge {
+                    ts_ns: 4_000,
+                    cgroup_id: 1,
+                    pid_tgid: pt(70),
+                    parent_pid_tgid: pt(1),
+                    obj_id: 0,
+                    lineage_epoch: 0x3333_0000_0000_0003,
+                    taint_c: 0,
+                    taint_i: TAINT_I_SIGNED,
+                    op_code: CausalOpCode::Connect.as_u8(),
+                    flags: 0,
+                    lineage_flags: 0,
+                    _reserved: [0; 6],
+                },
+                &EdgeEnrichment {
+                    sink_uri: Some("tcp://postgres-ledger:5432".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("pool epoch edge");
+        assert_eq!(
+            graph.nodes_for_epoch(0x3333_0000_0000_0003),
+            vec![o1.src_node]
+        );
+        assert_eq!(
+            graph.node(pool_out.dst_node).expect("pool").lineage_epoch,
+            0
+        );
+        assert_slot_arena_integrity(&graph);
+    }
+
+    #[test]
+    fn slot_zero_sentinel_and_oob_id_queries_are_safe_noops() {
+        let mut graph = CausalGraph::default();
+        for bad_node in [NodeId(0), NodeId(1), NodeId(u32::MAX)] {
+            assert!(graph.node(bad_node).is_none());
+            assert_eq!(graph.outgoing_edges_iter(bad_node).count(), 0);
+            assert_eq!(graph.incoming_edges_iter(bad_node).count(), 0);
+            assert!(graph.ancestors_of(bad_node).is_empty());
+            assert!(graph.descendants_of(bad_node).is_empty());
+            assert!(!graph.has_path(bad_node, bad_node));
+            assert!(matches!(
+                graph.mark_protected_sink(bad_node),
+                Err(GraphError::UnknownNode(_))
+            ));
+            assert!(matches!(
+                graph.pin_node(bad_node),
+                Err(GraphError::UnknownNode(_))
+            ));
+        }
+        for bad_edge in [EdgeId(0), EdgeId(1), EdgeId(u32::MAX)] {
+            assert!(graph.edge(bad_edge).is_none());
+        }
+        assert_slot_arena_integrity(&graph);
+    }
+
+    #[test]
+    fn extract_subgraph_dense_slot_arena_matches_full_edge_filter_on_disconnected_and_cyclic_graphs(
+    ) {
+        let mut graph = CausalGraph::default();
+        // Component 1: cycle + self-loop + pinned lineage
+        let c1 = graph
+            .ingest_edge(&CausalEdge {
+                ts_ns: 1_000_000,
+                cgroup_id: 1,
+                pid_tgid: pt(11),
+                parent_pid_tgid: pt(10),
+                obj_id: 0,
+                lineage_epoch: 0xAA01,
+                taint_c: TAINT_C_PII,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: CausalOpCode::Fork.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            })
+            .expect("10->11");
+        let _c2 = graph
+            .ingest_edge(&fork_edge(11, 10, 2_000_000, 1))
+            .expect("11->10");
+        let _c3 = graph
+            .ingest_edge(&fork_edge(11, 11, 3_000_000, 1))
+            .expect("11->11");
+        // Duplicate an edge to verify raw_events_ingested accounting
+        let _c1_dup = graph
+            .ingest_edge(&CausalEdge {
+                ts_ns: 4_000_000,
+                cgroup_id: 1,
+                pid_tgid: pt(11),
+                parent_pid_tgid: pt(10),
+                obj_id: 0,
+                lineage_epoch: 0xAA01,
+                taint_c: TAINT_C_PII,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: CausalOpCode::Fork.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            })
+            .expect("dup 10->11");
+
+        // Component 2: disconnected benign open (later evicted so slot reuse is active)
+        let _other = graph
+            .ingest_edge(&open_edge(900, 900, 5_000_000, 2, 0))
+            .expect("other");
+
+        let sg = graph.extract_subgraph(&[c1.src_node], "spiffe://node");
+        assert_eq!(sg.nodes.len(), 2);
+        assert_eq!(sg.edges.len(), 3);
+        assert_eq!(sg.raw_events_ingested, 4);
+        assert_eq!(sg.compressed_edges_emitted, 3);
+        assert_eq!(sg.root_pids, vec![10, 11]);
+        assert_eq!(sg.lineage_epochs, vec!["000000000000aa01".to_owned()]);
+        assert_slot_arena_integrity(&graph);
     }
 }

@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
@@ -24,13 +24,13 @@ categories = ["command-line-utilities", "network-programming", "os::linux-apis"]
 
 [workspace.dependencies]
 # Internal workspace crates
-bulkhead-protocol = { path = "crates/bulkhead-protocol", version = "0.2.0" }
-bulkhead-graph = { path = "crates/bulkhead-graph", version = "0.2.0" }
-bulkhead-mincut = { path = "crates/bulkhead-mincut", version = "0.2.0" }
-bulkhead-sniffer = { path = "crates/bulkhead-sniffer", version = "0.2.0" }
-bulkhead-forensics = { path = "crates/bulkhead-forensics", version = "0.2.0" }
-bulkhead-kev = { path = "crates/bulkhead-kev", version = "0.2.0" }
-bulkhead-daemon = { path = "crates/bulkhead-daemon", version = "0.2.0" }
+bulkhead-protocol = { path = "crates/bulkhead-protocol", version = "0.3.0" }
+bulkhead-graph = { path = "crates/bulkhead-graph", version = "0.3.0" }
+bulkhead-mincut = { path = "crates/bulkhead-mincut", version = "0.3.0" }
+bulkhead-sniffer = { path = "crates/bulkhead-sniffer", version = "0.3.0" }
+bulkhead-forensics = { path = "crates/bulkhead-forensics", version = "0.3.0" }
+bulkhead-kev = { path = "crates/bulkhead-kev", version = "0.3.0" }
+bulkhead-daemon = { path = "crates/bulkhead-daemon", version = "0.3.0" }
 
 # Core serialization & RFC 8785 JCS
 serde = { version = "1.0", features = ["derive"] }

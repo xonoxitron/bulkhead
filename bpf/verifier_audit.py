@@ -5,8 +5,8 @@ BULKHEAD — Automated eBPF CO-RE Static Verifier & 64-Byte Wire ABI Auditor
 
 Audits all files under `bpf/` (`include/*.h` and `*.bpf.c`) for strict
 Linux 5.7+ BPF verifier invariants and exact BULKHEAD wire-protocol compliance:
-  1. Exact 64-byte `struct causal_edge` layout, alignment, zero implicit padding,
-     and `_Static_assert` coverage for `sizeof`, `_Alignof`, and every field offset.
+  1. Exact 64-byte `struct causal_edge` & 32-byte `struct bulkhead_rb_stats`
+     layouts, alignment, zero implicit padding, and `_Static_assert` coverage.
   2. Zero unbounded loops (rejects `while`, non-zero `do..while`, backward `goto`,
      and any `for` loop without a constant upper bound <= 64).
   3. Zero forbidden/unsafe helpers (`bpf_probe_write_user`, `bpf_override_return`,
@@ -14,12 +14,14 @@ Linux 5.7+ BPF verifier invariants and exact BULKHEAD wire-protocol compliance:
   4. Valid Linux kernel GPL-compatible `SEC("license")` in every `.bpf.c`.
   5. Valid libbpf CO-RE `SEC(...)` annotations and complete expected hook coverage.
   6. Strict `bpf_ringbuf_reserve` -> NULL check -> `bpf_ringbuf_submit`/`discard`
-     pairing with zero leaked reservation paths.
-  7. 512-byte BPF stack safety, 70% ringbuf watermark, and atomic `.bee` watchdog
-     `<10ms` disable gate.
-  8. Host C (`gcc`/`cc`) live ABI & SipHash-2-4 golden vector test (LineageTaint/v1).
-  9. Live `clang -target bpf` CO-RE build, ELF/BTF, <4096 instruction cap & <=512B
-     stack frame check (runs automatically whenever clang + libbpf headers exist).
+     pairing with zero leaked reservation paths & `_reserved[0..5]` zeroing.
+  7. 512-byte BPF stack safety, 70% ringbuf watermark, per-CPU RingBuf telemetry,
+     IPv6 dual-stack IMDS defense, and atomic `.bee` watchdog `<10ms` disable gate.
+  8. Host C (`gcc`/`cc`) live ABI, SipHash-2-4, SWAR header & IPv6 IMDS/fold32
+     golden vector test harness.
+  9. Alignment-UB static audit (zero raw unaligned multi-byte pointer casts).
+ 10. Live `clang -target bpf` CO-RE build, `.BTF.ext` relocation presence under
+     BOTH `no-vmlinux` and `vmlinux.h` modes, and tightened v0.3.0 stack/insn caps.
 """
 
 from __future__ import annotations
@@ -58,6 +60,14 @@ EXPECTED_CAUSAL_EDGE_FIELDS: List[Tuple[str, int, int, int]] = [
     ("flags", 55, 1, 1),
     ("lineage_flags", 56, 2, 2),
     ("_reserved", 58, 6, 1),
+]
+
+# Exact canonical BULKHEAD v0.3.0 32-byte per-CPU `struct bulkhead_rb_stats` layout:
+EXPECTED_RB_STATS_FIELDS: List[Tuple[str, int, int, int]] = [
+    ("events_emitted", 0, 8, 8),
+    ("ringbuf_drops", 8, 8, 8),
+    ("backpressure_throttled", 16, 8, 8),
+    ("backpressure_paced", 24, 8, 8),
 ]
 
 C_TYPE_LAYOUT: Dict[str, Tuple[int, int]] = {
@@ -120,8 +130,9 @@ VALID_SEC_PATTERNS = [
 MAX_ALLOWED_LOOP_BOUND = 64
 MAX_ALLOWED_BPF_INSNS = 4096
 MAX_ALLOWED_BPF_STACK = 512
-TIGHTENED_V02_BPF_INSNS = 1500
-TIGHTENED_V02_BPF_STACK = 160
+TIGHTENED_V03_BPF_INSNS = 1350
+TIGHTENED_V03_BPF_STACK = 128
+TIGHTENED_V03_TOTAL_INSNS = 2850
 
 
 class AuditReport:
@@ -220,7 +231,7 @@ def parse_define_constants(sources: Dict[Path, str]) -> Dict[str, int]:
 
 
 def check_causal_edge_abi(report: AuditReport, common_src: str) -> None:
-    print("\n[1/9] Auditing 64-byte `struct causal_edge` ABI & `_Static_assert`s...")
+    print("\n[1/10] Auditing 64-byte `struct causal_edge` & 32-byte `struct bulkhead_rb_stats` ABI...")
     clean = strip_c_comments_and_strings(common_src, keep_strings=True)
 
     m = re.search(
@@ -307,6 +318,7 @@ def check_causal_edge_abi(report: AuditReport, common_src: str) -> None:
         "bee_shield_param",
         "bee_watchdog_ctrl",
         "siphash_key_cfg",
+        "bulkhead_rb_stats",
     ]
     for sname in required_structs:
         if not re.search(rf"struct\s+{sname}\s*\{{", clean):
@@ -315,13 +327,58 @@ def check_causal_edge_abi(report: AuditReport, common_src: str) -> None:
             report.err(f"Missing _Static_assert(sizeof(struct {sname})) in bulkhead_common.h")
     report.ok(f"All {len(required_structs)} companion kernel structs and size assertions present")
 
+    # v0.3.0: Verify exact 32-byte 8-byte-aligned `struct bulkhead_rb_stats` layout & _Static_asserts
+    rb_m = re.search(
+        r"struct\s+bulkhead_rb_stats\s*\{([^}]+)\}\s*__attribute__\s*\(\(\s*aligned\s*\(\s*8\s*\)\s*\)\)\s*;",
+        clean,
+        re.S,
+    )
+    if not rb_m:
+        report.err("Missing `struct bulkhead_rb_stats { ... } __attribute__((aligned(8)));` in bulkhead_common.h")
+        return
+
+    rb_fields: List[Tuple[str, int, int, int]] = []
+    rb_off = 0
+    rb_pad = 0
+    for stmt in rb_m.group(1).split(";"):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        fm = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)", stmt)
+        if not fm or fm.group(1) not in C_TYPE_LAYOUT:
+            report.err(f"Unparseable field in struct bulkhead_rb_stats: `{stmt}`")
+            return
+        esz, ealign = C_TYPE_LAYOUT[fm.group(1)]
+        pad = (ealign - (rb_off % ealign)) % ealign
+        rb_pad += pad
+        rb_off += pad
+        rb_fields.append((fm.group(2), rb_off, esz, ealign))
+        rb_off += esz
+
+    rb_assert_ok = (
+        rb_off == 32
+        and rb_pad == 0
+        and rb_fields == EXPECTED_RB_STATS_FIELDS
+        and bool(re.search(r"_Static_assert\s*\(\s*sizeof\s*\(\s*struct bulkhead_rb_stats\s*\)\s*==\s*32\b", no_ws))
+        and bool(re.search(r"_Static_assert\s*\(\s*_Alignof\s*\(\s*struct bulkhead_rb_stats\s*\)\s*==\s*8\b", no_ws))
+    )
+    if not rb_assert_ok:
+        report.err(
+            f"struct bulkhead_rb_stats ABI mismatch (size={rb_off}, pad={rb_pad}, fields={rb_fields})"
+        )
+    else:
+        report.ok(
+            "struct bulkhead_rb_stats layout & _Static_asserts verified "
+            "(32B, align=8, 0B padding, 4x __u64 counters)"
+        )
+
 
 def check_bounded_loops(
     report: AuditReport,
     sources: Dict[Path, str],
     macros: Dict[str, int],
 ) -> None:
-    print("\n[2/9] Auditing loop bounds (zero unbounded loops, all bounds <= 64)...")
+    print("\n[2/10] Auditing loop bounds (zero unbounded loops, all bounds <= 64)...")
     total_loops = 0
 
     for path, src in sorted(sources.items()):
@@ -393,7 +450,7 @@ def check_bounded_loops(
 
 
 def check_forbidden_helpers(report: AuditReport, sources: Dict[Path, str]) -> None:
-    print("\n[3/9] Auditing forbidden/unsafe helpers (`bpf_probe_write_user`, etc.)...")
+    print("\n[3/10] Auditing forbidden/unsafe helpers (`bpf_probe_write_user`, etc.)...")
     hits = []
     for path, src in sorted(sources.items()):
         clean = strip_c_comments_and_strings(src, keep_strings=False)
@@ -408,7 +465,7 @@ def check_forbidden_helpers(report: AuditReport, sources: Dict[Path, str]) -> No
 
 
 def check_licenses_and_sections(report: AuditReport, bpf_sources: Dict[Path, str]) -> None:
-    print("\n[4/9] Auditing GPL-compatible `SEC(\"license\")` & valid `SEC(...)` annotations...")
+    print("\n[4/10] Auditing GPL-compatible `SEC(\"license\")` & valid `SEC(...)` annotations...")
 
     all_secs: Dict[str, List[str]] = {}
     for path, src in sorted(bpf_sources.items()):
@@ -460,7 +517,7 @@ def check_licenses_and_sections(report: AuditReport, bpf_sources: Dict[Path, str
 
 
 def check_ringbuf_pairing(report: AuditReport, sources: Dict[Path, str]) -> None:
-    print("\n[5/9] Auditing `bpf_ringbuf_reserve` / `bpf_ringbuf_submit` pairing, NULL checks & `_reserved` zeroing...")
+    print("\n[5/10] Auditing `bpf_ringbuf_reserve` / `bpf_ringbuf_submit` pairing, NULL checks & `_reserved` zeroing...")
     reserve_count = 0
     causal_edge_emitters: List[str] = []
     unzeroed_emitters: List[str] = []
@@ -485,9 +542,11 @@ def check_ringbuf_pairing(report: AuditReport, sources: Dict[Path, str]) -> None
                 pos += 1
             tail = clean[m.start() : pos]
 
-            # 1. Must NULL-check reserved pointer immediately
+            # 1. Must NULL-check reserved pointer immediately (single-statement or braced block)
             null_check = re.search(
-                rf"if\s*\(\s*!\s*{re.escape(var)}\s*\)\s*return\b", tail
+                rf"if\s*\(\s*!\s*{re.escape(var)}\s*\)\s*(?:\{{[^{{}}]*\breturn\b[^;]*;\s*\}}|return\b[^;]*;)",
+                tail,
+                re.S,
             )
             if not null_check:
                 report.err(f"{path.name}:{line_no}: `bpf_ringbuf_reserve` result `{var}` missing immediate NULL check")
@@ -502,8 +561,7 @@ def check_ringbuf_pairing(report: AuditReport, sources: Dict[Path, str]) -> None
                 continue
 
             # 3. Ensure NO early return leaks the reserved record between NULL-check return and submit/discard
-            after_null_ret = tail.find(";", null_check.end())
-            between = tail[after_null_ret + 1 : commit.start()] if after_null_ret != -1 else ""
+            between = tail[null_check.end() : commit.start()]
             if re.search(r"\breturn\b", between):
                 report.err(f"{path.name}:{line_no}: early `return` between `bpf_ringbuf_reserve({var})` and `submit/discard`")
                 continue
@@ -557,7 +615,7 @@ def check_stack_and_security_invariants(
     sources: Dict[Path, str],
     macros: Dict[str, int],
 ) -> None:
-    print("\n[6/9] Auditing stack limits, 70% ringbuf backpressure, SipHash-2-4 & `.bee` watchdog...")
+    print("\n[6/10] Auditing stack limits, 70% backpressure, per-CPU RingBuf stats, IPv6 IMDS & `.bee` watchdog...")
 
     # Check no large local stack array (>=256B) declared inside function bodies
     # (struct definitions allocated in BPF_MAP_TYPE_PERCPU_ARRAY are excluded).
@@ -618,9 +676,52 @@ def check_stack_and_security_invariants(
             report.err(f"bpfence_fsm.bpf.c missing required symbol `{sym}`")
     report.ok("bpfence_fsm.bpf.c wires static `.bee` hash predicates, RT-1 immutable pools, and atomic `<10ms` watchdog disable")
 
+    # v0.3.0: Verify per-CPU RingBuf telemetry map & counter increments
+    common_src = sources[COMMON_H]
+    rb_map_ok = bool(
+        re.search(
+            r"BPF_MAP_TYPE_PERCPU_ARRAY[\s\S]{0,240}struct\s+bulkhead_rb_stats[\s\S]{0,120}\}\s*bulkhead_ringbuf_stats\s+SEC\s*\(\s*\"\.maps\"\s*\)",
+            common_src,
+        )
+    )
+    rb_wire_missing = []
+    if not rb_map_ok:
+        rb_wire_missing.append("bulkhead_ringbuf_stats PERCPU_ARRAY map")
+    for tok in ("ringbuf_drops", "events_emitted"):
+        if tok not in common_src:
+            rb_wire_missing.append(f"bulkhead_common.h:{tok}")
+    for tok in ("backpressure_throttled", "backpressure_paced"):
+        if tok not in act_src:
+            rb_wire_missing.append(f"actplane_lsm.bpf.c:{tok}")
+    if rb_wire_missing:
+        report.err(f"Per-CPU RingBuf stats wiring incomplete: {', '.join(rb_wire_missing)}")
+    else:
+        report.ok(
+            "Per-CPU `bulkhead_ringbuf_stats` (BPF_MAP_TYPE_PERCPU_ARRAY) wired for "
+            "events_emitted/ringbuf_drops and actplane backpressure throttled/paced counters"
+        )
+
+    # v0.3.0: Verify IPv6 dual-stack correlation & IMDS defense wiring across actplane + bpfence
+    ipv6_missing = []
+    for sym in ("bulkhead_ipv6_fold32", "bulkhead_ipv6_is_mapped_v4", "bulkhead_ipv6_is_ec2_imds"):
+        if sym not in common_src:
+            ipv6_missing.append(f"bulkhead_common.h:{sym}")
+        if sym not in act_src:
+            ipv6_missing.append(f"actplane_lsm.bpf.c:{sym}")
+        if sym not in fsm_src:
+            ipv6_missing.append(f"bpfence_fsm.bpf.c:{sym}")
+    if ipv6_missing:
+        report.err(f"IPv6 dual-stack IMDS wiring incomplete: {', '.join(ipv6_missing)}")
+    else:
+        report.ok(
+            "IPv6 dual-stack correlation & IMDS defense (`bulkhead_ipv6_fold32`, "
+            "`bulkhead_ipv6_is_mapped_v4`, `bulkhead_ipv6_is_ec2_imds`) wired in "
+            "actplane_lsm.bpf.c and bpfence_fsm.bpf.c"
+        )
+
 
 def check_makefile_alignment(report: AuditReport) -> None:
-    print("\n[7/9] Auditing `bpf/Makefile` alignment with CI & Docker...")
+    print("\n[7/10] Auditing `bpf/Makefile` alignment with CI & Docker...")
     mk = BPF_DIR / "Makefile"
     if not mk.is_file():
         report.err("bpf/Makefile not found")
@@ -633,7 +734,7 @@ def check_makefile_alignment(report: AuditReport) -> None:
 
 
 def check_host_c_abi_and_siphash(report: AuditReport) -> None:
-    print("\n[8/9] Running host C (`gcc`/`cc`) ABI, SipHash-2-4 golden vector & SWAR header test...")
+    print("\n[8/10] Running host C (`gcc`/`cc`) ABI, SipHash-2-4, SWAR & IPv6 IMDS/fold32 golden vector tests...")
     cc = shutil.which("gcc") or shutil.which("cc")
     if not cc:
         report.skip("No host C compiler (`gcc`/`cc`) found; skipping live SipHash-2-4 golden vector run")
@@ -732,6 +833,62 @@ int main(void) {
             assert(swar_match_hdr(scratch, off) == 0);
         }
     }
+
+    /* v0.3.0: Per-CPU bulkhead_rb_stats ABI runtime check */
+    assert(sizeof(struct bulkhead_rb_stats) == 32);
+    assert(_Alignof(struct bulkhead_rb_stats) == 8);
+    assert(offsetof(struct bulkhead_rb_stats, events_emitted) == 0);
+    assert(offsetof(struct bulkhead_rb_stats, ringbuf_drops) == 8);
+    assert(offsetof(struct bulkhead_rb_stats, backpressure_throttled) == 16);
+    assert(offsetof(struct bulkhead_rb_stats, backpressure_paced) == 24);
+
+    /* v0.3.0: IPv4-mapped IPv6 `::ffff:169.254.169.254` & non-mapped negative vectors */
+    __u32 imds_v4_be = bpf_htonl(BULKHEAD_IMDS_IPV4_HOST);
+    __u32 ffff_w2 = bpf_htonl(0x0000FFFFU);
+    assert(bulkhead_ipv6_is_mapped_v4(0U, 0U, ffff_w2) == 1);
+    assert(imds_v4_be == bpf_htonl(0xA9FEA9FEU));
+    assert(bulkhead_ipv6_is_mapped_v4(0U, 0U, bpf_htonl(0x0000FFFEU)) == 0);
+    assert(bulkhead_ipv6_is_mapped_v4(bpf_htonl(1U), 0U, ffff_w2) == 0);
+    assert(bulkhead_ipv6_is_mapped_v4(0U, bpf_htonl(1U), ffff_w2) == 0);
+    assert(bulkhead_ipv6_is_mapped_v4(bpf_htonl(0xFD000EC2U), 0U, 0U) == 0);
+
+    /* v0.3.0: Native AWS EC2 IPv6 IMDS `fd00:ec2::254` & negative vectors */
+    assert(bulkhead_ipv6_is_ec2_imds(bpf_htonl(0xFD000EC2U), 0U, 0U, bpf_htonl(0x00000254U)) == 1);
+    assert(bulkhead_ipv6_is_ec2_imds(bpf_htonl(0xFD000EC2U), 0U, 0U, bpf_htonl(0x00000255U)) == 0);
+    assert(bulkhead_ipv6_is_ec2_imds(bpf_htonl(0xFD000EC2U), 0U, 0U, bpf_htonl(0x00000253U)) == 0);
+    assert(bulkhead_ipv6_is_ec2_imds(bpf_htonl(0xFD000EC2U), bpf_htonl(1U), 0U, bpf_htonl(0x00000254U)) == 0);
+    assert(bulkhead_ipv6_is_ec2_imds(bpf_htonl(0xFD000EC2U), 0U, bpf_htonl(1U), bpf_htonl(0x00000254U)) == 0);
+    assert(bulkhead_ipv6_is_ec2_imds(bpf_htonl(0xFD000EC3U), 0U, 0U, bpf_htonl(0x00000254U)) == 0);
+    assert(bulkhead_ipv6_is_ec2_imds(0U, 0U, ffff_w2, imds_v4_be) == 0);
+
+    /* v0.3.0: bulkhead_ipv6_fold32 determinism & pairwise non-collision across 12 vectors */
+    const __u32 v6_vecs[12][4] = {
+        { 0U, 0U, 0U, 0U },
+        { 0U, 0U, 0U, bpf_htonl(1U) },
+        { 0U, 0U, 0U, bpf_htonl(2U) },
+        { bpf_htonl(0xFE800000U), 0U, 0U, bpf_htonl(1U) },
+        { bpf_htonl(0xFE800000U), 0U, 0U, bpf_htonl(2U) },
+        { bpf_htonl(0x20010DB8U), 0U, 0U, bpf_htonl(1U) },
+        { bpf_htonl(0x20010DB8U), 0U, 0U, bpf_htonl(2U) },
+        { bpf_htonl(0xFD000EC2U), 0U, 0U, bpf_htonl(0x00000254U) },
+        { bpf_htonl(0xFD000EC2U), 0U, 0U, bpf_htonl(0x00000255U) },
+        { bpf_htonl(1U), 0U, 0U, bpf_htonl(2U) },
+        { bpf_htonl(2U), 0U, 0U, bpf_htonl(1U) },
+        { bpf_htonl(0x12345678U), bpf_htonl(0x12345678U), 0U, 0U }
+    };
+    __u32 folds[12];
+    for (size_t i = 0; i < 12; i++) {
+        folds[i] = bulkhead_ipv6_fold32(v6_vecs[i][0], v6_vecs[i][1],
+                                        v6_vecs[i][2], v6_vecs[i][3]);
+        /* Determinism */
+        assert(folds[i] == bulkhead_ipv6_fold32(v6_vecs[i][0], v6_vecs[i][1],
+                                                v6_vecs[i][2], v6_vecs[i][3]));
+    }
+    for (size_t i = 0; i < 12; i++) {
+        for (size_t j = i + 1; j < 12; j++) {
+            assert(folds[i] != folds[j]);
+        }
+    }
     return 0;
 }
 '''
@@ -750,11 +907,40 @@ int main(void) {
             return
         r_res = subprocess.run([str(bin_p)], capture_output=True, text=True)
         if r_res.returncode != 0:
-            report.err(f"Host C ABI/SipHash/SWAR assertion failed:\n{r_res.stderr}")
+            report.err(f"Host C ABI/SipHash/SWAR/IPv6 assertion failed:\n{r_res.stderr}")
             return
         report.ok(
             "Host C `_Static_assert`s + SipHash-2-4 golden vectors "
             "(0xa129ca6149be45e5 & LineageTaint/v1 0xb74b) + SWAR header anti-alias tests passed 100%"
+        )
+        report.ok(
+            "Host C IPv6 golden vectors passed 100% "
+            "(::ffff:169.254.169.254 mapped-v4, fd00:ec2::254 EC2 IMDS, 12-vector fold32 non-collision)"
+        )
+
+
+def check_alignment_ub_audit(report: AuditReport, bpf_sources: Dict[Path, str]) -> None:
+    print("\n[9/10] Auditing Alignment-UB safety (zero unaligned raw pointer casts in `bpf/*.bpf.c`)...")
+    cast_pat = re.compile(
+        r"\*\s*\(\s*(?:const\s+)?(?:volatile\s+)?"
+        r"(?:__u16|__u32|__u64|__s16|__s32|__s64|__be16|__be32|__be64|"
+        r"u16|u32|u64|uint16_t|uint32_t|uint64_t|int16_t|int32_t|int64_t|"
+        r"unsigned\s+short|unsigned\s+int|unsigned\s+long(?:\s+long)?)\s*\*"
+    )
+    hits: List[str] = []
+    for path, src in sorted(bpf_sources.items()):
+        clean = strip_c_comments_and_strings(src, keep_strings=False)
+        for m in cast_pat.finditer(clean):
+            line_no = clean[: m.start()].count("\n") + 1
+            hits.append(f"{path.name}:{line_no}: `{m.group(0).strip()}`")
+    if hits:
+        report.err(
+            "Unaligned raw integer pointer cast(s) detected (use `__builtin_memcpy` or `BPF_CORE_READ`): "
+            + ", ".join(hits)
+        )
+    else:
+        report.ok(
+            "Zero unaligned raw pointer casts (`*(const __u16/32/64 *)`) across all `bpf/*.bpf.c` programs"
         )
 
 
@@ -787,7 +973,7 @@ def parse_bpf_function_stacks(disassembly: str) -> Dict[str, int]:
 
 
 def check_clang_bpf_compile(report: AuditReport) -> None:
-    print("\n[9/9] Running live `clang -target bpf` CO-RE ELF/BTF/<4096-insn & v0.2.0 tightened cap audit...")
+    print("\n[10/10] Running live `clang -target bpf` CO-RE ELF/`.BTF.ext`/v0.3.0 tightened cap audit...")
     clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("clang-16")
     readelf = shutil.which("llvm-readelf") or shutil.which("llvm-readelf-18") or shutil.which("llvm-readelf-16")
     objdump = shutil.which("llvm-objdump") or shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump-16")
@@ -808,6 +994,7 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
 
     obj_insn_records: List[Tuple[str, str, int]] = []
     fn_stack_records: List[Tuple[str, str, str, int]] = []
+    mode_totals: Dict[str, int] = {}
 
     with tempfile.TemporaryDirectory(prefix="bulkhead_bpf_audit_") as tmpdir:
         tmp = Path(tmpdir)
@@ -824,6 +1011,10 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
                 modes.append(("vmlinux.h (CI)", vmlinux_dir))
 
         for mode_name, extra_inc in modes:
+            btf_ext_missing: List[str] = []
+            btf_ext_sizes: List[str] = []
+            mode_total = 0
+
             for fname in EXPECTED_BPF_FILES:
                 src = BPF_DIR / fname
                 obj = tmp / f"{src.stem}.{mode_name.split()[0]}.o"
@@ -851,10 +1042,20 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
                     if not re.search(r"Linux BPF|EM_BPF", hdr):
                         report.err(f"[{mode_name}] {fname}: ELF machine is not BPF")
                         continue
-                    for req_sec in (".BTF", ".maps", "license"):
-                        if req_sec not in secs:
-                            report.err(f"[{mode_name}] {fname}: missing ELF section `{req_sec}`")
-                            continue
+                    missing_req = [req_sec for req_sec in (".BTF", ".maps", "license") if req_sec not in secs]
+                    if missing_req:
+                        report.err(f"[{mode_name}] {fname}: missing ELF section(s) {missing_req}")
+                        continue
+
+                    btf_ext_m = re.search(
+                        r"^\s*\[\s*\d+\]\s+\.BTF\.ext\s+PROGBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b",
+                        secs,
+                        re.M,
+                    )
+                    if not btf_ext_m or int(btf_ext_m.group(1), 16) == 0:
+                        btf_ext_missing.append(fname)
+                    else:
+                        btf_ext_sizes.append(f"{fname}=0x{btf_ext_m.group(1)}")
 
                 insn_info = ""
                 if objdump:
@@ -863,6 +1064,7 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
                     fn_stacks = parse_bpf_function_stacks(dis)
                     max_stack = max(fn_stacks.values()) if fn_stacks else 0
                     obj_insn_records.append((mode_name, fname, insns))
+                    mode_total += insns
                     for fn_name, fstack in fn_stacks.items():
                         fn_stack_records.append((mode_name, fname, fn_name, fstack))
                     if insns > MAX_ALLOWED_BPF_INSNS:
@@ -875,43 +1077,76 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
 
                 report.ok(f"[{mode_name}] {fname} compiled cleanly with -Wall -Werror{insn_info}")
 
-    # v0.2.0 tightened budgets: per-function stack <= 160B and per-object insns <= 1,500
+            if readelf:
+                if btf_ext_missing or len(btf_ext_sizes) != len(EXPECTED_BPF_FILES):
+                    report.err(
+                        f"[{mode_name}] CO-RE `.BTF.ext` relocation section missing/empty in: "
+                        + ", ".join(btf_ext_missing or ["compile failure"])
+                    )
+                else:
+                    report.ok(
+                        f"[{mode_name}] CO-RE `.BTF.ext` relocation section verified across all "
+                        f"{len(EXPECTED_BPF_FILES)} objects ({', '.join(btf_ext_sizes)})"
+                    )
+
+            if objdump:
+                mode_totals[mode_name] = mode_total
+
+    # v0.3.0 tightened budgets: per-function stack <= 128B, per-object insns <= 1,350, total insns <= 2,850
     if objdump and fn_stack_records:
         stack_violations = [
             f"[{m}] {f}:{fn}={st}B"
             for m, f, fn, st in fn_stack_records
-            if st > TIGHTENED_V02_BPF_STACK
+            if st > TIGHTENED_V03_BPF_STACK
         ]
         if stack_violations:
             report.err(
-                f"v0.2.0 tightened per-function BPF stack cap (<= {TIGHTENED_V02_BPF_STACK}B) exceeded: "
+                f"v0.3.0 tightened per-function BPF stack cap (<= {TIGHTENED_V03_BPF_STACK}B) exceeded: "
                 + ", ".join(stack_violations)
             )
         else:
             worst_m, worst_f, worst_fn, worst_st = max(fn_stack_records, key=lambda x: x[3])
             report.ok(
-                f"v0.2.0 tightened per-function BPF stack cap: peak {worst_st}B "
-                f"([{worst_m}] {worst_f}:{worst_fn}) <= {TIGHTENED_V02_BPF_STACK}B "
-                f"(3.2x below {MAX_ALLOWED_BPF_STACK}B Linux ceiling)"
+                f"v0.3.0 tightened per-function BPF stack cap: peak {worst_st}B "
+                f"([{worst_m}] {worst_f}:{worst_fn}) <= {TIGHTENED_V03_BPF_STACK}B "
+                f"(4.0x below {MAX_ALLOWED_BPF_STACK}B Linux ceiling)"
             )
 
     if objdump and obj_insn_records:
         insn_violations = [
             f"[{m}] {f}={cnt}"
             for m, f, cnt in obj_insn_records
-            if cnt > TIGHTENED_V02_BPF_INSNS
+            if cnt > TIGHTENED_V03_BPF_INSNS
         ]
         if insn_violations:
             report.err(
-                f"v0.2.0 tightened per-object instruction cap (<= {TIGHTENED_V02_BPF_INSNS}) exceeded: "
+                f"v0.3.0 tightened per-object instruction cap (<= {TIGHTENED_V03_BPF_INSNS}) exceeded: "
                 + ", ".join(insn_violations)
             )
         else:
             worst_m, worst_f, worst_cnt = max(obj_insn_records, key=lambda x: x[2])
             report.ok(
-                f"v0.2.0 tightened per-object instruction cap: peak {worst_cnt} insns "
-                f"([{worst_m}] {worst_f}) <= {TIGHTENED_V02_BPF_INSNS} "
+                f"v0.3.0 tightened per-object instruction cap: peak {worst_cnt} insns "
+                f"([{worst_m}] {worst_f}) <= {TIGHTENED_V03_BPF_INSNS} "
                 f"(vs {MAX_ALLOWED_BPF_INSNS} TCB ceiling)"
+            )
+
+    if objdump and mode_totals:
+        total_violations = [
+            f"[{m}]={tot}"
+            for m, tot in mode_totals.items()
+            if tot > TIGHTENED_V03_TOTAL_INSNS
+        ]
+        if total_violations:
+            report.err(
+                f"v0.3.0 tightened total instruction cap across 3 objects (<= {TIGHTENED_V03_TOTAL_INSNS}) exceeded: "
+                + ", ".join(total_violations)
+            )
+        else:
+            worst_m, worst_tot = max(mode_totals.items(), key=lambda x: x[1])
+            report.ok(
+                f"v0.3.0 tightened total instruction cap across all 3 CO-RE objects: "
+                f"{worst_tot} insns ([{worst_m}]) <= {TIGHTENED_V03_TOTAL_INSNS}"
             )
 
 
@@ -946,6 +1181,7 @@ def main() -> int:
     check_stack_and_security_invariants(report, all_sources, macros)
     check_makefile_alignment(report)
     check_host_c_abi_and_siphash(report)
+    check_alignment_ub_audit(report, bpf_sources)
     check_clang_bpf_compile(report)
 
     print("\n=========================================================================")

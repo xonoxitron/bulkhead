@@ -15,7 +15,9 @@
 pub mod config;
 pub mod daemon;
 pub mod error;
+pub mod events;
 pub mod metrics;
+pub mod preflight;
 pub mod scenarios;
 pub mod uds;
 
@@ -30,15 +32,23 @@ pub use config::{
 };
 pub use daemon::{
     BulkheadDaemon, ContainmentExecution, DaemonIngestReport, DaemonStatusSnapshot,
-    ProcObservationSummary, MAX_RETAINED_ALERTS, MAX_RETAINED_FENCED_ENTRIES,
-    MAX_RETAINED_KILL_SIGNALS,
+    ProcObservationSummary, ReadinessDetailResponse, ReadinessSubsystems, SubsystemReadiness,
+    MAX_RETAINED_ALERTS, MAX_RETAINED_FENCED_ENTRIES, MAX_RETAINED_KILL_SIGNALS,
 };
 pub use error::DaemonError;
+pub use events::{
+    ContainmentEvent, ContainmentEventKind, ContainmentEventLog, ContainmentEventsResponse,
+    CONTAINMENT_EVENT_BROADCAST_CAP, MAX_RETAINED_CONTAINMENT_EVENTS,
+};
 pub use metrics::{
     bind_metrics_listener, run_metrics_accept_loop, spawn_metrics_server, DaemonMetricsSnapshot,
-    MetricsServerHandle, MincutHistogramSnapshot, MincutLatencyHistogram, DEFAULT_METRICS_ADDR,
-    MAX_METRICS_CONNECTIONS, MAX_METRICS_REQUEST_BYTES, METRICS_CONN_TIMEOUT_SECS,
-    MINCUT_HISTOGRAM_BOUNDS_US,
+    MetricsServerHandle, MincutHistogramSnapshot, MincutLatencyHistogram, DEFAULT_EVENTS_LIMIT,
+    DEFAULT_METRICS_ADDR, MAX_METRICS_CONNECTIONS, MAX_METRICS_REQUEST_BYTES,
+    METRICS_CONN_TIMEOUT_SECS, MINCUT_HISTOGRAM_BOUNDS_US,
+};
+pub use preflight::{
+    EbpfMode, EbpfPreflightReport, TIER_DEGRADED_LEGACY_FALLBACK, TIER_FULL_EBPF_LSM_ENFORCE,
+    TIER_OBSERVE_AND_USERSPACE_READY, TIER_USERSPACE_ONLY,
 };
 pub use scenarios::{
     build_27s_breakout_graph, build_27s_breakout_records, build_default_kev_catalog,
@@ -1944,5 +1954,732 @@ metrics_addr = "127.0.0.1:9464"
 
         let _ = stop_tx.send(true);
         let _ = srv.await;
+    }
+
+    fn create_hermetic_ebpf_roots(
+        root: &std::path::Path,
+        full_ready: bool,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let proc_root = root.join("proc");
+        let sys_root = root.join("sys");
+
+        fs::create_dir_all(proc_root.join("sys/kernel")).expect("mkdir proc/sys/kernel");
+        fs::create_dir_all(proc_root.join("self")).expect("mkdir proc/self");
+        fs::create_dir_all(sys_root.join("kernel/btf")).expect("mkdir sys/kernel/btf");
+        fs::create_dir_all(sys_root.join("kernel/security")).expect("mkdir sys/kernel/security");
+        fs::create_dir_all(sys_root.join("fs/cgroup")).expect("mkdir sys/fs/cgroup");
+
+        fs::write(
+            proc_root.join("sys/kernel/osrelease"),
+            "6.8.0-155-generic\n",
+        )
+        .expect("osrel");
+        fs::write(
+            proc_root.join("self/maps"),
+            "00400000-00401000 r-xp 00000000 00:00 0\n",
+        )
+        .expect("maps");
+        fs::write(
+            sys_root.join("fs/cgroup/cgroup.controllers"),
+            "cpu memory pids\n",
+        )
+        .expect("cgroup");
+
+        if full_ready {
+            fs::write(
+                proc_root.join("self/mounts"),
+                "bpffs /sys/fs/bpf bpf rw,nosuid,nodev 0 0\n",
+            )
+            .expect("mounts");
+            // CAP_BPF (39) | CAP_PERFMON (38) | CAP_SYS_PTRACE (19)
+            fs::write(
+                proc_root.join("self/status"),
+                "Name:\tbulkheadd\nCapEff:\t000000c000080000\n",
+            )
+            .expect("status");
+            fs::write(sys_root.join("kernel/btf/vmlinux"), b"BTF").expect("btf");
+            fs::write(
+                sys_root.join("kernel/security/lsm"),
+                "lockdown,capability,yama,apparmor,bpf\n",
+            )
+            .expect("lsm");
+        } else {
+            fs::write(proc_root.join("self/mounts"), "proc /proc proc rw 0 0\n").expect("mounts");
+            fs::write(
+                proc_root.join("self/status"),
+                "Name:\tbulkheadd\nCapEff:\t0000000000000000\n",
+            )
+            .expect("status");
+            fs::write(
+                sys_root.join("kernel/security/lsm"),
+                "lockdown,capability,apparmor\n",
+            )
+            .expect("lsm");
+        }
+
+        (proc_root, sys_root)
+    }
+
+    #[test]
+    fn ebpf_mode_auto_strict_and_userspace_hermetic_daemon_lifecycle() {
+        let tmp_full = TempDir::new().expect("tempdir full");
+        let (full_proc, full_sys) = create_hermetic_ebpf_roots(tmp_full.path(), true);
+
+        // 1. Full eBPF fixture: Strict, Auto, and Userspace all initialize cleanly.
+        let strict_ok = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Strict,
+            proc_root: full_proc.clone(),
+            sys_root: full_sys.clone(),
+            ..DaemonConfig::default()
+        })
+        .expect("strict succeeds on full eBPF fixture");
+        assert!(strict_ok.preflight_report().is_full_ebpf_ready());
+        assert_eq!(strict_ok.ebpf_effective_tier(), TIER_FULL_EBPF_LSM_ENFORCE);
+        let strict_snap = strict_ok.status_snapshot();
+        assert_eq!(strict_snap.ebpf_mode, EbpfMode::Strict);
+        assert_eq!(strict_snap.ebpf_effective_tier, TIER_FULL_EBPF_LSM_ENFORCE);
+
+        let userspace_on_full = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Userspace,
+            proc_root: full_proc,
+            sys_root: full_sys,
+            ..DaemonConfig::default()
+        })
+        .expect("userspace succeeds");
+        assert_eq!(userspace_on_full.ebpf_effective_tier(), TIER_USERSPACE_ONLY);
+
+        // 2. Incomplete fixture: Strict fails closed; Auto falls back gracefully; Userspace -> USERSPACE_ONLY.
+        let tmp_partial = TempDir::new().expect("tempdir partial");
+        let (part_proc, part_sys) = create_hermetic_ebpf_roots(tmp_partial.path(), false);
+
+        let strict_err = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Strict,
+            proc_root: part_proc.clone(),
+            sys_root: part_sys.clone(),
+            ..DaemonConfig::default()
+        });
+        match strict_err {
+            Err(DaemonError::EbpfPreflightFailed { reasons }) => {
+                assert!(
+                    reasons.len() >= 4,
+                    "expected >=4 unmet reasons: {reasons:?}"
+                );
+            }
+            other => panic!("expected EbpfPreflightFailed, got {other:?}"),
+        }
+
+        let auto_fallback = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Auto,
+            proc_root: part_proc.clone(),
+            sys_root: part_sys.clone(),
+            ..DaemonConfig::default()
+        })
+        .expect("auto falls back gracefully");
+        assert!(!auto_fallback.preflight_report().is_full_ebpf_ready());
+        assert_eq!(
+            auto_fallback.ebpf_effective_tier(),
+            TIER_OBSERVE_AND_USERSPACE_READY
+        );
+        let auto_snap = auto_fallback.status_snapshot();
+        assert_eq!(auto_snap.ebpf_mode, EbpfMode::Auto);
+        assert_eq!(
+            auto_snap.ebpf_effective_tier,
+            TIER_OBSERVE_AND_USERSPACE_READY
+        );
+
+        let userspace_ok = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Userspace,
+            proc_root: part_proc,
+            sys_root: part_sys,
+            ..DaemonConfig::default()
+        })
+        .expect("userspace ignores missing kernel eBPF prereqs");
+        assert_eq!(userspace_ok.ebpf_effective_tier(), TIER_USERSPACE_ONLY);
+    }
+
+    #[test]
+    fn helm_and_flat_toml_ebpf_mode_and_sys_root_parsing() {
+        let helm_toml = r#"
+[daemon]
+mode = "enforce"
+ebpf_mode = "strict"
+sys_root = "/host/sys"
+"#;
+        let cfg = DaemonConfig::from_toml_str(helm_toml).expect("helm ebpf_mode parses");
+        assert_eq!(cfg.ebpf_mode, EbpfMode::Strict);
+        assert_eq!(cfg.sys_root, std::path::PathBuf::from("/host/sys"));
+
+        let flat_toml = r#"
+ebpf_mode = "userspace"
+sys_root = "/alt/sys"
+"#;
+        let flat_cfg = DaemonConfig::from_toml_str(flat_toml).expect("flat ebpf_mode parses");
+        assert_eq!(flat_cfg.ebpf_mode, EbpfMode::Userspace);
+        assert_eq!(flat_cfg.sys_root, std::path::PathBuf::from("/alt/sys"));
+
+        assert!(DaemonConfig::from_toml_str("[daemon]\nebpf_mode = \"invalid\"\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn readyz_bare_backwards_compat_and_detail_query_ready_and_not_ready() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (proc_root, sys_root) = create_hermetic_ebpf_roots(tmp.path(), false);
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Userspace,
+            proc_root,
+            sys_root,
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+
+        // 1. Not ready: bare /readyz preserves exact v0.2.0 3-field JSON!
+        let bare_503 = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(bare_503.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        let (_, bare_503_body) = bare_503.split_once("\r\n\r\n").expect("split");
+        let bare_503_json: serde_json::Value =
+            serde_json::from_str(bare_503_body).expect("parse bare 503 json");
+        assert_eq!(bare_503_json["status"], "not_ready");
+        assert_eq!(bare_503_json["version"], env!("CARGO_PKG_VERSION"));
+        assert!(bare_503_json["uptime_seconds"].is_u64());
+        assert_eq!(
+            bare_503_json.as_object().expect("obj").len(),
+            3,
+            "bare /readyz must keep exact v0.2.0 3-key JSON"
+        );
+
+        // 2. Not ready: /readyz?detail=1 returns 503 + all 6 subsystems
+        let detail_503 = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz?detail=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(detail_503.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        let (_, detail_503_body) = detail_503.split_once("\r\n\r\n").expect("split");
+        let parsed_503: ReadinessDetailResponse =
+            serde_json::from_str(detail_503_body).expect("parse detail 503");
+        assert!(!parsed_503.ready);
+        assert_eq!(parsed_503.status, "not_ready");
+        assert_eq!(parsed_503.ebpf_mode, EbpfMode::Userspace);
+        assert_eq!(parsed_503.ebpf_effective_tier, TIER_USERSPACE_ONLY);
+        assert!(!parsed_503.subsystems.trigger_uds.ready);
+        assert_eq!(parsed_503.subsystems.trigger_uds.status, "not_ready");
+        assert!(parsed_503.subsystems.causal_graph.ready);
+        assert!(parsed_503.subsystems.ringbuf_backpressure.ready);
+        assert!(parsed_503.subsystems.ebpf_preflight.ready);
+        assert!(parsed_503.subsystems.bee_watchdogs.ready);
+        assert!(parsed_503.subsystems.build_trust_bundle.ready);
+
+        // 3. Ready: bare /readyz = 200 OK (exact 3-key v0.2.0 JSON), /readyz?detail=true = 200 OK
+        daemon.set_trigger_sock_ready(true);
+
+        let bare_200 = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(bare_200.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, bare_200_body) = bare_200.split_once("\r\n\r\n").expect("split");
+        let bare_200_json: serde_json::Value =
+            serde_json::from_str(bare_200_body).expect("parse bare 200 json");
+        assert_eq!(bare_200_json["status"], "ready");
+        assert_eq!(bare_200_json.as_object().expect("obj").len(), 3);
+
+        let detail_200 = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz?detail=true HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(detail_200.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, detail_200_body) = detail_200.split_once("\r\n\r\n").expect("split");
+        let parsed_200: ReadinessDetailResponse =
+            serde_json::from_str(detail_200_body).expect("parse detail 200");
+        assert!(parsed_200.ready);
+        assert_eq!(parsed_200.status, "ready");
+        assert!(parsed_200.subsystems.trigger_uds.ready);
+        assert_eq!(parsed_200.subsystems.trigger_uds.status, "ready");
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn events_http_endpoint_json_ndjson_since_seq_limit_clamp_and_bad_queries() {
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Observe,
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        // Trigger 4 distinct sniffer alerts to populate the containment event ring.
+        let now_ms = now_unix_ms();
+        for i in 0..4u64 {
+            let canary = CausalEdge {
+                ts_ns: (now_ms + i).saturating_mul(1_000_000),
+                cgroup_id: 50,
+                pid_tgid: pack_pid_tgid(9000 + i as u32),
+                parent_pid_tgid: pack_pid_tgid(1),
+                obj_id: 0xCAFE + i,
+                lineage_epoch: 0x2222_0000_0000_0000 + i,
+                taint_c: 0,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: CausalOpCode::Canary.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            daemon
+                .ingest_causal_edge(&canary, &EdgeEnrichment::default(), None)
+                .await
+                .expect("ingest canary");
+        }
+
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+
+        // 1. Default JSON envelope
+        let r_json = send_raw_http(
+            srv.local_addr(),
+            b"GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_json.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r_json.contains("Content-Type: application/json\r\n"));
+        let (_, json_body) = r_json.split_once("\r\n\r\n").expect("split");
+        let env: ContainmentEventsResponse =
+            serde_json::from_str(json_body).expect("parse events envelope");
+        assert_eq!(env.count, 4);
+        assert_eq!(env.events.len(), 4);
+        assert_eq!(env.limit, DEFAULT_EVENTS_LIMIT);
+        assert_eq!(env.latest_seq, 4);
+
+        // 2. Cursor pagination (`since_seq=1&limit=2`)
+        let r_page = send_raw_http(
+            srv.local_addr(),
+            b"GET /events?since_seq=1&limit=2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_page.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, page_body) = r_page.split_once("\r\n\r\n").expect("split");
+        let page_env: ContainmentEventsResponse =
+            serde_json::from_str(page_body).expect("parse page");
+        let seqs: Vec<u64> = page_env.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+
+        // 3. Limit clamping above 256 (`limit=9999` -> clamped to 256)
+        let r_clamp = send_raw_http(
+            srv.local_addr(),
+            b"GET /events?limit=9999 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_clamp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, clamp_body) = r_clamp.split_once("\r\n\r\n").expect("split");
+        let clamp_env: ContainmentEventsResponse =
+            serde_json::from_str(clamp_body).expect("parse clamp");
+        assert_eq!(clamp_env.limit, MAX_RETAINED_CONTAINMENT_EVENTS);
+
+        // 4. NDJSON stream format (`&format=ndjson`)
+        let r_ndjson = send_raw_http(
+            srv.local_addr(),
+            b"GET /events?since_seq=2&limit=10&format=ndjson HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_ndjson.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r_ndjson.contains("Content-Type: application/x-ndjson\r\n"));
+        let (_, ndjson_body) = r_ndjson.split_once("\r\n\r\n").expect("split");
+        let lines: Vec<&str> = ndjson_body.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let ev3: ContainmentEvent = serde_json::from_str(lines[0]).expect("line 0");
+        let ev4: ContainmentEvent = serde_json::from_str(lines[1]).expect("line 1");
+        assert_eq!(ev3.seq, 3);
+        assert_eq!(ev4.seq, 4);
+
+        // 5. HEAD /events -> 200 OK empty body
+        let r_head = send_raw_http(
+            srv.local_addr(),
+            b"HEAD /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_head.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, head_body) = r_head.split_once("\r\n\r\n").expect("split");
+        assert!(head_body.is_empty());
+
+        // 6. Malformed query parameters -> 400 Bad Request
+        for bad_req in [
+            b"GET /events?limit=notanumber HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+            b"GET /events?since_seq=-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+            b"GET /events?format=xml HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+        ] {
+            let r_bad = send_raw_http(srv.local_addr(), bad_req).await;
+            assert!(r_bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        }
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_broadcasts_across_ingest_trigger_kill_and_watchdog_detach() {
+        let tmp = TempDir::new().expect("tempdir");
+        let caplock_sock = tmp.path().join("events_caplock.sock");
+        let node_sk = test_key(0x44);
+        let caplock_sk = test_key(0x55);
+
+        let (_received, caplock_stop, caplock_handle) =
+            spawn_mock_caplock_server(caplock_sock.clone()).await;
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            caplock_sock: caplock_sock.clone(),
+            node_signing_key: node_sk.clone(),
+            caplock_verifying_key: Some(caplock_sk.verifying_key()),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let mut rx = daemon.subscribe_events();
+        let now_ms = now_unix_ms();
+
+        // 1. Ingest ActPlane taint exfil to protected sink -> emits BOTH SnifferAlert AND ContainmentPlan!
+        let taint_edge = CausalEdge {
+            ts_ns: now_ms.saturating_mul(1_000_000),
+            cgroup_id: 77,
+            pid_tgid: pack_pid_tgid(6100),
+            parent_pid_tgid: pack_pid_tgid(1),
+            obj_id: 0xDEAD,
+            lineage_epoch: 0xaaaa_bbbb_cccc_0001,
+            taint_c: TAINT_C_IAM_CREDS,
+            taint_i: TAINT_I_UNTRUSTED,
+            op_code: CausalOpCode::Connect.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        };
+        let rep = daemon
+            .ingest_causal_edge(
+                &taint_edge,
+                &EdgeEnrichment {
+                    proc_path: Some("/app/agent".to_owned()),
+                    sink_uri: Some("http://169.254.169.254/latest/meta-data".to_owned()),
+                    is_protected_sink: true,
+                    ..Default::default()
+                },
+                Some(&EdgeContext {
+                    proc_path: Some("/app/agent".to_owned()),
+                    target_uri: Some("http://169.254.169.254/latest/meta-data".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("ingest taint");
+        assert!(rep.containment_plan.is_some());
+
+        // 2. Verified ContainmentTriggerV1 -> emits ContainmentTrigger!
+        let trig = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock",
+            "aaaabbbbcccc0002",
+            "spiffe://acme.prod/ns/agents/sa/agent",
+            pack_pid_tgid(6200),
+            ContainmentTriggerReason::CheatCanaryHit,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign trigger");
+        let (ack, exec) = daemon.handle_containment_trigger(trig).await;
+        assert_eq!(ack.status, "ok");
+        assert!(exec.is_some());
+
+        // 3. Explicit emit_kill_signal -> emits KillSignalEmitted!
+        let ks = KillSignalV1::new_signed(
+            &daemon.config().node_spiffe_id,
+            "aaaabbbbcccc0003",
+            "spiffe://acme.prod/ns/agents/sa/agent",
+            uuid::Uuid::now_v7().to_string(),
+            KillTriggerReason::CheatCanary,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000003",
+            now_unix_ms(),
+            &node_sk,
+        )
+        .expect("sign ks");
+        let _ = daemon.emit_kill_signal(ks).await.expect("emit ks");
+
+        // 4. Authenticated benign 5xx regression -> emits WatchdogDetached!
+        let spec = BeeStaticTemplateSpec {
+            template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+            is_static_template: true,
+            rules: vec![BeeStaticPredicateRule::PayloadMaxLen {
+                symbol: "SSL_do_handshake".to_owned(),
+                max_bytes: 4096,
+            }],
+        };
+        let mut bee = BeeShieldManifest {
+            schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+            shield_id: "bee-events-watchdog-v1".to_owned(),
+            cve_id: "CVE-2026-41022".to_owned(),
+            kev_catalog_entry: true,
+            disclosure_date: "2026-12-18".to_owned(),
+            target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            target_symbols: vec!["SSL_do_handshake".to_owned()],
+            target_elf_build_ids: vec![],
+            enforcement_backend: BeeBackend::EbpfLsm,
+            artifact_path: "shield.template.json".to_owned(),
+            artifact_blake3: spec.blake3_digest().expect("digest"),
+            predicate_summary: "Bound TLS ClientHello".to_owned(),
+            expected_deny_status_codes: vec![400, 403],
+            shadow_gate_policy: BeeShadowPolicy {
+                min_auth_cohort_samples: 100,
+                max_benign_divergence_pct: 0.0,
+                max_cpu_overhead_pct: 5.0,
+                watchdog_detach_ms: 10,
+            },
+            issued_at: now_unix_secs().saturating_sub(60),
+            expires_at: now_unix_secs() + 14 * 86_400 - 60,
+            ttl_days: 14,
+            publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+            sig: String::new(),
+        };
+        bee.sign(&node_sk).expect("sign bee");
+        daemon.register_bee_watchdog(&bee, 1).expect("register wd");
+
+        let mut detached = false;
+        for i in 0..50u64 {
+            let v = daemon
+                .record_watchdog_observation(
+                    &bee.shield_id,
+                    &WatchdogObservation {
+                        cohort: TrafficCohort::AuthenticatedBenign {
+                            spiffe_id: "spiffe://acme.prod/ns/web/sa/checkout".to_owned(),
+                            session_id: Some(format!("s-{i}")),
+                        },
+                        status_code: 500,
+                        latency_us: 1_000,
+                        blocked_by_shield: false,
+                        timestamp_ms: now_ms + i,
+                    },
+                )
+                .expect("obs");
+            if matches!(v, WatchdogVerdict::Detached(_)) {
+                detached = true;
+                break;
+            }
+        }
+        assert!(detached);
+
+        // Drain broadcast receiver and assert all 5 ContainmentEventKind variants arrived in order.
+        let mut received_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            received_events.push(ev);
+        }
+        assert_eq!(received_events.len(), 5);
+        let kinds: Vec<ContainmentEventKind> = received_events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ContainmentEventKind::SnifferAlert,
+                ContainmentEventKind::ContainmentPlan,
+                ContainmentEventKind::ContainmentTrigger,
+                ContainmentEventKind::KillSignalEmitted,
+                ContainmentEventKind::WatchdogDetached,
+            ]
+        );
+        for (idx, ev) in received_events.iter().enumerate() {
+            assert_eq!(ev.seq, (idx as u64) + 1);
+        }
+        assert_eq!(daemon.recent_events(0, 64), received_events);
+
+        let _ = caplock_stop.send(true);
+        let _ = caplock_handle.await;
+    }
+
+    #[test]
+    fn readiness_detail_reflects_backpressure_watchdog_bundle_and_shutdown_subsystems() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (proc_root, sys_root) = create_hermetic_ebpf_roots(tmp.path(), true);
+        let ironforge_sk = test_key(0x33);
+        let node_sk = test_key(0x44);
+
+        let stmt = build_sample_build_trust_bundle();
+        let dsse = sign_build_trust_bundle(&stmt, &ironforge_sk).expect("sign bundle");
+        let bundle_path = tmp.path().join("bundle.dsse.json");
+        fs::write(&bundle_path, serde_json::to_vec(&dsse).expect("json")).expect("write");
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            ebpf_mode: EbpfMode::Strict,
+            proc_root,
+            sys_root,
+            bundle_path: Some(bundle_path),
+            ironforge_verifying_key: Some(ironforge_sk.verifying_key()),
+            node_signing_key: node_sk.clone(),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        daemon.set_trigger_sock_ready(true);
+        daemon.set_ringbuf_fill_pct(85);
+
+        let d1 = daemon.readiness_detail();
+        assert!(d1.ready);
+        assert_eq!(d1.subsystems.ebpf_preflight.status, "full_ebpf");
+        assert_eq!(d1.subsystems.ringbuf_backpressure.status, "throttling");
+        assert_eq!(d1.subsystems.build_trust_bundle.status, "verified");
+        assert_eq!(d1.subsystems.bee_watchdogs.status, "idle");
+
+        // Register watchdog and trip it to confirm bee_watchdogs reflects detachment.
+        let spec = BeeStaticTemplateSpec {
+            template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+            is_static_template: true,
+            rules: vec![BeeStaticPredicateRule::PayloadMaxLen {
+                symbol: "SSL_do_handshake".to_owned(),
+                max_bytes: 4096,
+            }],
+        };
+        let mut bee = BeeShieldManifest {
+            schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+            shield_id: "bee-readyz-wd-v1".to_owned(),
+            cve_id: "CVE-2026-41022".to_owned(),
+            kev_catalog_entry: true,
+            disclosure_date: "2026-12-18".to_owned(),
+            target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            target_symbols: vec!["SSL_do_handshake".to_owned()],
+            target_elf_build_ids: vec![],
+            enforcement_backend: BeeBackend::EbpfLsm,
+            artifact_path: "shield.template.json".to_owned(),
+            artifact_blake3: spec.blake3_digest().expect("digest"),
+            predicate_summary: "Bound TLS ClientHello".to_owned(),
+            expected_deny_status_codes: vec![400, 403],
+            shadow_gate_policy: BeeShadowPolicy {
+                min_auth_cohort_samples: 100,
+                max_benign_divergence_pct: 0.0,
+                max_cpu_overhead_pct: 5.0,
+                watchdog_detach_ms: 10,
+            },
+            issued_at: now_unix_secs().saturating_sub(60),
+            expires_at: now_unix_secs() + 14 * 86_400 - 60,
+            ttl_days: 14,
+            publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+            sig: String::new(),
+        };
+        bee.sign(&node_sk).expect("sign bee");
+        daemon.register_bee_watchdog(&bee, 1).expect("register wd");
+        assert_eq!(
+            daemon.readiness_detail().subsystems.bee_watchdogs.status,
+            "active"
+        );
+
+        let now_ms = now_unix_ms();
+        for i in 0..50u64 {
+            let v = daemon
+                .record_watchdog_observation(
+                    &bee.shield_id,
+                    &WatchdogObservation {
+                        cohort: TrafficCohort::AuthenticatedBenign {
+                            spiffe_id: "spiffe://acme.prod/ns/web/sa/checkout".to_owned(),
+                            session_id: Some(format!("rz-{i}")),
+                        },
+                        status_code: 500,
+                        latency_us: 1_000,
+                        blocked_by_shield: false,
+                        timestamp_ms: now_ms + i,
+                    },
+                )
+                .expect("obs");
+            if matches!(v, WatchdogVerdict::Detached(_)) {
+                break;
+            }
+        }
+        let d2 = daemon.readiness_detail();
+        assert!(!d2.subsystems.bee_watchdogs.ready);
+        assert_eq!(d2.subsystems.bee_watchdogs.status, "detached");
+
+        daemon.mark_shutting_down();
+        let d3 = daemon.readiness_detail();
+        assert!(!d3.ready);
+        assert_eq!(d3.subsystems.trigger_uds.status, "shutting_down");
+    }
+
+    #[tokio::test]
+    async fn events_http_endpoint_empty_ndjson_and_zero_limit() {
+        let daemon = BulkheadDaemon::new(DaemonConfig::default()).expect("init daemon");
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+
+        let r_ndjson = send_raw_http(
+            srv.local_addr(),
+            b"GET /events?format=ndjson HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_ndjson.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r_ndjson.contains("Content-Type: application/x-ndjson\r\n"));
+        let (_, body) = r_ndjson.split_once("\r\n\r\n").expect("split");
+        assert!(body.is_empty());
+
+        let r_zero = send_raw_http(
+            srv.local_addr(),
+            b"GET /events?limit=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r_zero.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, zero_body) = r_zero.split_once("\r\n\r\n").expect("split");
+        let env: ContainmentEventsResponse = serde_json::from_str(zero_body).expect("json");
+        assert_eq!(env.limit, 0);
+        assert_eq!(env.count, 0);
+        assert!(env.events.is_empty());
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn events_ring_stays_strictly_bounded_under_300_event_burst() {
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Observe,
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let now_ms = now_unix_ms();
+        for i in 0..300u64 {
+            let canary = CausalEdge {
+                ts_ns: (now_ms + i).saturating_mul(1_000_000),
+                cgroup_id: 55,
+                pid_tgid: pack_pid_tgid(9500 + (i as u32 % 8)),
+                parent_pid_tgid: pack_pid_tgid(1),
+                obj_id: 0xCAFE,
+                lineage_epoch: 0x3333_0000_0000_0000 + i,
+                taint_c: 0,
+                taint_i: TAINT_I_UNTRUSTED,
+                op_code: CausalOpCode::Canary.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            let _ = daemon
+                .ingest_causal_edge(&canary, &EdgeEnrichment::default(), None)
+                .await
+                .expect("ingest");
+        }
+
+        let all = daemon.recent_events(0, 1_000);
+        assert_eq!(all.len(), MAX_RETAINED_CONTAINMENT_EVENTS);
+        assert_eq!(all.first().expect("first").seq, 45);
+        assert_eq!(all.last().expect("last").seq, 300);
+
+        let page = daemon.events_response(0, DEFAULT_EVENTS_LIMIT);
+        assert_eq!(page.total_recorded, 300);
+        assert_eq!(page.retained, MAX_RETAINED_CONTAINMENT_EVENTS);
+        assert_eq!(page.latest_seq, 300);
+        assert_eq!(page.count, DEFAULT_EVENTS_LIMIT);
+        assert_eq!(page.events.first().expect("first").seq, 237);
+        assert_eq!(page.events.last().expect("last").seq, 300);
     }
 }
