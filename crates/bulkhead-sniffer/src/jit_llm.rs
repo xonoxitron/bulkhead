@@ -758,9 +758,7 @@ impl JitLlmSniffer {
         }
 
         let mut per_chunk_hits = 0usize;
-        let reassembled_cow: Cow<'_, str>;
-
-        if chunks.len() == 1 {
+        let reassembled_cow: Cow<'_, str> = if chunks.len() == 1 {
             // Single-chunk fast path: zero `timestamps` Vec and zero `reassembled` String allocs.
             let payload = &chunks[0].payload;
             if let Some(fmt) = detect_sse_chunk_format(payload) {
@@ -771,7 +769,7 @@ impl JitLlmSniffer {
                 fp.contains_jit_code_markers = true;
             }
             let take = floor_char_boundary(payload, MAX_STREAM_REASSEMBLY_BYTES);
-            reassembled_cow = Cow::Borrowed(&payload[..take]);
+            Cow::Borrowed(&payload[..take])
         } else {
             let mut timestamps = Vec::with_capacity(chunks.len());
             let total_cap = chunks
@@ -800,8 +798,8 @@ impl JitLlmSniffer {
             }
 
             fp.cadence = self.analyze_cadence(&timestamps);
-            reassembled_cow = Cow::Owned(reassembled);
-        }
+            Cow::Owned(reassembled)
+        };
 
         // Reassemble raw TCP-split SSE frames (`\r\n\r\n` or `\n\n`, plus NDJSON lines) so
         // `data:` prefixes or JSON keys split across adjacent TCP chunks cannot evade Signal 2.
