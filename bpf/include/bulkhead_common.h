@@ -23,7 +23,10 @@
  */
 #if defined(__has_include)
 #if __has_include("vmlinux.h")
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-declarations"
 #include "vmlinux.h"
+#pragma clang diagnostic pop
 #define BULKHEAD_HAS_VMLINUX_H 1
 #endif
 #endif
@@ -120,6 +123,13 @@ struct socket {
 } __attribute__((preserve_access_index));
 
 #endif /* !BULKHEAD_HAS_VMLINUX_H */
+
+/* Define C11 integral-constant-expression offsetof BEFORE <bpf/bpf_helpers.h>
+ * so older libbpf headers (e.g. Debian bookworm) do not inject a non-ICE pointer-cast
+ * fallback macro that breaks `_Static_assert(offsetof(...))` under Clang. */
+#ifndef offsetof
+#define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
 
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
