@@ -65,48 +65,41 @@ struct {
 	__type(value, struct tls_scan_scratch);
 } agentsight_scan_scratch SEC(".maps");
 
+/* 64-bit SWAR ASCII case-fold constants for "caplock-" (bytes 2..9) and
+ * "lineage:" (bytes 10..17). Punctuation bytes '-' (0x2d) and ':' (0x3a) stay
+ * UNMASKED (0x00 in mask) so 0x20 bit folding can NEVER alias '\r' or 0x1a. */
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define AGENTSIGHT_SWAR_MASK 0x2020202020202000ULL
+#define AGENTSIGHT_SWAR_W1   0x6361706c6f636b2dULL /* "caplock-" BE */
+#define AGENTSIGHT_SWAR_W2   0x6c696e656167653aULL /* "lineage:" BE */
+#else
+#define AGENTSIGHT_SWAR_MASK 0x0020202020202020ULL
+#define AGENTSIGHT_SWAR_W1   0x2d6b636f6c706163ULL /* "caplock-" LE */
+#define AGENTSIGHT_SWAR_W2   0x3a656761656e696cULL /* "lineage:" LE */
+#endif
+
 /* Case-insensitive ASCII match for 18-byte "x-caplock-lineage:" at buf[off].
  * Caller guarantees buf has AGENTSIGHT_SCRATCH_CAP (320) bytes; mask keeps
- * off <= 255 so off + 17 <= 272 < 320 is statically verifier-proven in bounds. */
+ * off <= 255 so off + 17 <= 272 < 320 is statically verifier-proven in bounds.
+ * Uses __builtin_memcpy for strict C alignment safety (zero unaligned UB). */
 static __noinline int agentsight_match_hdr(const __u8 *buf, __u32 off)
 {
+	__u64 w1;
+	__u64 w2;
+
 	off &= 0xFFU;
 
 	/* Fast 2-byte prefilter rejects >99.9% of non-header offsets immediately */
 	if ((buf[off] | 0x20U) != 'x' || buf[off + 1U] != '-')
 		return 0;
 
-	if ((buf[off + 2U] | 0x20U) != 'c')
+	/* 64-bit SWAR compare on bytes 2..9 ("caplock-") and 10..17 ("lineage:") */
+	__builtin_memcpy(&w1, buf + off + 2U, sizeof(w1));
+	if ((w1 | AGENTSIGHT_SWAR_MASK) != AGENTSIGHT_SWAR_W1)
 		return 0;
-	if ((buf[off + 3U] | 0x20U) != 'a')
-		return 0;
-	if ((buf[off + 4U] | 0x20U) != 'p')
-		return 0;
-	if ((buf[off + 5U] | 0x20U) != 'l')
-		return 0;
-	if ((buf[off + 6U] | 0x20U) != 'o')
-		return 0;
-	if ((buf[off + 7U] | 0x20U) != 'c')
-		return 0;
-	if ((buf[off + 8U] | 0x20U) != 'k')
-		return 0;
-	if (buf[off + 9U] != '-')
-		return 0;
-	if ((buf[off + 10U] | 0x20U) != 'l')
-		return 0;
-	if ((buf[off + 11U] | 0x20U) != 'i')
-		return 0;
-	if ((buf[off + 12U] | 0x20U) != 'n')
-		return 0;
-	if ((buf[off + 13U] | 0x20U) != 'e')
-		return 0;
-	if ((buf[off + 14U] | 0x20U) != 'a')
-		return 0;
-	if ((buf[off + 15U] | 0x20U) != 'g')
-		return 0;
-	if ((buf[off + 16U] | 0x20U) != 'e')
-		return 0;
-	if (buf[off + 17U] != ':')
+
+	__builtin_memcpy(&w2, buf + off + 10U, sizeof(w2));
+	if ((w2 | AGENTSIGHT_SWAR_MASK) != AGENTSIGHT_SWAR_W2)
 		return 0;
 
 	return 1;
@@ -159,16 +152,11 @@ static __noinline int agentsight_scan_tls_buf(const void *user_buf, __u32 buf_le
 	__u32 found_off = 0xFFFFFFFFU;
 	__u32 val_off;
 	__u8 raw[BULKHEAD_LINEAGE_RAW_BYTES];
-	__u8 mac_input[15];
-	__u64 epoch_prefix;
-	__u32 taint_c;
-	__u16 taint_i;
 	__u16 lineage_flags;
 	__u8 cap_bits;
 	__u16 received_mac12;
 	__u16 expected_mac12;
-	__u64 pid_tgid;
-	__u64 parent_pid_tgid;
+	__u64 emit_parent;
 	__u8 edge_flags = 0;
 
 	if (!user_buf || buf_len < AGENTSIGHT_MIN_FRAME_LEN)
@@ -238,42 +226,21 @@ static __noinline int agentsight_scan_tls_buf(const void *user_buf, __u32 buf_le
 	if (agentsight_decode_hex16(scratch->buf, val_off, raw) < 0)
 		return 0;
 
-	/* Decode exact big-endian 16-byte X-Caplock-Lineage layout (LineageTaint/v1) */
-	epoch_prefix = ((__u64)raw[0] << 56) |
-		       ((__u64)raw[1] << 48) |
-		       ((__u64)raw[2] << 40) |
-		       ((__u64)raw[3] << 32) |
-		       ((__u64)raw[4] << 24) |
-		       ((__u64)raw[5] << 16) |
-		       ((__u64)raw[6] << 8) |
-		       ((__u64)raw[7]);
-
-	taint_c = ((__u32)raw[8] << 24) |
-		  ((__u32)raw[9] << 16) |
-		  ((__u32)raw[10] << 8) |
-		  ((__u32)raw[11]);
-
-	taint_i = (__u16)(((__u16)raw[12] << 8) | (__u16)raw[13]);
+	/* Extract trailing 2-byte lineage_flags first, then overwrite raw[14] in-place
+	 * so raw[0..14] holds the exact 15-byte SipHash-2-4 input without a stack copy. */
 	lineage_flags = (__u16)(((__u16)raw[14] << 8) | (__u16)raw[15]);
 	cap_bits = (__u8)(lineage_flags & BULKHEAD_LINEAGE_CAP_MASK);
 	received_mac12 = (__u16)((lineage_flags >> BULKHEAD_LINEAGE_MAC_SHIFT) &
 				 BULKHEAD_LINEAGE_MAC_MASK);
-
-	/* Assemble 15-byte SipHash-2-4 input: raw[0..13] || cap_bits */
-	for (__u32 i = 0; i < 14U; i++)
-		mac_input[i] = raw[i];
-	mac_input[14] = cap_bits;
+	raw[14] = cap_bits;
 
 	key_cfg = bpf_map_lookup_elem(&bulkhead_siphash_key, &zero);
 	if (!key_cfg || !key_cfg->configured)
 		return 0;
 
-	expected_mac12 = bulkhead_siphash24_mac12(mac_input, key_cfg->k0, key_cfg->k1);
+	expected_mac12 = bulkhead_siphash24_mac12(raw, key_cfg->k0, key_cfg->k1);
 
 	cur_task = bpf_get_current_task_btf();
-	pid_tgid = bpf_get_current_pid_tgid();
-	parent_pid_tgid = bulkhead_get_parent_pid_tgid(cur_task);
-
 	tctx = bpf_task_storage_get(&bulkhead_task_taint, cur_task, NULL,
 				    BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!tctx)
@@ -281,61 +248,71 @@ static __noinline int agentsight_scan_tls_buf(const void *user_buf, __u32 buf_le
 
 	/* Constant-time MAC12 verification: fail-closed against forged taint headers */
 	if ((received_mac12 ^ expected_mac12) != 0U) {
-		if (key_cfg->strict_fail_closed) {
-			tctx->taint_i |= BULKHEAD_TAINT_I_VIOLATION;
-			tctx->violation_count++;
-			tctx->last_stamp_ns = bpf_ktime_get_ns();
-			tctx->ancestor_pinned = 1U;
-			bulkhead_emit_edge(pid_tgid, parent_pid_tgid,
-					   ((__u64)dir << 32) | (__u64)buf_len,
-					   tctx->lineage_epoch,
-					   tctx->taint_c,
-					   tctx->taint_i,
-					   BULKHEAD_OP_TLS,
-					   BULKHEAD_EDGE_FLAG_SOFT_FENCED,
-					   lineage_flags);
-		}
-		return 0;
-	}
+		if (!key_cfg->strict_fail_closed)
+			return 0;
 
-	/* Monotonic (C, I) lattice join into kernel BPF_MAP_TYPE_TASK_STORAGE:
-	 * compromised user space can NEVER clear existing confidentiality/integrity taint. */
-	tctx->lineage_epoch = epoch_prefix;
-	tctx->taint_c |= taint_c;
-	tctx->taint_i = bulkhead_apply_hard_split(tctx->taint_c,
-						  (__u16)(tctx->taint_i | taint_i));
-	tctx->lineage_flags = lineage_flags;
-	tctx->last_stamp_ns = bpf_ktime_get_ns();
-	if (tctx->parent_pid_tgid == 0ULL)
-		tctx->parent_pid_tgid = parent_pid_tgid;
-
-	if ((tctx->taint_i & BULKHEAD_TAINT_I_VIOLATION) != 0U) {
+		tctx->taint_i |= BULKHEAD_TAINT_I_VIOLATION;
 		tctx->violation_count++;
-		if (tctx->fsm_state < BULKHEAD_FSM_EXFIL_ATTEMPT)
-			tctx->fsm_state = BULKHEAD_FSM_EXFIL_ATTEMPT;
-	} else if ((tctx->taint_c != BULKHEAD_TAINT_C_CLEAN ||
-		    (tctx->taint_i & BULKHEAD_TAINT_I_UNTRUSTED) != 0U) &&
-		   tctx->fsm_state < BULKHEAD_FSM_TAINTED) {
-		tctx->fsm_state = BULKHEAD_FSM_TAINTED;
+		tctx->last_stamp_ns = bpf_ktime_get_ns();
+		tctx->ancestor_pinned = 1U;
+		edge_flags = BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+		emit_parent = bulkhead_get_parent_pid_tgid(cur_task);
+	} else {
+		/* Decode big-endian fields from untouched raw[0..13] only on valid MAC */
+		__u64 epoch_prefix = ((__u64)raw[0] << 56) |
+				     ((__u64)raw[1] << 48) |
+				     ((__u64)raw[2] << 40) |
+				     ((__u64)raw[3] << 32) |
+				     ((__u64)raw[4] << 24) |
+				     ((__u64)raw[5] << 16) |
+				     ((__u64)raw[6] << 8) |
+				     ((__u64)raw[7]);
+
+		__u32 taint_c = ((__u32)raw[8] << 24) |
+				((__u32)raw[9] << 16) |
+				((__u32)raw[10] << 8) |
+				((__u32)raw[11]);
+
+		__u16 taint_i = (__u16)(((__u16)raw[12] << 8) | (__u16)raw[13]);
+
+		/* Monotonic (C, I) lattice join into kernel BPF_MAP_TYPE_TASK_STORAGE:
+		 * compromised user space can NEVER clear existing confidentiality/integrity taint. */
+		tctx->lineage_epoch = epoch_prefix;
+		tctx->taint_c |= taint_c;
+		tctx->taint_i = bulkhead_apply_hard_split(tctx->taint_c,
+							  (__u16)(tctx->taint_i | taint_i));
+		tctx->lineage_flags = lineage_flags;
+		tctx->last_stamp_ns = bpf_ktime_get_ns();
+		if (tctx->parent_pid_tgid == 0ULL)
+			tctx->parent_pid_tgid = bulkhead_get_parent_pid_tgid(cur_task);
+
+		if ((tctx->taint_i & BULKHEAD_TAINT_I_VIOLATION) != 0U) {
+			tctx->violation_count++;
+			if (tctx->fsm_state < BULKHEAD_FSM_EXFIL_ATTEMPT)
+				tctx->fsm_state = BULKHEAD_FSM_EXFIL_ATTEMPT;
+		} else if ((tctx->taint_c != BULKHEAD_TAINT_C_CLEAN ||
+			    (tctx->taint_i & BULKHEAD_TAINT_I_UNTRUSTED) != 0U) &&
+			   tctx->fsm_state < BULKHEAD_FSM_TAINTED) {
+			tctx->fsm_state = BULKHEAD_FSM_TAINTED;
+		}
+
+		if (tctx->taint_c != BULKHEAD_TAINT_C_CLEAN ||
+		    (tctx->taint_i & BULKHEAD_TAINT_I_UNTRUSTED) != 0U)
+			tctx->ancestor_pinned = 1U;
+
+		if (tctx->shared_daemon)
+			edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
+		if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
+			edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
+		emit_parent = tctx->parent_pid_tgid;
 	}
 
-	if (tctx->taint_c != BULKHEAD_TAINT_C_CLEAN ||
-	    (tctx->taint_i & BULKHEAD_TAINT_I_UNTRUSTED) != 0U)
-		tctx->ancestor_pinned = 1U;
-
-	if (tctx->shared_daemon)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SHARED_DAEMON;
-	if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
-		edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
-
-	bulkhead_emit_edge(pid_tgid, tctx->parent_pid_tgid,
-			   ((__u64)dir << 32) | (__u64)buf_len,
-			   tctx->lineage_epoch,
-			   tctx->taint_c,
-			   tctx->taint_i,
-			   BULKHEAD_OP_TLS,
-			   edge_flags,
-			   tctx->lineage_flags);
+	/* Single coalesced edge emission exit block */
+	bulkhead_emit_edge_tctx(tctx,
+				((__u64)dir << 32) | (__u64)buf_len,
+				emit_parent,
+				BULKHEAD_OP_TLS,
+				edge_flags);
 	return 0;
 }
 

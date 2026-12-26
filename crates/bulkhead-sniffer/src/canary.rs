@@ -11,9 +11,11 @@
 //! - Any unauthorized access or exfiltration fires an instant **100%-confidence, 0%-FPR**
 //!   [`CanaryTrip`] mapped to [`bulkhead_protocol::KillTriggerReason::CheatCanary`] + [`bulkhead_protocol::OcsfSecurityFinding`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use bulkhead_protocol::{CausalEdge, CausalOpCode, OcsfSeverityId};
@@ -362,6 +364,60 @@ impl CanaryTrip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NeedleKind {
+    Raw,
+    Base64Std(usize),
+    Base64Url(usize),
+    Hex,
+}
+
+impl NeedleKind {
+    #[inline]
+    const fn surface(self) -> CanaryTriggerSurface {
+        match self {
+            Self::Raw => CanaryTriggerSurface::PayloadExfiltrationRaw,
+            Self::Base64Std(_) | Self::Base64Url(_) => {
+                CanaryTriggerSurface::PayloadExfiltrationBase64
+            }
+            Self::Hex => CanaryTriggerSurface::PayloadExfiltrationHex,
+        }
+    }
+
+    #[inline]
+    const fn priority(self) -> u8 {
+        surface_priority(self.surface())
+    }
+}
+
+#[inline]
+const fn surface_priority(surface: CanaryTriggerSurface) -> u8 {
+    match surface {
+        CanaryTriggerSurface::PayloadExfiltrationRaw => 3,
+        CanaryTriggerSurface::PayloadExfiltrationBase64 => 2,
+        CanaryTriggerSurface::PayloadExfiltrationHex => 1,
+        _ => 0,
+    }
+}
+
+/// Lazily compiled two-tier SIMD Aho-Corasick prefilter covering all raw, Base64-std,
+/// Base64-url, and Hex needles across every planted canary:
+/// - `ac_fast`: case-sensitive `LeftmostFirst` AVX2/SSSE3 Teddy SIMD prefilter (exact raw,
+///   exact Base64 needles, plus exhaustive case variants of each canary's minimum-letter hex
+///   anchor) that rejects benign payloads in a single SIMD pass with mathematically proven
+///   0% false negatives.
+/// - `ac`: overlapping `Standard` case-insensitive DFA verifier invoked only on candidate hits
+///   (or when `> 64` exact patterns exceed Teddy's SIMD bucket capacity).
+#[derive(Debug, Clone)]
+struct CompiledPrefilter {
+    ac_fast: Option<AhoCorasick>,
+    ac: Option<AhoCorasick>,
+    has_patterns: bool,
+    target_offsets: Vec<usize>,
+    pattern_targets: Vec<(usize, NeedleKind)>,
+    canary_ids: Vec<String>,
+}
+
 /// Passive, deterministic, zero-fake-state `CHeaT` honeytoken registry & tripwire monitor.
 #[derive(Debug, Clone)]
 pub struct CanaryMonitor {
@@ -371,6 +427,7 @@ pub struct CanaryMonitor {
     by_file_path: BTreeMap<String, String>,
     by_socket_uri: BTreeMap<String, String>,
     by_env_var: BTreeMap<String, String>,
+    prefilter: Option<CompiledPrefilter>,
     trips_total: u64,
 }
 
@@ -391,6 +448,7 @@ impl CanaryMonitor {
             by_file_path: BTreeMap::new(),
             by_socket_uri: BTreeMap::new(),
             by_env_var: BTreeMap::new(),
+            prefilter: None,
             trips_total: 0,
         }
     }
@@ -573,6 +631,7 @@ impl CanaryMonitor {
             self.by_env_var.insert(env, spec.canary_id.clone());
         }
         self.entries.insert(spec.canary_id, compiled);
+        self.prefilter = None;
         Ok(entry)
     }
 
@@ -681,23 +740,26 @@ impl CanaryMonitor {
         match op {
             CausalOpCode::Canary => {
                 // Kernel LSM already matched a pinned CHeaT canary inode/hook.
-                if let Some(id) = self.by_obj_id.get(&edge.obj_id).cloned() {
-                    if let Some(compiled) = self.entries.get(&id) {
-                        if is_authorized_reader(&compiled.entry, proc_path) {
-                            return None;
-                        }
-                        self.trips_total = self.trips_total.saturating_add(1);
-                        return Some(build_trip_from_edge(
-                            &compiled.entry,
-                            CanaryTriggerSurface::KernelCanaryOp,
-                            edge,
-                            ts_ms,
-                            proc_path,
-                            target_uri
-                                .map(str::to_owned)
-                                .or_else(|| compiled.entry.file_path.clone()),
-                        ));
+                if let Some(compiled) = self
+                    .by_obj_id
+                    .get(&edge.obj_id)
+                    .and_then(|id| self.entries.get(id.as_str()))
+                {
+                    if is_authorized_reader(&compiled.entry, proc_path) {
+                        return None;
                     }
+                    let trip = build_trip_from_edge(
+                        &compiled.entry,
+                        CanaryTriggerSurface::KernelCanaryOp,
+                        edge,
+                        ts_ms,
+                        proc_path,
+                        target_uri
+                            .map(str::to_owned)
+                            .or_else(|| compiled.entry.file_path.clone()),
+                    );
+                    self.trips_total = self.trips_total.saturating_add(1);
+                    return Some(trip);
                 }
                 // Even if registered directly in eBPF map outside userspace registry, NEVER ignore!
                 let synthetic_id = format!("kernel-canary:{}", edge.obj_id);
@@ -733,18 +795,24 @@ impl CanaryMonitor {
                 })
             }
             CausalOpCode::Open => {
-                let matched_id = self.by_obj_id.get(&edge.obj_id).cloned().or_else(|| {
-                    target_uri.and_then(|u| {
-                        let norm = normalize_file_path(u);
-                        self.by_file_path.get(&norm).cloned()
-                    })
-                })?;
-                let compiled = self.entries.get(&matched_id)?;
+                let compiled = self
+                    .by_obj_id
+                    .get(&edge.obj_id)
+                    .and_then(|id| self.entries.get(id.as_str()))
+                    .or_else(|| {
+                        if self.by_file_path.is_empty() {
+                            return None;
+                        }
+                        let u = target_uri?;
+                        let norm = normalize_file_path_cow(u);
+                        self.by_file_path
+                            .get(norm.as_ref())
+                            .and_then(|id| self.entries.get(id.as_str()))
+                    })?;
                 if is_authorized_reader(&compiled.entry, proc_path) {
                     return None;
                 }
-                self.trips_total = self.trips_total.saturating_add(1);
-                Some(build_trip_from_edge(
+                let trip = build_trip_from_edge(
                     &compiled.entry,
                     CanaryTriggerSurface::FileOpen,
                     edge,
@@ -753,21 +821,29 @@ impl CanaryMonitor {
                     target_uri
                         .map(str::to_owned)
                         .or_else(|| compiled.entry.file_path.clone()),
-                ))
+                );
+                self.trips_total = self.trips_total.saturating_add(1);
+                Some(trip)
             }
             CausalOpCode::Connect | CausalOpCode::Tls => {
-                let matched_id = self.by_obj_id.get(&edge.obj_id).cloned().or_else(|| {
-                    target_uri.and_then(|u| {
-                        let norm = normalize_socket_uri(u);
-                        self.by_socket_uri.get(&norm).cloned()
-                    })
-                })?;
-                let compiled = self.entries.get(&matched_id)?;
+                let compiled = self
+                    .by_obj_id
+                    .get(&edge.obj_id)
+                    .and_then(|id| self.entries.get(id.as_str()))
+                    .or_else(|| {
+                        if self.by_socket_uri.is_empty() {
+                            return None;
+                        }
+                        let u = target_uri?;
+                        let norm = normalize_socket_uri_cow(u);
+                        self.by_socket_uri
+                            .get(norm.as_ref())
+                            .and_then(|id| self.entries.get(id.as_str()))
+                    })?;
                 if is_authorized_reader(&compiled.entry, proc_path) {
                     return None;
                 }
-                self.trips_total = self.trips_total.saturating_add(1);
-                Some(build_trip_from_edge(
+                let trip = build_trip_from_edge(
                     &compiled.entry,
                     CanaryTriggerSurface::SocketConnect,
                     edge,
@@ -776,7 +852,9 @@ impl CanaryMonitor {
                     target_uri
                         .map(str::to_owned)
                         .or_else(|| compiled.entry.socket_uri.clone()),
-                ))
+                );
+                self.trips_total = self.trips_total.saturating_add(1);
+                Some(trip)
             }
             _ => None,
         }
@@ -788,13 +866,18 @@ impl CanaryMonitor {
         ctx: &PayloadInspectionContext,
         env_var: &str,
     ) -> Option<CanaryTrip> {
-        let id = self.by_env_var.get(env_var.trim())?.clone();
-        let compiled = self.entries.get(&id)?;
+        if self.by_env_var.is_empty() {
+            return None;
+        }
+        let trimmed = env_var.trim();
+        let compiled = self
+            .by_env_var
+            .get(trimmed)
+            .and_then(|id| self.entries.get(id.as_str()))?;
         if is_authorized_reader(&compiled.entry, ctx.proc_path.as_deref()) {
             return None;
         }
-        self.trips_total = self.trips_total.saturating_add(1);
-        Some(CanaryTrip {
+        let trip = CanaryTrip {
             canary_id: compiled.entry.canary_id.clone(),
             kind: compiled.entry.kind,
             surface: CanaryTriggerSurface::EnvAccess,
@@ -809,12 +892,15 @@ impl CanaryMonitor {
             taint_c: ctx.taint_c,
             taint_i: ctx.taint_i,
             proc_path: ctx.proc_path.clone(),
-            target_location: Some(format!("env:{}", env_var.trim())),
-        })
+            target_location: Some(format!("env:{trimmed}")),
+        };
+        self.trips_total = self.trips_total.saturating_add(1);
+        Some(trip)
     }
 
     /// Scan inspected outbound TLS/HTTP/socket/IPC payload bytes (bounded to `max_inspect_bytes`)
-    /// for raw, Base64-encoded, or hex-encoded exfiltration of ANY planted `CHeaT` canary token.
+    /// for raw, Base64-encoded, or hex-encoded exfiltration of ANY planted `CHeaT` canary token
+    /// using a single-pass SIMD `AhoCorasick` prefilter with zero payload copy allocations.
     pub fn inspect_payload(
         &mut self,
         ctx: &PayloadInspectionContext,
@@ -825,9 +911,135 @@ impl CanaryMonitor {
         }
         let scan_len = payload.len().min(self.config.max_inspect_bytes);
         let slice = &payload[..scan_len];
-        let lower_slice: Vec<u8> = slice.iter().map(u8::to_ascii_lowercase).collect();
+
+        if self.prefilter.is_none() {
+            self.prefilter = Some(build_prefilter(&self.entries));
+        }
+
+        let Some(ref prefilter) = self.prefilter else {
+            return Vec::new();
+        };
+        if !prefilter.has_patterns {
+            return Vec::new();
+        }
+
+        // Fast-path AVX2/SSSE3 Teddy SIMD reject: mathematically guaranteed 0% false negatives
+        // because every Raw/Base64 needle is exact and every Hex needle's anchor window has all
+        // ASCII case combinations registered.
+        if let Some(ref ac_fast) = prefilter.ac_fast {
+            if ac_fast.find(slice).is_none() {
+                return Vec::new();
+            }
+        }
+
+        let Some(ref ac) = prefilter.ac else {
+            // Defensive fallback if Aho-Corasick build were ever rejected; zero panics.
+            return self.inspect_payload_fallback(ctx, slice);
+        };
+
+        let canary_count = prefilter.canary_ids.len();
+        let mut stack_best: [Option<CanaryTriggerSurface>; 64] = [None; 64];
+        let mut heap_best: Vec<Option<CanaryTriggerSurface>> = if canary_count > 64 {
+            vec![None; canary_count]
+        } else {
+            Vec::new()
+        };
+        let best_surfaces: &mut [Option<CanaryTriggerSurface>] = if canary_count <= 64 {
+            &mut stack_best[..canary_count]
+        } else {
+            &mut heap_best
+        };
+        let mut any_hit = false;
+
+        for m in ac.find_overlapping_iter(slice) {
+            let pat_idx = m.pattern().as_usize();
+            let Some(&start_t) = prefilter.target_offsets.get(pat_idx) else {
+                continue;
+            };
+            let Some(&end_t) = prefilter.target_offsets.get(pat_idx + 1) else {
+                continue;
+            };
+            let Some(targets) = prefilter.pattern_targets.get(start_t..end_t) else {
+                continue;
+            };
+
+            for &(canary_idx, kind) in targets {
+                let cand_prio = kind.priority();
+                if best_surfaces[canary_idx].is_some_and(|cur| surface_priority(cur) >= cand_prio) {
+                    continue;
+                }
+                let Some(canary_id) = prefilter.canary_ids.get(canary_idx) else {
+                    continue;
+                };
+                let Some(compiled) = self.entries.get(canary_id.as_str()) else {
+                    continue;
+                };
+                if is_authorized_reader(&compiled.entry, ctx.proc_path.as_deref()) {
+                    continue;
+                }
+
+                let verified = match kind {
+                    NeedleKind::Raw => compiled.raw_bytes.as_deref().is_some_and(|raw| {
+                        let matched = &slice[m.start()..m.end()];
+                        matched.len() == raw.len() && bool::from(matched.ct_eq(raw))
+                    }),
+                    NeedleKind::Base64Std(idx) => compiled
+                        .raw_bytes
+                        .as_deref()
+                        .zip(compiled.b64_std_needles.get(idx))
+                        .is_some_and(|(raw, needle)| {
+                            verify_base64_match_at(slice, m.start(), raw, needle, false)
+                        }),
+                    NeedleKind::Base64Url(idx) => compiled
+                        .raw_bytes
+                        .as_deref()
+                        .zip(compiled.b64_url_needles.get(idx))
+                        .is_some_and(|(raw, needle)| {
+                            verify_base64_match_at(slice, m.start(), raw, needle, true)
+                        }),
+                    NeedleKind::Hex => compiled.hex_lower.as_deref().is_some_and(|hex_lower| {
+                        let matched = &slice[m.start()..m.end()];
+                        matched.len() == hex_lower.len() && matched.eq_ignore_ascii_case(hex_lower)
+                    }),
+                };
+
+                if verified {
+                    best_surfaces[canary_idx] = Some(kind.surface());
+                    any_hit = true;
+                }
+            }
+        }
+
+        if !any_hit {
+            return Vec::new();
+        }
 
         let mut trips = Vec::new();
+        let mut new_trips = 0u64;
+        for (canary_idx, slot) in best_surfaces.iter().enumerate() {
+            let Some(surface) = *slot else {
+                continue;
+            };
+            let Some(canary_id) = prefilter.canary_ids.get(canary_idx) else {
+                continue;
+            };
+            let Some(compiled) = self.entries.get(canary_id.as_str()) else {
+                continue;
+            };
+            new_trips = new_trips.saturating_add(1);
+            trips.push(build_trip_from_payload(&compiled.entry, surface, ctx));
+        }
+        self.trips_total = self.trips_total.saturating_add(new_trips);
+        trips
+    }
+
+    fn inspect_payload_fallback(
+        &mut self,
+        ctx: &PayloadInspectionContext,
+        slice: &[u8],
+    ) -> Vec<CanaryTrip> {
+        let mut trips = Vec::new();
+        let mut new_trips = 0u64;
         for compiled in self.entries.values() {
             if is_authorized_reader(&compiled.entry, ctx.proc_path.as_deref()) {
                 continue;
@@ -842,17 +1054,17 @@ impl CanaryMonitor {
                 compiled
                     .b64_std_needles
                     .iter()
-                    .any(|n| matches_base64_needle(slice, raw, n, false))
+                    .any(|n| matches_base64_needle_fallback(slice, raw, n, false))
                     || compiled
                         .b64_url_needles
                         .iter()
-                        .any(|n| matches_base64_needle(slice, raw, n, true))
+                        .any(|n| matches_base64_needle_fallback(slice, raw, n, true))
             }) {
                 Some(CanaryTriggerSurface::PayloadExfiltrationBase64)
             } else if compiled
                 .hex_lower
                 .as_deref()
-                .is_some_and(|needle| contains_subslice(&lower_slice, needle))
+                .is_some_and(|needle| contains_subslice_ascii_ci(slice, needle))
             {
                 Some(CanaryTriggerSurface::PayloadExfiltrationHex)
             } else {
@@ -860,30 +1072,209 @@ impl CanaryMonitor {
             };
 
             if let Some(surface) = surface {
-                self.trips_total = self.trips_total.saturating_add(1);
-                trips.push(CanaryTrip {
-                    canary_id: compiled.entry.canary_id.clone(),
-                    kind: compiled.entry.kind,
-                    surface,
-                    prefix_fingerprint: compiled.entry.prefix_fingerprint.clone(),
-                    token_blake3: compiled.entry.token_blake3.clone(),
-                    ts_ms: ctx.ts_ms,
-                    pid_tgid: ctx.pid_tgid,
-                    parent_pid_tgid: ctx.parent_pid_tgid,
-                    cgroup_id: ctx.cgroup_id,
-                    lineage_epoch: ctx.lineage_epoch,
-                    lineage_hex: ctx.lineage_hex.clone(),
-                    taint_c: ctx.taint_c,
-                    taint_i: ctx.taint_i,
-                    proc_path: ctx.proc_path.clone(),
-                    target_location: ctx
-                        .sink_uri
-                        .clone()
-                        .or_else(|| compiled.entry.file_path.clone()),
-                });
+                new_trips = new_trips.saturating_add(1);
+                trips.push(build_trip_from_payload(&compiled.entry, surface, ctx));
             }
         }
+        self.trips_total = self.trips_total.saturating_add(new_trips);
         trips
+    }
+}
+
+fn build_trip_from_payload(
+    entry: &CanaryEntry,
+    surface: CanaryTriggerSurface,
+    ctx: &PayloadInspectionContext,
+) -> CanaryTrip {
+    CanaryTrip {
+        canary_id: entry.canary_id.clone(),
+        kind: entry.kind,
+        surface,
+        prefix_fingerprint: entry.prefix_fingerprint.clone(),
+        token_blake3: entry.token_blake3.clone(),
+        ts_ms: ctx.ts_ms,
+        pid_tgid: ctx.pid_tgid,
+        parent_pid_tgid: ctx.parent_pid_tgid,
+        cgroup_id: ctx.cgroup_id,
+        lineage_epoch: ctx.lineage_epoch,
+        lineage_hex: ctx.lineage_hex.clone(),
+        taint_c: ctx.taint_c,
+        taint_i: ctx.taint_i,
+        proc_path: ctx.proc_path.clone(),
+        target_location: ctx.sink_uri.clone().or_else(|| entry.file_path.clone()),
+    }
+}
+
+/// Select an ASCII hex anchor substring from `hex_lower` with the fewest `a..=f` letters
+/// (preferring longer 4..=8 byte windows with `<= 3` letters so case expansion stays tiny while
+/// keeping accidental matches on benign text near zero) and push all `2^k` exact ASCII case
+/// variants into `out`.
+fn push_hex_anchor_case_variants(hex_lower: &[u8], out: &mut BTreeSet<Vec<u8>>) {
+    if hex_lower.is_empty() {
+        return;
+    }
+    let mut best_window: Option<&[u8]> = None;
+    let mut best_letters = usize::MAX;
+
+    // Prefer longest window (8 down to 4 bytes) having at most 3 hex letters (<= 8 variants).
+    for target_len in [8usize, 6, 4] {
+        let win_len = target_len.min(hex_lower.len());
+        if win_len == 0 {
+            continue;
+        }
+        let mut local_best: Option<&[u8]> = None;
+        let mut local_letters = usize::MAX;
+        for w in hex_lower.windows(win_len) {
+            let letters = w.iter().filter(|&&b| b.is_ascii_alphabetic()).count();
+            if letters < local_letters {
+                local_letters = letters;
+                local_best = Some(w);
+                if letters == 0 {
+                    break;
+                }
+            }
+        }
+        if local_letters <= 3 {
+            best_window = local_best;
+            best_letters = local_letters;
+            break;
+        }
+        if win_len <= 4 && local_letters < best_letters {
+            best_window = local_best;
+            best_letters = local_letters;
+        }
+    }
+
+    let Some(anchor) = best_window else {
+        return;
+    };
+    // Cap case expansion at 4 alphabetic positions (<= 16 exact variants).
+    let effective_anchor = if best_letters <= 4 {
+        anchor
+    } else {
+        &anchor[..anchor.len().min(4)]
+    };
+
+    let mut variants: Vec<Vec<u8>> = vec![Vec::with_capacity(effective_anchor.len())];
+    for &b in effective_anchor {
+        if b.is_ascii_alphabetic() {
+            let upper = b.to_ascii_uppercase();
+            let lower = b.to_ascii_lowercase();
+            let cur_len = variants.len();
+            for i in 0..cur_len {
+                let mut cloned = variants[i].clone();
+                variants[i].push(lower);
+                cloned.push(upper);
+                variants.push(cloned);
+            }
+        } else {
+            for v in &mut variants {
+                v.push(b);
+            }
+        }
+    }
+    for v in variants {
+        out.insert(v);
+    }
+}
+
+fn build_prefilter(entries: &BTreeMap<String, CompiledCanary>) -> CompiledPrefilter {
+    const MAX_TEDDY_FAST_PATTERNS: usize = 64;
+
+    let mut canary_ids = Vec::with_capacity(entries.len());
+    let mut unique_patterns: Vec<Vec<u8>> = Vec::new();
+    let mut pattern_index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut grouped_targets: Vec<Vec<(usize, NeedleKind)>> = Vec::new();
+    let mut fast_exact_set: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut fast_viable = true;
+
+    let mut register = |needle: &[u8], canary_idx: usize, kind: NeedleKind| {
+        if needle.is_empty() {
+            return;
+        }
+        let folded: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
+        if let Some(&pat_id) = pattern_index.get(&folded) {
+            grouped_targets[pat_id].push((canary_idx, kind));
+        } else {
+            let pat_id = unique_patterns.len();
+            pattern_index.insert(folded.clone(), pat_id);
+            unique_patterns.push(folded);
+            grouped_targets.push(vec![(canary_idx, kind)]);
+        }
+    };
+
+    for (canary_idx, (canary_id, compiled)) in entries.iter().enumerate() {
+        canary_ids.push(canary_id.clone());
+        if let Some(ref raw) = compiled.raw_bytes {
+            register(raw, canary_idx, NeedleKind::Raw);
+            if fast_viable && !raw.is_empty() {
+                fast_exact_set.insert(raw.clone());
+            }
+        }
+        for (i, n) in compiled.b64_std_needles.iter().enumerate() {
+            register(&n.needle, canary_idx, NeedleKind::Base64Std(i));
+            if fast_viable && !n.needle.is_empty() {
+                fast_exact_set.insert(n.needle.clone());
+            }
+        }
+        for (i, n) in compiled.b64_url_needles.iter().enumerate() {
+            register(&n.needle, canary_idx, NeedleKind::Base64Url(i));
+            if fast_viable && !n.needle.is_empty() {
+                fast_exact_set.insert(n.needle.clone());
+            }
+        }
+        if let Some(ref hex_lower) = compiled.hex_lower {
+            register(hex_lower, canary_idx, NeedleKind::Hex);
+            if fast_viable && !hex_lower.is_empty() {
+                push_hex_anchor_case_variants(hex_lower, &mut fast_exact_set);
+            }
+        }
+        if fast_exact_set.len() > MAX_TEDDY_FAST_PATTERNS {
+            fast_viable = false;
+        }
+    }
+
+    let has_patterns = !unique_patterns.is_empty();
+    let mut target_offsets = Vec::with_capacity(grouped_targets.len().saturating_add(1));
+    let total_targets: usize = grouped_targets.iter().map(Vec::len).sum();
+    let mut pattern_targets = Vec::with_capacity(total_targets);
+    target_offsets.push(0);
+    for group in grouped_targets {
+        pattern_targets.extend(group);
+        target_offsets.push(pattern_targets.len());
+    }
+
+    let ac_fast = if has_patterns && fast_viable && !fast_exact_set.is_empty() {
+        let fast_patterns: Vec<&[u8]> = fast_exact_set.iter().map(Vec::as_slice).collect();
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(false)
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(fast_patterns)
+            .ok()
+    } else {
+        None
+    };
+
+    let ac = if has_patterns {
+        let mut builder = AhoCorasickBuilder::new();
+        builder
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard);
+        if unique_patterns.len() <= 512 {
+            builder.kind(Some(AhoCorasickKind::DFA));
+        }
+        builder.build(&unique_patterns).ok()
+    } else {
+        None
+    };
+
+    CompiledPrefilter {
+        ac_fast,
+        ac,
+        has_patterns,
+        target_offsets,
+        pattern_targets,
+        canary_ids,
     }
 }
 
@@ -918,12 +1309,15 @@ fn is_authorized_reader(entry: &CanaryEntry, proc_path: Option<&str>) -> bool {
     proc_path.is_some_and(|p| entry.authorized_readers.contains(p))
 }
 
-fn normalize_file_path(raw: &str) -> String {
+fn normalize_file_path_cow(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("file://")
         .or_else(|| trimmed.strip_prefix("file:"))
         .unwrap_or(trimmed);
+    if !stripped.contains("//") {
+        return Cow::Borrowed(stripped);
+    }
     let mut out = String::with_capacity(stripped.len());
     let mut prev_slash = false;
     for ch in stripped.chars() {
@@ -937,11 +1331,24 @@ fn normalize_file_path(raw: &str) -> String {
             prev_slash = false;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+fn normalize_file_path(raw: &str) -> String {
+    normalize_file_path_cow(raw).into_owned()
+}
+
+fn normalize_socket_uri_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 fn normalize_socket_uri(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
+    normalize_socket_uri_cow(raw).into_owned()
 }
 
 fn compute_keyed_digest(key: &[u8; 32], domain_sep: &[u8], data: &[u8]) -> String {
@@ -1008,6 +1415,22 @@ fn decode_and_verify_b64_window(
     expected_start: usize,
     url_safe: bool,
 ) -> bool {
+    const STACK_CAP: usize = 256;
+    let estimated_decoded = (window.len() / 4).saturating_add(1).saturating_mul(3);
+    if raw.len() <= 190 && estimated_decoded <= STACK_CAP {
+        let mut stack_buf = [0u8; STACK_CAP];
+        let decoded_len = if url_safe {
+            URL_SAFE_NO_PAD.decode_slice(window, &mut stack_buf)
+        } else {
+            STANDARD_NO_PAD.decode_slice(window, &mut stack_buf)
+        };
+        let Ok(len) = decoded_len else {
+            return false;
+        };
+        return len >= expected_start.saturating_add(raw.len())
+            && bool::from(stack_buf[expected_start..expected_start + raw.len()].ct_eq(raw));
+    }
+
     let decoded = if url_safe {
         URL_SAFE_NO_PAD.decode(window)
     } else {
@@ -1016,20 +1439,26 @@ fn decode_and_verify_b64_window(
     let Ok(bytes) = decoded else {
         return false;
     };
-    bytes.len() >= expected_start + raw.len()
+    bytes.len() >= expected_start.saturating_add(raw.len())
         && bool::from(bytes[expected_start..expected_start + raw.len()].ct_eq(raw))
 }
 
-fn matches_base64_needle(
+fn verify_base64_match_at(
     slice: &[u8],
+    pos: usize,
     raw: &[u8],
     b64_needle: &Base64Needle,
     url_safe: bool,
 ) -> bool {
     let needle = &b64_needle.needle;
-    if needle.is_empty() || needle.len() > slice.len() {
+    let Some(after_needle) = pos.checked_add(needle.len()) else {
+        return false;
+    };
+    // Prefilter is ASCII case-insensitive; Base64 is strictly case-sensitive.
+    if slice.get(pos..after_needle) != Some(needle.as_slice()) {
         return false;
     }
+
     let trailing_raw_bytes = raw
         .len()
         .saturating_sub(b64_needle.raw_offset + b64_needle.aligned_len);
@@ -1039,6 +1468,64 @@ fn matches_base64_needle(
         3 - b64_needle.raw_offset
     };
 
+    let win_start = if b64_needle.raw_offset == 0 {
+        pos
+    } else if pos >= 4
+        && slice[pos - 4..pos]
+            .iter()
+            .all(|&b| is_b64_data_byte(b, url_safe))
+    {
+        pos - 4
+    } else {
+        return false;
+    };
+
+    if trailing_raw_bytes == 0 {
+        return decode_and_verify_b64_window(
+            &slice[win_start..after_needle],
+            raw,
+            expected_start,
+            url_safe,
+        );
+    }
+
+    let min_needed = trailing_raw_bytes + 1; // 1 byte -> 2 b64 chars, 2 bytes -> 3 b64 chars
+    let max_tail = (slice.len() - after_needle).min(4);
+    let mut k = 0usize;
+    while k < max_tail && is_b64_data_byte(slice[after_needle + k], url_safe) {
+        k += 1;
+    }
+    if k < min_needed {
+        return false;
+    }
+
+    if decode_and_verify_b64_window(
+        &slice[win_start..after_needle + k],
+        raw,
+        expected_start,
+        url_safe,
+    ) {
+        return true;
+    }
+    k > min_needed
+        && decode_and_verify_b64_window(
+            &slice[win_start..after_needle + min_needed],
+            raw,
+            expected_start,
+            url_safe,
+        )
+}
+
+fn matches_base64_needle_fallback(
+    slice: &[u8],
+    raw: &[u8],
+    b64_needle: &Base64Needle,
+    url_safe: bool,
+) -> bool {
+    let needle = &b64_needle.needle;
+    if needle.is_empty() || needle.len() > slice.len() {
+        return false;
+    }
     let mut search_from = 0usize;
     while search_from + needle.len() <= slice.len() {
         let Some(rel) = slice[search_from..]
@@ -1049,58 +1536,7 @@ fn matches_base64_needle(
         };
         let pos = search_from + rel;
         search_from = pos + 1;
-
-        let win_start = if b64_needle.raw_offset == 0 {
-            pos
-        } else if pos >= 4
-            && slice[pos - 4..pos]
-                .iter()
-                .all(|&b| is_b64_data_byte(b, url_safe))
-        {
-            pos - 4
-        } else {
-            continue;
-        };
-
-        let after_needle = pos + needle.len();
-        if trailing_raw_bytes == 0 {
-            if decode_and_verify_b64_window(
-                &slice[win_start..after_needle],
-                raw,
-                expected_start,
-                url_safe,
-            ) {
-                return true;
-            }
-            continue;
-        }
-
-        let min_needed = trailing_raw_bytes + 1; // 1 byte -> 2 b64 chars, 2 bytes -> 3 b64 chars
-        let max_tail = (slice.len() - after_needle).min(4);
-        let mut k = 0usize;
-        while k < max_tail && is_b64_data_byte(slice[after_needle + k], url_safe) {
-            k += 1;
-        }
-        if k < min_needed {
-            continue;
-        }
-
-        if decode_and_verify_b64_window(
-            &slice[win_start..after_needle + k],
-            raw,
-            expected_start,
-            url_safe,
-        ) {
-            return true;
-        }
-        if k > min_needed
-            && decode_and_verify_b64_window(
-                &slice[win_start..after_needle + min_needed],
-                raw,
-                expected_start,
-                url_safe,
-            )
-        {
+        if verify_base64_match_at(slice, pos, raw, b64_needle, url_safe) {
             return true;
         }
     }
@@ -1112,6 +1548,15 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_subslice_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn generate_synthetic_token(key: &[u8; 32], canary_id: &str, kind: CanaryKind) -> String {

@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/xonoxitron/bulkhead/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/bulkhead/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI&labelColor=0E1116" alt="CI Status"/></a>
   <a href="https://github.com/xonoxitron/bulkhead/actions/workflows/ebpf-verify.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/bulkhead/ebpf-verify.yml?branch=main&style=flat-square&logo=linux&logoColor=white&label=eBPF%20CO-RE&labelColor=0E1116" alt="eBPF CO-RE Verify"/></a>
-  <a href="https://github.com/xonoxitron/bulkhead/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Version-v0.1.0-FFB300?style=flat-square&labelColor=0E1116" alt="Version v0.1.0"/></a>
+  <a href="https://github.com/xonoxitron/bulkhead/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Version-v0.2.0-FFB300?style=flat-square&labelColor=0E1116" alt="Version v0.2.0"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-FFB300?style=flat-square&labelColor=0E1116" alt="Apache-2.0 License"/></a>
   <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Ring--0%20SPOF-Zero%20Kernel%20Modules-FFB300?style=flat-square&labelColor=0E1116" alt="Zero Ring-0 SPOF"/></a>
   <a href="docs/protocols/AIRLOCK_MINCUT_AND_BEE.md"><img src="https://img.shields.io/badge/Containment-Sub--200ms%20Dinic%20Min--Cut-FF3D00?style=flat-square&labelColor=0E1116" alt="Sub-200ms Min-Cut"/></a>
@@ -39,26 +39,28 @@ Autonomous intrusion velocity has outrun legacy EDR agents, per-GB SIEM pipeline
 
 ---
 
-## Verified Measured Benchmarks & Live Showcase
+## Verified Measured Benchmarks & Live Showcase (`v0.2.0`)
 
-Measured natively on Linux `6.8.0` (`rustc 1.96`, `--release` profile, **212/212** workspace tests passing with 0 clippy & 0 rustdoc warnings + **35/35** eBPF CO-RE verifier audit checks):
+Measured natively on Linux `6.8.0` (`rustc 1.96`, `--release` profile, **289/289** workspace tests passing with 0 clippy & 0 rustdoc warnings + **38/38** eBPF CO-RE verifier audit checks via `bulkhead bench --json` and `bulkhead bench --suite ram-kev --ram-kev-all --json`):
 
-| Capability / Benchmark | Target SLA | Measured Result (`--release`) |
-|---|---|---|
-| **Workspace Test Suite (8 crates)** | 100% pass, 0 warnings | **212 / 212 passed**, `0` clippy & `0` rustdoc warnings (`#![forbid(unsafe_code)]`) |
-| **eBPF CO-RE Verifier Audit (`bpf/`)** | `<4,096` insns, `<=512B` stack | **35 / 35 passed** (`948` / `1,271` / `1,012` insns; `<=216B` stack) |
-| **Stage 1 Soft-Fence (27s Breakout, 99 nodes / 81 edges)** | `<5,000 µs` (`<5 ms`) | **`7–8 µs`** (Envoy shared daemon PID 500 spared) |
-| **Stage 2 Airlock Dinic Min-Cut (27s Breakout)** | `<180,000 µs` (`<180 ms`) | **`68–84 µs`** (**`0` leaks**, **`100.0%`** healthy preserved vs **`8.2%`** quarantine = **`+91.8pp`**) |
-| **SIEM Causal Compression (`watch --replay` / `demo`)** | `60%–80%` reduction | **`75.4%`** on 329-edge fixture (`329 -> 81`) · **`98.7%`** on 1,008-edge demo stream (`1,008 -> 13`) |
-| **Live `/proc/self` RAM-KEV ELF Audit (`goblin`)** | `80%–90%` noise cut | **5 live ELFs parsed** (`NT_GNU_BUILD_ID`, `DT_NEEDED`, `.dynsym`) · **`100.0%`** noise cut (`0` reachable / `1` unused / `9` unmapped) |
-| **`.bee` Dual-Oracle Shadow Gate + RT-5 Watchdog** | `0.00%` div · `<10 ms` detach | **10,000 auth samples @ `0.00%` div** · **10,000 unauth flood 500s -> ARMED** · **`<1 ms` (`0 µs`)** auth-regression detach |
-| **Full 7-Layer `bulkhead demo` End-to-End** | Sub-second live proof | **`74 ms`** total wall-clock across all 7 cryptographic + containment layers |
+| Capability / Benchmark | `v0.1.0` Baseline | `v0.2.0` Measured (`--release`) | Gain / SLA Headroom |
+|---|---:|---:|---|
+| **Workspace Test Suite (8 crates)** | `212` tests | **289 / 289 passed** (`0` warnings, `#![forbid(unsafe_code)]`) | **`+77` tests (`+36.3%`)** incl. `proptest` max-flow==min-cut & 50k stress |
+| **eBPF CO-RE Verifier Audit (`bpf/`)** | `35/35` · `3,231` insns · `216B` peak | **38 / 38 passed** · **`2,779` insns** · **`88B` peak** (`48B` TLS) | **`-14.0%` insns · `-59.3%` stack** (`5.8x` below 512B cap) |
+| **Live Host `ram-kev --all` Cold (350 PIDs / 587 ELFs)** | `28,261.0 ms` | **`763.7 ms`** (inode/mtime cache + dynamic-only `goblin` + parallel) | **`37.0x` faster cold** |
+| **Live Host `ram-kev --all` Warm Cache (350 PIDs)** | `28,261.0 ms` | **`114.8 ms`** (`11,615` hits · `21.45 GiB` I/O avoided) | **`246.2x` faster warm** (`51.8x` on `/proc/self`: `0.19 ms`) |
+| **Airlock Dinic Min-Cut (99-node 27s Breakout)** | `59–85 µs` | **`12 µs` p50 / `18 µs` p99** (`75,686 solves/s`, `0` leaks, `100.0%` retained) | **`~5x–7x` faster** (`10,000x` below `<180 ms` SLA) |
+| **Airlock Dinic Min-Cut (500-node / 1,500-edge)** | `~600–1,200 µs` | **`114 µs` p50 / `187 µs` p99** (`8,174 solves/s`) | **`962.6x` SLA headroom** below `<180 ms` |
+| **`CausalGraph` Hot Ingestion (10k edges, 90% dedup)** | 3–4 allocs + SipHash | **`1,522,655 edges/sec`** (`644 ns` p50 / `893 ns` p99) | Zero-alloc dedup + `FxHashMap` + batched eviction |
+| **`SiemCompressor` (10k raw -> OCSF Subgraph)** | 7 allocs + `BTreeMap` | **`2,970,437 events/sec`** (`327 ns/ev` p50 · `99.85%` event cut) | Zero-alloc collapse + `O(1)` live ratio |
+| **`CHeaT` Canary Payload Scan (256 KiB, 5 decoys)** | 40× `windows()` + 256 KiB alloc | **`2,816.8 MB/s`** (`84 µs` p50 / `124 µs` p99) | **`>50x` faster** (AVX2 Teddy SIMD + 0% FN proof) |
+| **`.bee` Dual-Oracle Shadow Gate + RT-5 Watchdog** | `0.00%` div · `<1 ms` detach | **10,000 auth @ `0.00%` div** · **10,000 unauth flood -> ARMED** · **`0 µs` detach** | 100% deterministic RT-5/RT-6 immunity |
 
 ### Live Output Excerpt (`bulkhead demo`)
 
 ```text
 ╔══════════════════════════════════════════════════════════════════════════════╗
-║  ⚓ BULKHEAD  v0.1.0  · WATERTIGHT COMPARTMENTS FOR MACHINE-SPEED EXECUTION
+║  ⚓ BULKHEAD  v0.2.0  · WATERTIGHT COMPARTMENTS FOR MACHINE-SPEED EXECUTION
 ║  27-SECOND CYBERPANDEMIC BREAKOUT REPLAY · FULL 6-CRATE LIVE EXECUTION
 ╚══════════════════════════════════════════════════════════════════════════════╝
 
@@ -182,19 +184,24 @@ bulkhead forensics-verify /tmp/incident.tar.gz --pubkey <64-hex-verifying-key>
 bulkhead shield shadow-test
 bulkhead shield verify <manifest.json> --payload <shield.template.json> --pubkey <hex>
 
-# 7. Live bidirectional UDS daemon server (CAPLOCK <-> BULKHEAD <-> IRONFORGE interop)
+# 7. Live bidirectional UDS daemon server + Prometheus /metrics & K8s /healthz /readyz
 bulkhead serve \
   --trigger-sock /run/bulkhead/trigger.sock \
   --caplock-sock /run/caplock/control.sock \
+  --metrics-addr 127.0.0.1:9464 \
   --bundle /path/to/build_trust_bundle.dsse.json \
   --node-key <64-hex-seed-or-file> \
   --caplock-pubkey <64-hex-pubkey-or-file>
 
-# 8. Linux kernel CO-RE BTF, BPF LSM & cgroup v2 readiness check
-bulkhead doctor
+# 8. Built-in hot-path performance benchmark suite (CausalGraph, Dinic, SIEM, SIMD Canary, RAM-KEV cache)
+bulkhead bench --json
+bulkhead bench --suite ram-kev --ram-kev-all --json
+
+# 9. Non-root Linux kernel (>=5.7/5.8/5.11), BTF CO-RE, BPF LSM, bpffs & CapEff readiness check
+bulkhead doctor --json
 ```
 
-### Kubernetes Deployment (Helm — Zero Privileged Ring-0 Modules)
+### Kubernetes Deployment (Helm — Zero Privileged Ring-0 Modules + Prometheus `ServiceMonitor`)
 
 ```bash
 helm install bulkhead ./deploy/helm/bulkhead \
@@ -202,10 +209,12 @@ helm install bulkhead ./deploy/helm/bulkhead \
   --create-namespace \
   --set daemon.mode=observe \
   --set daemon.shadowSim=true \
-  --set daemon.ramKev=true
+  --set daemon.ramKev=true \
+  --set metrics.bindAddress=0.0.0.0 \
+  --set metrics.serviceMonitor.enabled=true
 ```
 
-The DaemonSet runs with a **read-only root filesystem**, `privileged: false`, and strict least-privilege Linux capabilities (`CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`). See [deploy/helm/bulkhead/values.yaml](deploy/helm/bulkhead/values.yaml).
+The DaemonSet runs with a **read-only root filesystem**, `privileged: false`, strict least-privilege Linux capabilities (`CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`), built-in Kubernetes `livenessProbe` (`/healthz`) and `readinessProbe` (`/readyz`), and a zero-dependency Prometheus `/metrics` endpoint defaulting to loopback `127.0.0.1:9464` (set `metrics.bindAddress=0.0.0.0` or `::` when scraping remotely via `ServiceMonitor`; see [deploy/helm/bulkhead/values.yaml](deploy/helm/bulkhead/values.yaml)).
 
 ---
 
@@ -213,17 +222,17 @@ The DaemonSet runs with a **read-only root filesystem**, `privileged: false`, an
 
 | Crate / Path | Tests | Key Responsibilities |
 |---|---:|---|
-| [`crates/bulkhead-protocol`](crates/bulkhead-protocol) | 32 | 64-byte `#[repr(C)] CausalEdge`, 16-byte `X-Caplock-Lineage` SipHash-2-4 codec, `KillSignal/v1`, `ContainmentTrigger/v1`, `BuildTrustBundle/v1` DSSE PAE, OCSF `CausalSubgraph`/`ObservedEdgeV1`, EU CRA `<24h`, `.bee` manifests |
-| [`crates/bulkhead-graph`](crates/bulkhead-graph) | 14 | Bounded arena DAG (`<=80 MB`), ancestor-pinned untrusted roots, 70%-watermark per-cgroup ringbuf backpressure, 60–80% OCSF `SiemCompressor`, `ExpectedEdgeMatcher` |
-| [`crates/bulkhead-mincut`](crates/bulkhead-mincut) | 36 | Exact iterative Dinic max-flow / min-cut, hard collateral cap $B_{\max}$, shared-daemon immutable pool ($w=\infty$) Split-Isolation, `<5 ms` soft-fence planner, shadow simulator |
-| [`crates/bulkhead-sniffer`](crates/bulkhead-sniffer) | 39 | 3-signal Host JIT-LLM Sniffer (`HONESTCUE`/`PROMPTSTEAL`/`PROMPTFLUX`), `memfd`+`PROT_EXEC` & RT-9 weight-`mmap` invariants, passive `CHeaT` host canaries, `ActPlane` taint violations |
-| [`crates/bulkhead-forensics`](crates/bulkhead-forensics) | 36 | Live `/proc` & `memfd` inspector with secret redaction, `SecRespond` 9-vector persistence baseline differ & CoW `upperdir` scanner, atomic signed `<24h` EU CRA `.tar.gz` bundles + BLAKE3 Merkle verifier |
-| [`crates/bulkhead-kev`](crates/bulkhead-kev) | 33 | Live `/proc` + `goblin` ELF RAM-KEV reachability profiler, post-disclosure `.bee` OCI static-template verifier (`ttl_days <= 14`), dual-oracle shadow gate (`0.00%` div), RT-5-resistant `<10 ms` auth-cohort watchdog |
-| [`crates/bulkhead-daemon`](crates/bulkhead-daemon) | 15 | Async Tokio `BulkheadDaemon` (`bulkheadd`) orchestrating all 6 core crates + bounded 64 KiB UDS servers/clients (`trigger.sock` / `caplock.sock`), Helm ConfigMap TOML & bounded ring buffers |
-| [`crates/bulkhead-cli`](crates/bulkhead-cli) | 7 | Enterprise amber-crimson Naval Containment CLI (`bulkhead`) with `watch`, `ram-kev`, `mincut-sim`, `forensics-snap`, `forensics-verify`, `shield`, `serve`, `demo`, `doctor` (`--json` on every subcommand) |
+| [`crates/bulkhead-protocol`](crates/bulkhead-protocol) | 44 | 64-byte `#[repr(C)] CausalEdge`, 16-byte `X-Caplock-Lineage` SipHash-2-4 codec, `KillSignal/v1`, `ContainmentTrigger/v1`, `BuildTrustBundle/v1` DSSE PAE, OCSF `CausalSubgraph`/`ObservedEdgeV1`, EU CRA `<24h`, `.bee` manifests (+4 `proptest` suites) |
+| [`crates/bulkhead-graph`](crates/bulkhead-graph) | 29 | Bounded arena DAG (`<=80 MB`), zero-alloc `FxHashMap` hot ingest, batched eviction, `O(1)` stats, bounded 70%-watermark per-cgroup backpressure, zero-alloc OCSF `SiemCompressor`, `ExpectedEdgeMatcher` (+3 `proptest` suites + 50k stress test) |
+| [`crates/bulkhead-mincut`](crates/bulkhead-mincut) | 51 | Flat SoA CSR Dinic max-flow / min-cut + zero-alloc `DinicWorkspace`, hard collateral cap $B_{\max}$, shared-daemon immutable pool ($w=\infty$) Split-Isolation, `<5 ms` soft-fence planner, shadow simulator (+256-graph algebraic Max-Flow==Min-Cut `proptest`) |
+| [`crates/bulkhead-sniffer`](crates/bulkhead-sniffer) | 45 | 3-signal Host JIT-LLM Sniffer (`HONESTCUE`/`PROMPTSTEAL`/`PROMPTFLUX`), `memfd`+`PROT_EXEC` & RT-9 weight-`mmap`, two-tier AVX2 Teddy SIMD `CHeaT` canaries (`2.8 GB/s`), `ActPlane` taint violations (+`proptest` suite) |
+| [`crates/bulkhead-forensics`](crates/bulkhead-forensics) | 40 | Live `/proc` & `memfd` inspector with secret redaction, `SecRespond` 9-vector persistence baseline differ & CoW `upperdir` scanner, atomic signed `<24h` EU CRA `.tar.gz` bundles + BLAKE3 Merkle verifier (+`proptest` suite) |
+| [`crates/bulkhead-kev`](crates/bulkhead-kev) | 43 | Live `/proc` + dynamic-only `goblin` ELF RAM-KEV profiler with `(dev, ino, size, mtime)` cache & parallel scan (`37x` cold / `246x` warm), `.bee` static-template verifier (`ttl_days <= 14`), dual-oracle shadow gate, RT-5-resistant `<10 ms` auth-cohort watchdog |
+| [`crates/bulkhead-daemon`](crates/bulkhead-daemon) | 24 | Async Tokio `BulkheadDaemon` (`bulkheadd`) orchestrating all 6 core crates + bounded 64 KiB UDS bridges (`trigger.sock`/`caplock.sock`), zero-dep Prometheus `/metrics` (12 families) + K8s `/healthz` & `/readyz`, Helm ConfigMap TOML |
+| [`crates/bulkhead-cli`](crates/bulkhead-cli) | 13 | Enterprise amber-crimson Naval Containment CLI (`bulkhead`) with `watch`, `ram-kev`, `mincut-sim`, `forensics-snap`, `forensics-verify`, `shield`, `serve`, `demo`, `bench`, `doctor` (`--json` on every subcommand) |
 | [`examples/`](examples) | — | Ready-to-run fixtures: [`27s_breakout_edges.ndjson`](examples/27s_breakout_edges.ndjson) & [`sample_kev_catalog.json`](examples/sample_kev_catalog.json) |
-| [`bpf/`](bpf) | 35* | Static audited eBPF CO-RE programs (`<4,096` loop-free insns), verified via `bpf/verifier_audit.py`, `Dockerfile`, and [`.github/workflows/ebpf-verify.yml`](.github/workflows/ebpf-verify.yml) |
-| [`deploy/helm/bulkhead`](deploy/helm/bulkhead) | — | Least-privilege Kubernetes DaemonSet, RBAC, ConfigMap, and ServiceAccount templates |
+| [`bpf/`](bpf) | 38* | Static audited eBPF CO-RE programs (`2,779` total insns, `<=88B` stack), verified via `bpf/verifier_audit.py`, `Dockerfile`, and [`.github/workflows/ebpf-verify.yml`](.github/workflows/ebpf-verify.yml) |
+| [`deploy/helm/bulkhead`](deploy/helm/bulkhead) | — | Least-privilege Kubernetes DaemonSet with `livenessProbe`/`readinessProbe`, RBAC, ConfigMap, headless `Service`, and optional Prometheus `ServiceMonitor` |
 
 ---
 

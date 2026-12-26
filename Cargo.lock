@@ -80,6 +80,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "autocfg"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -124,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bulkhead-daemon",
@@ -138,7 +144,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "owo-colors",
- "rand",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tempfile",
@@ -150,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -164,7 +170,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "parking_lot",
- "rand",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tempfile",
@@ -178,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-forensics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bulkhead-graph",
@@ -186,6 +192,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "hex",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -199,13 +206,15 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-graph"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bulkhead-protocol",
  "ed25519-dalek",
  "hex",
  "parking_lot",
+ "proptest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2",
@@ -216,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-kev"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bulkhead-protocol",
@@ -224,6 +233,8 @@ dependencies = [
  "goblin",
  "hex",
  "parking_lot",
+ "proptest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tar",
@@ -234,11 +245,13 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-mincut"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bulkhead-graph",
  "bulkhead-protocol",
  "ed25519-dalek",
+ "proptest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "thiserror",
@@ -248,14 +261,14 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bitflags",
  "blake3",
  "ed25519-dalek",
  "hex",
- "regex",
+ "proptest",
  "ryu-js",
  "serde",
  "serde_json",
@@ -268,14 +281,16 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-sniffer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "base64",
  "blake3",
  "bulkhead-graph",
  "bulkhead-protocol",
  "ed25519-dalek",
  "hex",
+ "proptest",
  "serde",
  "serde_json",
  "subtle",
@@ -312,6 +327,17 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "clap"
@@ -373,6 +399,12 @@ checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpufeatures"
@@ -476,7 +508,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "rand_core",
+ "rand_core 0.6.4",
  "serde",
  "sha2",
  "subtle",
@@ -592,6 +624,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -736,6 +769,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -817,6 +859,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags",
+ "chacha20",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.5",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -839,7 +897,17 @@ checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha",
- "rand_core",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
+dependencies = [
+ "getrandom 0.4.4",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -849,7 +917,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -862,24 +930,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
-]
-
-[[package]]
-name = "regex"
-version = "1.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]
@@ -898,6 +969,12 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -1068,7 +1145,7 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -1348,6 +1425,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicode-ident"

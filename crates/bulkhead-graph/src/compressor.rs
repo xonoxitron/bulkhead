@@ -4,13 +4,16 @@
 //! deduplicated, cryptographically signable high-signal OCSF [`CausalSubgraph`] records
 //! while preserving 100% fidelity on anomalous, tainted, and ancestor-pinned causal edges.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Borrow;
+use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 
 use bulkhead_protocol::{
     CausalEdge, CausalOpCode, CausalSubgraph, CausalSubgraphEdge, CausalSubgraphNode,
     TAINT_I_UNTRUSTED, TAINT_I_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -20,6 +23,8 @@ use crate::error::GraphError;
 /// Typical per-event raw SIEM JSON ingestion size (bytes) used to estimate per-GB SIEM savings
 /// (industry average for verbose auditd/EDR raw syscall JSON lines).
 pub const ESTIMATED_RAW_SIEM_EVENT_BYTES: u64 = 420;
+
+const ZERO_EPOCH_HEX: &str = "0000000000000000";
 
 /// Exact compression ratio and SIEM ingestion savings metrics from [`SiemCompressor`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,18 +49,77 @@ pub struct CompressionMetrics {
     pub estimated_siem_savings_pct: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct NodeKey {
-    cgroup_id: u64,
-    kind: String,
-    label: String,
+trait NodeKeyRef {
+    fn key_parts(&self) -> (u64, &str, &str);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+impl PartialEq for dyn NodeKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn NodeKeyRef + '_ {}
+
+impl Hash for dyn NodeKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NodeKey {
+    cgroup_id: u64,
+    kind: Box<str>,
+    label: Box<str>,
+}
+
+impl NodeKeyRef for NodeKey {
+    #[inline]
+    fn key_parts(&self) -> (u64, &str, &str) {
+        (self.cgroup_id, &self.kind, &self.label)
+    }
+}
+
+impl PartialEq for NodeKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for NodeKey {}
+
+impl Hash for NodeKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn NodeKeyRef + 'a> for NodeKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn NodeKeyRef + 'a) {
+        self
+    }
+}
+
+struct BorrowedNodeKey<'a>(u64, &'a str, &'a str);
+
+impl NodeKeyRef for BorrowedNodeKey<'_> {
+    #[inline]
+    fn key_parts(&self) -> (u64, &str, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct EdgeCollapseKey {
     src_node_id: u32,
     dst_node_id: u32,
-    op: String,
+    op_code: u8,
     lineage_epoch: u64,
     matches_baseline: Option<bool>,
     /// High-signal anomalous/tainted/canary events retain finer granularity by taint tuple.
@@ -67,14 +131,15 @@ struct EdgeCollapseKey {
 pub struct SiemCompressor {
     node_spiffe_id: String,
     next_node_id: u32,
-    node_ids: BTreeMap<NodeKey, u32>,
-    nodes: BTreeMap<u32, CausalSubgraphNode>,
-    collapsed_edges: BTreeMap<EdgeCollapseKey, CausalSubgraphEdge>,
+    node_ids: FxHashMap<NodeKey, u32>,
+    nodes: Vec<CausalSubgraphNode>,
+    collapsed_edges: FxHashMap<EdgeCollapseKey, CausalSubgraphEdge>,
     root_pids: BTreeSet<u64>,
-    lineage_epochs: BTreeSet<String>,
+    lineage_epochs: BTreeSet<u64>,
     raw_events_ingested: u64,
     window_start_ms: u64,
     window_end_ms: u64,
+    last_flush_ratio: f64,
 }
 
 impl SiemCompressor {
@@ -84,22 +149,36 @@ impl SiemCompressor {
         Self {
             node_spiffe_id: node_spiffe_id.into(),
             next_node_id: 1,
-            node_ids: BTreeMap::new(),
-            nodes: BTreeMap::new(),
-            collapsed_edges: BTreeMap::new(),
+            node_ids: FxHashMap::default(),
+            nodes: Vec::new(),
+            collapsed_edges: FxHashMap::default(),
             root_pids: BTreeSet::new(),
             lineage_epochs: BTreeSet::new(),
             raw_events_ingested: 0,
             window_start_ms: u64::MAX,
             window_end_ms: 0,
+            last_flush_ratio: 0.0,
         }
+    }
+
+    /// Return the live O(1) event compression ratio in `[0.0, 1.0]` for the current window,
+    /// or the most recent flushed window's ratio when no events are currently buffered.
+    #[must_use]
+    pub fn current_compression_ratio(&self) -> f64 {
+        if self.raw_events_ingested == 0 {
+            return self.last_flush_ratio;
+        }
+        let collapsed = self.collapsed_edges.len() as f64;
+        let raw = self.raw_events_ingested as f64;
+        (1.0 - (collapsed / raw)).clamp(0.0, 1.0)
     }
 
     /// Record one raw 64-byte [`CausalEdge`] into the current compression window.
     ///
     /// Repetitive benign baseline edges sharing `(src, dst, op, lineage_epoch)` collapse into
-    /// a single deduplicated edge with aggregated `count`, `first_seen_ms`, and `last_seen_ms`,
-    /// while anomalous, tainted, or ancestor-pinned events are preserved at full fidelity.
+    /// a single deduplicated edge with aggregated `count`, `first_seen_ms`, and `last_seen_ms`
+    /// with **zero heap allocations** on dedup hits, while anomalous, tainted, or
+    /// ancestor-pinned events are preserved at full fidelity.
     pub fn record_edge(
         &mut self,
         edge: &CausalEdge,
@@ -114,9 +193,8 @@ impl SiemCompressor {
         self.window_start_ms = self.window_start_ms.min(ts_ms);
         self.window_end_ms = self.window_end_ms.max(ts_ms);
 
-        let epoch_hex = edge.epoch_prefix_hex();
         if edge.lineage_epoch != 0 {
-            self.lineage_epochs.insert(epoch_hex.clone());
+            self.lineage_epochs.insert(edge.lineage_epoch);
         }
         if ancestor_pinned {
             self.root_pids.insert(u64::from(edge.tgid()));
@@ -126,7 +204,7 @@ impl SiemCompressor {
             edge.cgroup_id,
             "PROCESS",
             src_label,
-            &epoch_hex,
+            edge.lineage_epoch,
             edge.taint_c,
             edge.taint_i,
             ancestor_pinned,
@@ -137,7 +215,7 @@ impl SiemCompressor {
             edge.cgroup_id,
             dst_kind,
             dst_label,
-            &epoch_hex,
+            edge.lineage_epoch,
             edge.taint_c,
             edge.taint_i,
             false,
@@ -145,9 +223,8 @@ impl SiemCompressor {
             crate::dag::is_well_known_protected_sink(dst_label),
         );
 
-        let op_str = CausalOpCode::try_from(edge.op_code)
-            .map_or("UNKNOWN", CausalOpCode::as_str)
-            .to_owned();
+        let parsed_op = CausalOpCode::try_from(edge.op_code).ok();
+        let norm_op_code = parsed_op.map_or(0, CausalOpCode::as_u8);
 
         let is_high_signal = matches_baseline == Some(false)
             || edge.has_taint_violation()
@@ -156,14 +233,14 @@ impl SiemCompressor {
             || edge.taint_c != 0
             || (edge.taint_i & (TAINT_I_UNTRUSTED | TAINT_I_VIOLATION)) != 0
             || matches!(
-                CausalOpCode::try_from(edge.op_code),
-                Ok(CausalOpCode::Canary | CausalOpCode::Memfd | CausalOpCode::Bpf)
+                parsed_op,
+                Some(CausalOpCode::Canary | CausalOpCode::Memfd | CausalOpCode::Bpf)
             );
 
         let key = EdgeCollapseKey {
             src_node_id: src_id,
             dst_node_id: dst_id,
-            op: op_str.clone(),
+            op_code: norm_op_code,
             lineage_epoch: edge.lineage_epoch,
             matches_baseline,
             high_signal_bucket: if is_high_signal {
@@ -173,28 +250,31 @@ impl SiemCompressor {
             },
         };
 
-        self.collapsed_edges
-            .entry(key)
-            .and_modify(|e| {
-                e.count = e.count.saturating_add(1);
-                e.taint_c |= edge.taint_c;
-                e.taint_i |= edge.taint_i;
-                e.first_seen_ms = e.first_seen_ms.min(ts_ms);
-                e.last_seen_ms = e.last_seen_ms.max(ts_ms);
-                e.ancestor_pinned |= ancestor_pinned;
-            })
-            .or_insert_with(|| CausalSubgraphEdge {
-                src_node_id: src_id,
-                dst_node_id: dst_id,
-                op: op_str,
-                count: 1,
-                taint_c: edge.taint_c,
-                taint_i: edge.taint_i,
-                first_seen_ms: ts_ms,
-                last_seen_ms: ts_ms,
-                matches_baseline,
-                ancestor_pinned,
-            });
+        if let Some(existing) = self.collapsed_edges.get_mut(&key) {
+            existing.count = existing.count.saturating_add(1);
+            existing.taint_c |= edge.taint_c;
+            existing.taint_i |= edge.taint_i;
+            existing.first_seen_ms = existing.first_seen_ms.min(ts_ms);
+            existing.last_seen_ms = existing.last_seen_ms.max(ts_ms);
+            existing.ancestor_pinned |= ancestor_pinned;
+        } else {
+            let op_str = parsed_op.map_or("UNKNOWN", CausalOpCode::as_str).to_owned();
+            self.collapsed_edges.insert(
+                key,
+                CausalSubgraphEdge {
+                    src_node_id: src_id,
+                    dst_node_id: dst_id,
+                    op: op_str,
+                    count: 1,
+                    taint_c: edge.taint_c,
+                    taint_i: edge.taint_i,
+                    first_seen_ms: ts_ms,
+                    last_seen_ms: ts_ms,
+                    matches_baseline,
+                    ancestor_pinned,
+                },
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -203,22 +283,18 @@ impl SiemCompressor {
         cgroup_id: u64,
         kind: &str,
         label: &str,
-        epoch_hex: &str,
+        lineage_epoch: u64,
         taint_c: u32,
         taint_i: u16,
         pinned_ancestor: bool,
         is_shared_daemon: bool,
         is_protected_sink: bool,
     ) -> u32 {
-        let key = NodeKey {
-            cgroup_id,
-            kind: kind.to_owned(),
-            label: label.to_owned(),
-        };
-        if let Some(&id) = self.node_ids.get(&key) {
-            if let Some(node) = self.nodes.get_mut(&id) {
-                if node.epoch_prefix == "0000000000000000" && epoch_hex != "0000000000000000" {
-                    node.epoch_prefix = epoch_hex.to_owned();
+        let lookup = BorrowedNodeKey(cgroup_id, kind, label);
+        if let Some(&id) = self.node_ids.get(&lookup as &dyn NodeKeyRef) {
+            if let Some(node) = self.nodes.get_mut((id as usize).saturating_sub(1)) {
+                if lineage_epoch != 0 && node.epoch_prefix == ZERO_EPOCH_HEX {
+                    node.epoch_prefix = format!("{lineage_epoch:016x}");
                 }
                 node.taint_c |= taint_c;
                 node.taint_i |= taint_i;
@@ -230,22 +306,29 @@ impl SiemCompressor {
         }
         let id = self.next_node_id;
         self.next_node_id = self.next_node_id.saturating_add(1);
+        let key = NodeKey {
+            cgroup_id,
+            kind: kind.into(),
+            label: label.into(),
+        };
+        let epoch_prefix = if lineage_epoch == 0 {
+            ZERO_EPOCH_HEX.to_owned()
+        } else {
+            format!("{lineage_epoch:016x}")
+        };
         self.node_ids.insert(key, id);
-        self.nodes.insert(
-            id,
-            CausalSubgraphNode {
-                node_id: id,
-                kind: kind.to_owned(),
-                label: label.to_owned(),
-                cgroup_id,
-                epoch_prefix: epoch_hex.to_owned(),
-                taint_c,
-                taint_i,
-                pinned_ancestor,
-                is_shared_daemon,
-                is_protected_sink,
-            },
-        );
+        self.nodes.push(CausalSubgraphNode {
+            node_id: id,
+            kind: kind.to_owned(),
+            label: label.to_owned(),
+            cgroup_id,
+            epoch_prefix,
+            taint_c,
+            taint_i,
+            pinned_ancestor,
+            is_shared_daemon,
+            is_protected_sink,
+        });
         id
     }
 
@@ -255,8 +338,28 @@ impl SiemCompressor {
         &mut self,
         signing_key: Option<&SigningKey>,
     ) -> Result<(CausalSubgraph, CompressionMetrics), GraphError> {
-        let edges: Vec<CausalSubgraphEdge> = self.collapsed_edges.values().cloned().collect();
-        let nodes: Vec<CausalSubgraphNode> = self.nodes.values().cloned().collect();
+        let mut keyed_edges: Vec<(EdgeCollapseKey, CausalSubgraphEdge)> =
+            self.collapsed_edges.drain().collect();
+        keyed_edges.sort_by(|(ka, ea), (kb, eb)| {
+            (
+                ka.src_node_id,
+                ka.dst_node_id,
+                ea.op.as_str(),
+                ka.lineage_epoch,
+                ka.matches_baseline,
+                ka.high_signal_bucket,
+            )
+                .cmp(&(
+                    kb.src_node_id,
+                    kb.dst_node_id,
+                    eb.op.as_str(),
+                    kb.lineage_epoch,
+                    kb.matches_baseline,
+                    kb.high_signal_bucket,
+                ))
+        });
+        let edges: Vec<CausalSubgraphEdge> = keyed_edges.into_iter().map(|(_, e)| e).collect();
+        let nodes: Vec<CausalSubgraphNode> = core::mem::take(&mut self.nodes);
         let emitted = edges.len() as u64;
         let ingested = self.raw_events_ingested;
         let event_reduction_ratio = if ingested == 0 {
@@ -285,7 +388,11 @@ impl SiemCompressor {
             },
             window_end_ms: self.window_end_ms,
             root_pids: self.root_pids.iter().copied().collect(),
-            lineage_epochs: self.lineage_epochs.iter().cloned().collect(),
+            lineage_epochs: self
+                .lineage_epochs
+                .iter()
+                .map(|ep| format!("{ep:016x}"))
+                .collect(),
             nodes,
             edges,
             raw_events_ingested: ingested,
@@ -321,7 +428,8 @@ impl SiemCompressor {
             estimated_siem_savings_pct: byte_reduction_ratio * 100.0,
         };
 
-        // Reset window state cleanly for the next batch.
+        // Reset window state cleanly for the next batch while retaining the last flushed ratio.
+        self.last_flush_ratio = event_reduction_ratio;
         self.next_node_id = 1;
         self.node_ids.clear();
         self.nodes.clear();
@@ -527,5 +635,166 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.label == "/app/svc" && n.epoch_prefix == "000000000000abcd"));
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_sink_idx() -> impl Strategy<Value = usize> {
+            0usize..6
+        }
+
+        fn arb_op() -> impl Strategy<Value = u8> {
+            1u8..=9
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_compressor_exact_event_conservation_and_ratio_bounds(
+                events in proptest::collection::vec(
+                    (
+                        0u64..100_000,
+                        1u64..=4,
+                        arb_sink_idx(),
+                        arb_op(),
+                        prop_oneof![Just(0u64), 1u64..=3],
+                        prop_oneof![Just(0u32), Just(0x01u32)],
+                        prop_oneof![Just(TAINT_I_SIGNED), Just(TAINT_I_UNTRUSTED)],
+                        prop_oneof![Just(None), Just(Some(true)), Just(Some(false))],
+                        any::<bool>(),
+                    ),
+                    1..80,
+                ),
+            ) {
+                let sinks = [
+                    "tls://db-0:5432",
+                    "tls://db-1:5432",
+                    "file:/etc/app/cfg.yaml",
+                    "tcp://redis:6379",
+                    "http://169.254.169.254/latest/meta-data/",
+                    "tls://evil.invalid:443",
+                ];
+                let mut comp = SiemCompressor::new("spiffe://acme/ns/sec/sa/bh-prop");
+                let total = events.len() as u64;
+
+                for (ts_ms, cg, sink_idx, op_code, epoch, taint_c, taint_i, baseline, pinned) in
+                    events
+                {
+                    let edge = CausalEdge {
+                        ts_ns: ts_ms.saturating_mul(1_000_000),
+                        cgroup_id: cg,
+                        pid_tgid: (300u64 << 32) | 300u64,
+                        parent_pid_tgid: (1u64 << 32) | 1u64,
+                        obj_id: sink_idx as u64,
+                        lineage_epoch: epoch,
+                        taint_c,
+                        taint_i,
+                        op_code,
+                        flags: 0,
+                        lineage_flags: 0,
+                        _reserved: [0; 6],
+                    };
+                    comp.record_edge(
+                        &edge,
+                        "/app/svc",
+                        "SOCKET",
+                        sinks[sink_idx],
+                        baseline,
+                        pinned,
+                    );
+                }
+
+                let live_ratio = comp.current_compression_ratio();
+                prop_assert!((0.0..=1.0).contains(&live_ratio));
+
+                let (sg, metrics) = comp.flush_subgraph(None).expect("flush");
+                // Exact raw-event conservation: sum of all collapsed edge counts == raw_events_ingested!
+                let sum_counts: u64 = sg.edges.iter().map(|e| e.count).sum();
+                prop_assert_eq!(sum_counts, total);
+                prop_assert_eq!(metrics.raw_events_ingested, total);
+                prop_assert_eq!(metrics.compressed_edges_emitted, sg.edges.len() as u64);
+                prop_assert!(metrics.compressed_edges_emitted <= metrics.raw_events_ingested);
+                prop_assert!((0.0..=1.0).contains(&metrics.event_reduction_ratio));
+                prop_assert!((0.0..=1.0).contains(&metrics.byte_reduction_ratio));
+                prop_assert!((live_ratio - metrics.event_reduction_ratio).abs() < 1e-12);
+                // After flush (0 buffered events), O(1) current_compression_ratio retains last flush ratio!
+                prop_assert!((comp.current_compression_ratio() - metrics.event_reduction_ratio).abs() < 1e-12);
+            }
+
+            #[test]
+            fn prop_compressor_live_and_post_flush_compression_ratio(
+                repeat_count in 1usize..=100,
+                distinct_sinks in 1usize..=8,
+            ) {
+                let mut comp = SiemCompressor::new("spiffe://acme/ns/sec/sa/bh-ratio");
+                prop_assert_eq!(comp.current_compression_ratio(), 0.0);
+
+                for i in 0..repeat_count {
+                    let sink = format!("tls://db-{}:5432", i % distinct_sinks);
+                    let edge = sample_edge((i as u64) * 1_000_000, (i % distinct_sinks) as u64, CausalOpCode::Tls, 0);
+                    comp.record_edge(&edge, "/app/svc", "SOCKET", &sink, Some(true), false);
+                }
+
+                let expected_collapsed = repeat_count.min(distinct_sinks) as f64;
+                let expected_ratio = (1.0 - (expected_collapsed / repeat_count as f64)).clamp(0.0, 1.0);
+                prop_assert!((comp.current_compression_ratio() - expected_ratio).abs() < 1e-12);
+
+                let (_, metrics) = comp.flush_subgraph(None).expect("flush");
+                prop_assert!((metrics.event_reduction_ratio - expected_ratio).abs() < 1e-12);
+                prop_assert!((comp.current_compression_ratio() - expected_ratio).abs() < 1e-12);
+            }
+
+            #[test]
+            fn prop_compressor_deterministic_flush_order_and_signature(
+                events in proptest::collection::vec(
+                    (0usize..4, 1u8..=9, 0u64..=3, any::<bool>()),
+                    1..32,
+                ),
+            ) {
+                let sk = SigningKey::from_bytes(&[0x44; 32]);
+                let vk = sk.verifying_key();
+                let sinks = ["tls://a:443", "tls://b:443", "file:/etc/cfg", "tcp://c:6379"];
+
+                let run = |order: &[(usize, u8, u64, bool)]| {
+                    let mut comp = SiemCompressor::new("spiffe://node");
+                    for &(s_idx, op, ep, pin) in order {
+                        let edge = CausalEdge {
+                            ts_ns: 10_000_000,
+                            cgroup_id: 1,
+                            pid_tgid: (100u64 << 32) | 100u64,
+                            parent_pid_tgid: (1u64 << 32) | 1u64,
+                            obj_id: s_idx as u64,
+                            lineage_epoch: ep,
+                            taint_c: 0,
+                            taint_i: TAINT_I_SIGNED,
+                            op_code: op,
+                            flags: 0,
+                            lineage_flags: 0,
+                            _reserved: [0; 6],
+                        };
+                        comp.record_edge(&edge, "/app/svc", "SOCKET", sinks[s_idx], Some(true), pin);
+                    }
+                    comp.flush_subgraph(Some(&sk)).expect("signed flush")
+                };
+
+                let (sg1, _) = run(&events);
+                let (sg2, _) = run(&events);
+                sg1.verify(&vk).expect("verify sg1");
+                sg2.verify(&vk).expect("verify sg2");
+                // Identical event streams MUST produce bit-identical nodes, edges, root_pids, and epochs!
+                prop_assert_eq!(sg1.nodes, sg2.nodes);
+                prop_assert_eq!(sg1.edges, sg2.edges);
+                prop_assert_eq!(sg1.root_pids, sg2.root_pids);
+                prop_assert_eq!(sg1.lineage_epochs, sg2.lineage_epochs);
+            }
+        }
     }
 }

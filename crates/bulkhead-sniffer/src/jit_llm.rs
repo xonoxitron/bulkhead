@@ -17,10 +17,13 @@
 //!    spawns a shell, compiler, `memfd`, anonymous `mmap(PROT_EXEC)`, or `bpf` load within the
 //!    correlation window.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use bulkhead_protocol::{
     BuildTrustBundleStatement, BulkheadHandoff, CausalEdge, CausalOpCode, LineageTaintV1,
     OcsfSeverityId, TAINT_I_UNTRUSTED, TAINT_I_VIOLATION,
@@ -537,7 +540,7 @@ struct PendingInference {
 #[derive(Debug, Clone)]
 struct StreamingFlowState {
     base_obs: InferenceObservation,
-    chunks: Vec<SseChunkObservation>,
+    chunks: VecDeque<SseChunkObservation>,
     alerted: bool,
 }
 
@@ -754,33 +757,61 @@ impl JitLlmSniffer {
             return fp;
         }
 
-        let mut timestamps = Vec::with_capacity(chunks.len());
         let mut per_chunk_hits = 0usize;
-        let mut reassembled = String::new();
+        let reassembled_cow: Cow<'_, str>;
 
-        for chunk in chunks {
-            timestamps.push(chunk.ts_ms);
-            if let Some(fmt) = detect_sse_chunk_format(&chunk.payload) {
-                if fp.matched_format.is_none() {
-                    fp.matched_format = Some(fmt);
-                }
-                per_chunk_hits = per_chunk_hits.saturating_add(1);
+        if chunks.len() == 1 {
+            // Single-chunk fast path: zero `timestamps` Vec and zero `reassembled` String allocs.
+            let payload = &chunks[0].payload;
+            if let Some(fmt) = detect_sse_chunk_format(payload) {
+                fp.matched_format = Some(fmt);
+                per_chunk_hits = 1;
             }
-            if !fp.contains_jit_code_markers && contains_jit_code_marker(&chunk.payload) {
+            if contains_jit_code_marker(payload) {
                 fp.contains_jit_code_markers = true;
             }
-            if reassembled.len() < MAX_STREAM_REASSEMBLY_BYTES && !chunk.payload.is_empty() {
-                let remaining = MAX_STREAM_REASSEMBLY_BYTES - reassembled.len();
-                let take = floor_char_boundary(&chunk.payload, remaining);
-                reassembled.push_str(&chunk.payload[..take]);
+            let take = floor_char_boundary(payload, MAX_STREAM_REASSEMBLY_BYTES);
+            reassembled_cow = Cow::Borrowed(&payload[..take]);
+        } else {
+            let mut timestamps = Vec::with_capacity(chunks.len());
+            let total_cap = chunks
+                .iter()
+                .map(|c| c.payload.len())
+                .fold(0usize, usize::saturating_add)
+                .min(MAX_STREAM_REASSEMBLY_BYTES);
+            let mut reassembled = String::with_capacity(total_cap);
+
+            for chunk in chunks {
+                timestamps.push(chunk.ts_ms);
+                if let Some(fmt) = detect_sse_chunk_format(&chunk.payload) {
+                    if fp.matched_format.is_none() {
+                        fp.matched_format = Some(fmt);
+                    }
+                    per_chunk_hits = per_chunk_hits.saturating_add(1);
+                }
+                if !fp.contains_jit_code_markers && contains_jit_code_marker(&chunk.payload) {
+                    fp.contains_jit_code_markers = true;
+                }
+                if reassembled.len() < MAX_STREAM_REASSEMBLY_BYTES && !chunk.payload.is_empty() {
+                    let remaining = MAX_STREAM_REASSEMBLY_BYTES - reassembled.len();
+                    let take = floor_char_boundary(&chunk.payload, remaining);
+                    reassembled.push_str(&chunk.payload[..take]);
+                }
             }
+
+            fp.cadence = self.analyze_cadence(&timestamps);
+            reassembled_cow = Cow::Owned(reassembled);
         }
 
         // Reassemble raw TCP-split SSE frames (`\r\n\r\n` or `\n\n`, plus NDJSON lines) so
         // `data:` prefixes or JSON keys split across adjacent TCP chunks cannot evade Signal 2.
         let mut reassembled_hits = 0usize;
-        if !reassembled.is_empty() {
-            let normalized = reassembled.replace("\r\n", "\n");
+        if !reassembled_cow.is_empty() {
+            let normalized: Cow<'_, str> = if reassembled_cow.contains("\r\n") {
+                Cow::Owned(reassembled_cow.replace("\r\n", "\n"))
+            } else {
+                Cow::Borrowed(reassembled_cow.as_ref())
+            };
             if !fp.contains_jit_code_markers
                 && contains_jit_code_marker_bounded(&normalized, MAX_STREAM_REASSEMBLY_BYTES)
             {
@@ -826,7 +857,6 @@ impl JitLlmSniffer {
         }
 
         fp.structured_chunk_hits = per_chunk_hits.max(reassembled_hits);
-        fp.cadence = self.analyze_cadence(&timestamps);
         fp
     }
 
@@ -1028,32 +1058,31 @@ impl JitLlmSniffer {
                 flow_key,
                 StreamingFlowState {
                     base_obs: base_obs.clone(),
-                    chunks: Vec::new(),
+                    chunks: VecDeque::new(),
                     alerted: false,
                 },
             );
         }
 
-        let (eval_obs, already_alerted) = {
+        let eval_obs = {
             let state = self.streaming_flows.get_mut(&flow_key)?;
             let max_chunks = self.config.max_chunks_per_flow.max(1);
             while state.chunks.len() >= max_chunks {
-                state.chunks.remove(0);
+                state.chunks.pop_front();
             }
-            state.chunks.push(chunk);
+            state.chunks.push_back(chunk);
+            if state.alerted {
+                return None;
+            }
             let mut snapshot = state.base_obs.clone();
-            snapshot.sse_chunks = state.chunks.clone();
+            snapshot.sse_chunks = state.chunks.iter().cloned().collect();
             if let Some(last) = snapshot.sse_chunks.last() {
                 if last.ts_ms > snapshot.ts_ms {
                     snapshot.ts_ms = last.ts_ms;
                 }
             }
-            (snapshot, state.alerted)
+            snapshot
         };
-
-        if already_alerted {
-            return None;
-        }
 
         let alert = self.inspect_inference(&eval_obs);
         if alert.is_some() {
@@ -1248,30 +1277,32 @@ impl JitLlmSniffer {
     }
 
     fn evaluate_authorization(&self, obs: &InferenceObservation) -> AuthDecision {
-        // 1. Check `X-Caplock-Lineage` / W3C `baggage` header cryptographically if key is configured.
-        let normalized_headers: Vec<(String, String)> = obs
-            .http_headers
-            .iter()
-            .map(|(k, v)| {
-                let key = k.trim();
-                if key.eq_ignore_ascii_case("baggage") {
-                    (key.to_owned(), normalize_baggage_caplock_key(v))
-                } else {
-                    (key.to_owned(), v.clone())
-                }
-            })
-            .collect();
-
-        let has_lineage_header = normalized_headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("x-caplock-lineage")
-                || (k.eq_ignore_ascii_case("baggage") && baggage_has_caplock_lineage(v))
+        // 1. Zero-alloc header pre-scan: avoid allocating/normalizing headers unless a
+        //    `X-Caplock-Lineage` or W3C `baggage` caplock-lineage entry is actually present.
+        let has_lineage_header = obs.http_headers.iter().any(|(k, v)| {
+            let key = k.trim();
+            key.eq_ignore_ascii_case("x-caplock-lineage")
+                || (key.eq_ignore_ascii_case("baggage") && baggage_has_caplock_lineage(v))
         });
 
         if has_lineage_header {
             if let Some(ref session_key) = self.config.lineage_session_key {
-                let hdr_iter = normalized_headers
+                let normalized_headers: Vec<(&str, Cow<'_, str>)> = obs
+                    .http_headers
                     .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()));
+                    .filter_map(|(k, v)| {
+                        let key = k.trim();
+                        if key.eq_ignore_ascii_case("x-caplock-lineage") {
+                            Some((key, Cow::Borrowed(v.as_str())))
+                        } else if key.eq_ignore_ascii_case("baggage") {
+                            Some((key, Cow::Owned(normalize_baggage_caplock_key(v))))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let hdr_iter = normalized_headers.iter().map(|(k, v)| (*k, v.as_ref()));
                 match LineageTaintV1::parse_from_http_headers(hdr_iter, session_key) {
                     Ok(Some((lineage, _flags))) => {
                         let joined_c = obs.taint_c | lineage.taint_c;
@@ -1460,12 +1491,29 @@ fn pid_tgid_to_tgid(pid_tgid: u64) -> u64 {
     pid_tgid >> 32
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 fn inspect_llm_request_body(body: &str) -> bool {
     let slice = if body.len() > MAX_REQUEST_BODY_INSPECT_BYTES {
         &body.as_bytes()[..MAX_REQUEST_BODY_INSPECT_BYTES]
     } else {
         body.as_bytes()
     };
+    // Zero-alloc ASCII-CI pre-check skips `serde_json::from_slice` on non-LLM HTTP bodies.
+    if !contains_ascii_ci(slice, b"\"model\"") {
+        return false;
+    }
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(slice) {
         if let Some(obj) = val.as_object() {
             let has_model = obj.contains_key("model");
@@ -1478,12 +1526,10 @@ fn inspect_llm_request_body(body: &str) -> bool {
             }
         }
     }
-    // Fallback for truncated uprobe slices: check canonical JSON field pairs.
-    let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
-    lower.contains("\"model\"")
-        && (lower.contains("\"messages\"")
-            || lower.contains("\"prompt\"")
-            || lower.contains("\"contents\""))
+    // Zero-alloc fallback for truncated uprobe slices: check canonical JSON field pairs.
+    contains_ascii_ci(slice, b"\"messages\"")
+        || contains_ascii_ci(slice, b"\"prompt\"")
+        || contains_ascii_ci(slice, b"\"contents\"")
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -1594,6 +1640,9 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 }
 
 fn detect_sse_json_object(json_candidate: &str) -> Option<SseFormat> {
+    if !json_candidate.starts_with('{') {
+        return None;
+    }
     let val = serde_json::from_str::<serde_json::Value>(json_candidate).ok()?;
     let obj = val.as_object()?;
     if obj
@@ -1641,20 +1690,20 @@ fn detect_sse_json_object(json_candidate: &str) -> Option<SseFormat> {
 
 fn detect_sse_chunk_format(payload: &str) -> Option<SseFormat> {
     let bounded = &payload[..floor_char_boundary(payload, MAX_REQUEST_BODY_INSPECT_BYTES)];
-    let lower = bounded.to_ascii_lowercase();
+    let bytes = bounded.as_bytes();
 
-    if lower.contains("event: content_block_delta")
-        || lower.contains("event:content_block_delta")
-        || lower.contains("\"type\":\"content_block_delta\"")
-        || lower.contains("\"type\": \"content_block_delta\"")
+    if contains_ascii_ci(bytes, b"event: content_block_delta")
+        || contains_ascii_ci(bytes, b"event:content_block_delta")
+        || contains_ascii_ci(bytes, b"\"type\":\"content_block_delta\"")
+        || contains_ascii_ci(bytes, b"\"type\": \"content_block_delta\"")
     {
         return Some(SseFormat::AnthropicContentBlockDelta);
     }
 
-    if lower.contains("event: response.output_text.delta")
-        || lower.contains("event:response.output_text.delta")
-        || lower.contains("\"type\":\"response.output_text.delta\"")
-        || lower.contains("\"type\": \"response.output_text.delta\"")
+    if contains_ascii_ci(bytes, b"event: response.output_text.delta")
+        || contains_ascii_ci(bytes, b"event:response.output_text.delta")
+        || contains_ascii_ci(bytes, b"\"type\":\"response.output_text.delta\"")
+        || contains_ascii_ci(bytes, b"\"type\": \"response.output_text.delta\"")
     {
         return Some(SseFormat::OpenAiResponsesDelta);
     }
@@ -1666,11 +1715,11 @@ fn detect_sse_chunk_format(payload: &str) -> Option<SseFormat> {
             continue;
         }
         if let Some(evt) = strip_ascii_prefix_ignore_case(trimmed, "event:") {
-            let evt_norm = evt.trim().to_ascii_lowercase();
-            if evt_norm == "content_block_delta" {
+            let evt_trimmed = evt.trim();
+            if evt_trimmed.eq_ignore_ascii_case("content_block_delta") {
                 return Some(SseFormat::AnthropicContentBlockDelta);
             }
-            if evt_norm == "response.output_text.delta" {
+            if evt_trimmed.eq_ignore_ascii_case("response.output_text.delta") {
                 return Some(SseFormat::OpenAiResponsesDelta);
             }
             continue;
@@ -1703,19 +1752,30 @@ fn detect_sse_chunk_format(payload: &str) -> Option<SseFormat> {
     }
 
     // Truncated uprobe fallback (handles partial JSON slices captured by kernel probes).
-    if lower.contains("\"choices\"") && lower.contains("\"delta\"") {
+    if contains_ascii_ci(bytes, b"\"choices\"") && contains_ascii_ci(bytes, b"\"delta\"") {
         return Some(SseFormat::OpenAiChatDelta);
     }
-    if lower.contains("\"candidates\"") && lower.contains("\"parts\"") {
+    if contains_ascii_ci(bytes, b"\"candidates\"") && contains_ascii_ci(bytes, b"\"parts\"") {
         return Some(SseFormat::GeminiCandidateStream);
     }
-    if lower.contains("\"model\"")
-        && lower.contains("\"done\"")
-        && (lower.contains("\"response\"") || lower.contains("\"message\""))
+    if contains_ascii_ci(bytes, b"\"model\"")
+        && contains_ascii_ci(bytes, b"\"done\"")
+        && (contains_ascii_ci(bytes, b"\"response\"") || contains_ascii_ci(bytes, b"\"message\""))
     {
         return Some(SseFormat::OllamaNdjson);
     }
     None
+}
+
+fn jit_code_markers_ac() -> Option<&'static AhoCorasick> {
+    static AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(JIT_CODE_SYNTHESIS_MARKERS)
+            .ok()
+    })
+    .as_ref()
 }
 
 fn contains_jit_code_marker(payload: &str) -> bool {
@@ -1724,10 +1784,14 @@ fn contains_jit_code_marker(payload: &str) -> bool {
 
 fn contains_jit_code_marker_bounded(payload: &str, max_bytes: usize) -> bool {
     let bounded = &payload[..floor_char_boundary(payload, max_bytes)];
-    let lower = bounded.to_ascii_lowercase();
-    JIT_CODE_SYNTHESIS_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
+    let bytes = bounded.as_bytes();
+    if let Some(ac) = jit_code_markers_ac() {
+        ac.is_match(bytes)
+    } else {
+        JIT_CODE_SYNTHESIS_MARKERS
+            .iter()
+            .any(|marker| contains_ascii_ci(bytes, marker.as_bytes()))
+    }
 }
 
 fn classify_post_inference_edge(

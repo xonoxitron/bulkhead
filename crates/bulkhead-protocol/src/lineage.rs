@@ -510,4 +510,168 @@ mod tests {
             Ok(None)
         );
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_lineage() -> impl Strategy<Value = LineageTaintV1> {
+            (any::<u64>(), any::<u32>(), any::<u16>(), any::<u8>())
+                .prop_map(|(ep, c, i, cap)| LineageTaintV1::new(ep, c, i, cap))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_lineage_taint_v1_roundtrip_and_mac12_bitflip_tamper(
+                lin in arb_lineage(),
+                key in any::<[u8; 16]>(),
+                mac_bit in 0u16..12,
+                payload_byte in 0usize..14,
+                payload_bit in 0u8..8,
+            ) {
+                let raw = lin.encode_bytes(&key);
+                let hex_str = lin.encode_hex(&key);
+                prop_assert_eq!(raw.len(), LINEAGE_HEADER_SIZE_BYTES);
+                prop_assert_eq!(hex_str.len(), LINEAGE_HEX_LEN);
+
+                let (dec_b, flags_b) =
+                    LineageTaintV1::decode_and_verify_bytes(&raw, &key).expect("valid bytes");
+                let (dec_h, flags_h) =
+                    LineageTaintV1::decode_and_verify_hex(&hex_str, &key).expect("valid hex");
+                prop_assert_eq!(dec_b, lin);
+                prop_assert_eq!(dec_h, lin);
+                prop_assert_eq!(flags_b, flags_h);
+                prop_assert_eq!(flags_b, lin.packed_flags(&key));
+
+                // Epoch component extraction bijectively reconstructs epoch_prefix
+                let reconstructed = (u64::from(lin.tenant_epoch_low16()) << 48)
+                    | (u64::from(lin.mandate_hash32()) << 16)
+                    | u64::from(lin.branch_prefix16());
+                prop_assert_eq!(reconstructed, lin.epoch_prefix);
+
+                // Flipping ANY bit inside the 12-bit MAC ALWAYS fails with InvalidMac
+                let mut mac_tampered = raw;
+                let flipped_flags = u16::from_be_bytes([mac_tampered[14], mac_tampered[15]])
+                    ^ (1u16 << (mac_bit + 4));
+                mac_tampered[14..16].copy_from_slice(&flipped_flags.to_be_bytes());
+                prop_assert_eq!(
+                    LineageTaintV1::decode_and_verify_bytes(&mac_tampered, &key),
+                    Err(LineageError::InvalidMac)
+                );
+
+                // Flipping ANY payload bit ALWAYS changes the full 64-bit SipHash-2-4 tag, and
+                // fails decode whenever the truncated 12-bit MAC differs.
+                let mut payload_tampered = raw;
+                payload_tampered[payload_byte] ^= 1u8 << payload_bit;
+                let mut tampered_lin = lin;
+                match payload_byte {
+                    0..=7 => {
+                        let shift = (7 - payload_byte) * 8 + usize::from(payload_bit);
+                        tampered_lin.epoch_prefix ^= 1u64 << shift;
+                    }
+                    8..=11 => {
+                        let shift = (11 - payload_byte) * 8 + usize::from(payload_bit);
+                        tampered_lin.taint_c ^= 1u32 << shift;
+                    }
+                    _ => {
+                        let shift = (13 - payload_byte) * 8 + usize::from(payload_bit);
+                        tampered_lin.taint_i ^= 1u16 << shift;
+                    }
+                }
+                prop_assert_ne!(
+                    tampered_lin.compute_siphash64(&key),
+                    lin.compute_siphash64(&key)
+                );
+                if tampered_lin.compute_mac12(&key) != lin.compute_mac12(&key) {
+                    prop_assert_eq!(
+                        LineageTaintV1::decode_and_verify_bytes(&payload_tampered, &key),
+                        Err(LineageError::InvalidMac)
+                    );
+                }
+            }
+
+            #[test]
+            fn prop_lineage_lattice_join_axioms_and_hard_context_split(
+                a in arb_lineage(),
+                b in arb_lineage(),
+                c in arb_lineage(),
+            ) {
+                // Idempotence (after saturation of TAINT_I_VIOLATION)
+                let aa = a.lattice_join(a);
+                prop_assert_eq!(aa.lattice_join(a), aa);
+                prop_assert_eq!(aa.taint_c, a.taint_c);
+                prop_assert_eq!(aa.cap_bits, a.cap_bits);
+
+                // Monotonicity: neither operand's taint bits can ever be cleared by join
+                let ab = a.lattice_join(b);
+                prop_assert_eq!(ab.taint_c & a.taint_c, a.taint_c);
+                prop_assert_eq!(ab.taint_c & b.taint_c, b.taint_c);
+                prop_assert_eq!(ab.taint_i & a.taint_i, a.taint_i);
+                prop_assert_eq!(ab.taint_i & b.taint_i, b.taint_i);
+                // Capability bits monotonically narrow (intersection)
+                prop_assert_eq!(ab.cap_bits & !a.cap_bits, 0);
+                prop_assert_eq!(ab.cap_bits & !b.cap_bits, 0);
+
+                // Commutativity on (taint_c, taint_i, cap_bits) & violation predicate
+                let ba = b.lattice_join(a);
+                prop_assert_eq!(ab.taint_c, ba.taint_c);
+                prop_assert_eq!(ab.taint_i, ba.taint_i);
+                prop_assert_eq!(ab.cap_bits, ba.cap_bits);
+                prop_assert_eq!(
+                    ab.is_hard_context_split_violation(),
+                    ba.is_hard_context_split_violation()
+                );
+
+                // Associativity on (taint_c, taint_i, cap_bits)
+                let ab_c = ab.lattice_join(c);
+                let a_bc = a.lattice_join(b.lattice_join(c));
+                prop_assert_eq!(ab_c.taint_c, a_bc.taint_c);
+                prop_assert_eq!(ab_c.taint_i, a_bc.taint_i);
+                prop_assert_eq!(ab_c.cap_bits, a_bc.cap_bits);
+
+                // Biconditional Hard Context Split invariant
+                let expected_violation = (ab.taint_c != 0 && (ab.taint_i & TAINT_I_UNTRUSTED) != 0)
+                    || (ab.taint_i & TAINT_I_VIOLATION) != 0;
+                prop_assert_eq!(ab.is_hard_context_split_violation(), expected_violation);
+                if ab.taint_c != 0 && (ab.taint_i & TAINT_I_UNTRUSTED) != 0 {
+                    prop_assert_ne!(ab.taint_i & TAINT_I_VIOLATION, 0);
+                }
+            }
+
+            #[test]
+            fn prop_lineage_http_headers_and_baggage_roundtrip(
+                lin in arb_lineage(),
+                key in any::<[u8; 16]>(),
+                use_uppercase_hdr in any::<bool>(),
+            ) {
+                let hex_str = lin.encode_hex(&key);
+                let hdr_name = if use_uppercase_hdr {
+                    "X-CAPLOCK-LINEAGE"
+                } else {
+                    "x-caplock-lineage"
+                };
+                let (from_hdr, flags_hdr) =
+                    LineageTaintV1::parse_from_http_headers([(hdr_name, hex_str.as_str())], &key)
+                        .expect("hdr ok")
+                        .expect("hdr present");
+                prop_assert_eq!(from_hdr, lin);
+                prop_assert_eq!(flags_hdr, lin.packed_flags(&key));
+
+                let bag = format!("tenant=acme, {LINEAGE_BAGGAGE_KEY}={hex_str};v=1, env=prod");
+                let (from_bag, flags_bag) =
+                    LineageTaintV1::parse_from_http_headers([("Baggage", bag.as_str())], &key)
+                        .expect("bag ok")
+                        .expect("bag present");
+                prop_assert_eq!(from_bag, lin);
+                prop_assert_eq!(flags_bag, lin.packed_flags(&key));
+            }
+        }
+    }
 }

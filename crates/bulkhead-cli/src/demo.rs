@@ -250,6 +250,7 @@ pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
         per_cgroup_burst_limit: 4,
         window_ns: 100_000_000,
         flood_alert_threshold: 10,
+        ..BackpressureConfig::default()
     });
     let fill_pct = bp.update_ringbuf_fill(780, 1000);
     let mut noisy_throttled = 0usize;

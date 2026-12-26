@@ -426,4 +426,121 @@ mod tests {
             ));
         }
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 512,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_causal_edge_64b_abi_roundtrip_and_bit_packing(
+                ts_ns in any::<u64>(),
+                cgroup_id in any::<u64>(),
+                tgid in any::<u32>(),
+                tid in any::<u32>(),
+                parent_tgid in any::<u32>(),
+                parent_tid in any::<u32>(),
+                obj_id in any::<u64>(),
+                lineage_epoch in any::<u64>(),
+                taint_c in any::<u32>(),
+                taint_i in any::<u16>(),
+                op_code in any::<u8>(),
+                flags in any::<u8>(),
+                lineage_flags in any::<u16>(),
+                reserved in any::<[u8; 6]>(),
+            ) {
+                let pid_tgid = (u64::from(tgid) << 32) | u64::from(tid);
+                let parent_pid_tgid = (u64::from(parent_tgid) << 32) | u64::from(parent_tid);
+                let edge = CausalEdge {
+                    ts_ns,
+                    cgroup_id,
+                    pid_tgid,
+                    parent_pid_tgid,
+                    obj_id,
+                    lineage_epoch,
+                    taint_c,
+                    taint_i,
+                    op_code,
+                    flags,
+                    lineage_flags,
+                    _reserved: reserved,
+                };
+
+                let bytes = edge.to_ne_bytes();
+                prop_assert_eq!(bytes.len(), CAUSAL_EDGE_SIZE_BYTES);
+
+                let from_arr = CausalEdge::from_ne_bytes(&bytes);
+                let from_slice = CausalEdge::from_ne_slice(&bytes).expect("64B slice");
+                prop_assert_eq!(from_arr, edge);
+                prop_assert_eq!(from_slice, edge);
+                prop_assert_eq!(from_arr.to_ne_bytes(), bytes);
+
+                // Bit-packing bijections
+                prop_assert_eq!(from_arr.tgid(), tgid);
+                prop_assert_eq!(from_arr.tid(), tid);
+                prop_assert_eq!(from_arr.parent_tgid(), parent_tgid);
+                prop_assert_eq!(from_arr.parent_tid(), parent_tid);
+                prop_assert_eq!(
+                    from_arr.is_shared_daemon(),
+                    (flags & CausalEdgeFlags::SHARED_DAEMON.bits()) != 0
+                );
+                prop_assert_eq!(
+                    from_arr.is_anon_exec(),
+                    (flags & CausalEdgeFlags::ANON_EXEC.bits()) != 0
+                );
+                prop_assert_eq!(
+                    from_arr.is_soft_fenced(),
+                    (flags & CausalEdgeFlags::SOFT_FENCED.bits()) != 0
+                );
+                prop_assert_eq!(
+                    from_arr.is_backpressure(),
+                    (flags & CausalEdgeFlags::BACKPRESSURE.bits()) != 0
+                );
+                prop_assert_eq!(from_arr.to_lineage_taint().cap_bits, (lineage_flags & 0x000F) as u8);
+
+                let hex_epoch = from_arr.epoch_prefix_hex();
+                prop_assert_eq!(hex_epoch.len(), 16);
+                prop_assert_eq!(u64::from_str_radix(&hex_epoch, 16).ok(), Some(lineage_epoch));
+            }
+
+            #[test]
+            fn prop_causal_edge_op_code_bijection_and_invalid_rejection(op_code in any::<u8>()) {
+                let parsed = CausalOpCode::try_from(op_code);
+                if (1..=9).contains(&op_code) {
+                    let op = parsed.expect("1..=9 valid");
+                    prop_assert_eq!(op.as_u8(), op_code);
+                    prop_assert!(!op.as_str().is_empty());
+                } else {
+                    let is_invalid_op = matches!(
+                        parsed,
+                        Err(ProtocolError::InvalidField { field: "op_code", .. })
+                    );
+                    prop_assert!(is_invalid_op, "expected InvalidField(op_code) for {}", op_code);
+                }
+            }
+
+            #[test]
+            fn prop_causal_edge_non_64b_slice_rejected(
+                bytes in proptest::collection::vec(any::<u8>(), 0..128)
+                    .prop_filter("length must not be 64", |v| v.len() != CAUSAL_EDGE_SIZE_BYTES)
+            ) {
+                let expected_len = bytes.len();
+                let rejected = matches!(
+                    CausalEdge::from_ne_slice(&bytes),
+                    Err(ProtocolError::InvalidFrameLength {
+                        expected: CAUSAL_EDGE_SIZE_BYTES,
+                        actual
+                    }) if actual == expected_len
+                );
+                prop_assert!(rejected, "expected InvalidFrameLength for len {}", expected_len);
+            }
+        }
+    }
 }

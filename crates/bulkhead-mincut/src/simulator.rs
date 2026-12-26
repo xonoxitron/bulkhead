@@ -7,12 +7,13 @@
 //! - **Naive Host-Quarantine** (isolating host network egress and freezing affected cgroups,
 //!   demonstrating catastrophic healthy-work destruction).
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
 use bulkhead_graph::{CausalGraph, EdgeId, NodeId, NodeKind};
 use bulkhead_protocol::{CausalEdgeFlags, CausalOpCode, TAINT_I_UNTRUSTED, TAINT_I_VIOLATION};
 use ed25519_dalek::SigningKey;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::error::MincutError;
@@ -237,7 +238,7 @@ fn evaluate_naive_process_kill(
     total_healthy_edges: usize,
 ) -> StrategyEvaluation {
     let start = Instant::now();
-    let mut killed_procs: HashSet<NodeId> = HashSet::new();
+    let mut killed_procs: FxHashSet<NodeId> = FxHashSet::default();
     let mut queue: VecDeque<NodeId> = VecDeque::new();
 
     for &src in sources {
@@ -251,7 +252,7 @@ fn evaluate_naive_process_kill(
     // Naive EDR process-kill terminates the compromised process tree plus any downstream
     // process tainted by the incident (including shared multi-tenant daemons!).
     while let Some(u) = queue.pop_front() {
-        for edge in graph.outgoing_edges(u) {
+        for edge in graph.outgoing_edges_iter(u) {
             let Some(dst_node) = graph.node(edge.dst) else {
                 continue;
             };
@@ -274,7 +275,7 @@ fn evaluate_naive_process_kill(
     }
 
     // Killing a process terminates every incoming and outgoing edge incident to it.
-    let mut severed_edges: HashSet<EdgeId> = HashSet::new();
+    let mut severed_edges: FxHashSet<EdgeId> = FxHashSet::default();
     let mut healthy_edges_lost = 0_usize;
     for edge in graph.edges() {
         if killed_procs.contains(&edge.src) || killed_procs.contains(&edge.dst) {
@@ -330,15 +331,15 @@ fn evaluate_naive_host_quarantine(
 ) -> StrategyEvaluation {
     let start = Instant::now();
 
-    let affected_cgroups: HashSet<u64> = sources
+    let affected_cgroups: FxHashSet<u64> = sources
         .iter()
         .filter_map(|&nid| graph.node(nid).map(|n| n.cgroup_id))
         .collect();
 
     // Full host network quarantine drops all network/socket/TLS/external-sink edges across
     // the node, freezes processes in affected cgroups, and blocks access to protected sinks.
-    let mut severed_edges: HashSet<EdgeId> = HashSet::new();
-    let mut disrupted_procs: HashSet<NodeId> = HashSet::new();
+    let mut severed_edges: FxHashSet<EdgeId> = FxHashSet::default();
+    let mut disrupted_procs: FxHashSet<NodeId> = FxHashSet::default();
     let mut healthy_edges_lost = 0_usize;
 
     for edge in graph.edges() {

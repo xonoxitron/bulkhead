@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -134,6 +135,9 @@ pub struct HelmTelemetrySection {
     pub ocsf_export_endpoint: Option<String>,
     /// Enable Day-1 60%–80% SIEM causal compression.
     pub siem_compression_enabled: Option<bool>,
+    /// Optional Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` bind address
+    /// (e.g., `"127.0.0.1:9464"`).
+    pub metrics_addr: Option<String>,
 }
 
 /// TOML configuration file format for `bulkheadd --config <path>`.
@@ -191,6 +195,8 @@ pub struct DaemonConfigFile {
     pub shadow_sim: Option<bool>,
     /// Flat enable live read-only RAM-KEV profiling.
     pub ram_kev: Option<bool>,
+    /// Flat optional Prometheus/K8s HTTP observability bind address (e.g., `"127.0.0.1:9464"`).
+    pub metrics_addr: Option<String>,
 }
 
 /// Validated runtime configuration for [`crate::BulkheadDaemon`].
@@ -236,6 +242,10 @@ pub struct DaemonConfig {
     pub bee_shields_enabled: bool,
     /// Optional OCSF telemetry export endpoint URI.
     pub ocsf_export_endpoint: Option<String>,
+    /// Optional Prometheus `/metrics` + Kubernetes `/healthz` & `/readyz` HTTP bind address.
+    ///
+    /// When `None`, no TCP listener is bound; when enabled, loopback (`127.0.0.1:9464`) is recommended.
+    pub metrics_addr: Option<SocketAddr>,
     /// Timeout (ms) for outbound UDS `KillSignalV1` connections/writes.
     pub uds_timeout_ms: u64,
     /// Per-connection idle read timeout (seconds) for inbound trigger UDS peers.
@@ -276,6 +286,7 @@ impl Default for DaemonConfig {
             ram_kev: false,
             bee_shields_enabled: false,
             ocsf_export_endpoint: None,
+            metrics_addr: None,
             uds_timeout_ms: DEFAULT_UDS_TIMEOUT_MS,
             uds_idle_timeout_secs: DEFAULT_UDS_IDLE_TIMEOUT_SECS,
             max_uds_connections: DEFAULT_MAX_UDS_CONNECTIONS,
@@ -368,6 +379,9 @@ impl DaemonConfig {
         if let Some(v) = file_cfg.ram_kev {
             self.ram_kev = v;
         }
+        if let Some(ref addr) = file_cfg.metrics_addr {
+            self.metrics_addr = parse_optional_metrics_addr(addr)?;
+        }
 
         // 2. Apply sectioned Helm ConfigMap tables (`[daemon]`, `[ipc]`, `[shields]`, `[telemetry]`).
         if let Some(d) = file_cfg.daemon {
@@ -448,6 +462,9 @@ impl DaemonConfig {
                 if !ep.trim().is_empty() {
                     self.ocsf_export_endpoint = Some(ep);
                 }
+            }
+            if let Some(ref addr) = telemetry.metrics_addr {
+                self.metrics_addr = parse_optional_metrics_addr(addr)?;
             }
         }
 
@@ -762,6 +779,25 @@ pub fn parse_session_key_hex(raw: &str) -> Result<[u8; 16], DaemonError> {
                 v.len()
             ),
         })
+}
+
+/// Parse an optional Prometheus/Kubernetes HTTP bind address (`"127.0.0.1:9464"`).
+///
+/// Empty strings or `"none"`/`"off"` disable the HTTP listener (`Ok(None)`).
+pub fn parse_optional_metrics_addr(raw: &str) -> Result<Option<SocketAddr>, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Ok(None);
+    }
+    let addr = trimmed.parse::<SocketAddr>().map_err(|e| {
+        DaemonError::InvalidConfig(format!(
+            "invalid metrics_addr `{trimmed}` (expected host:port such as 127.0.0.1:9464): {e}"
+        ))
+    })?;
+    Ok(Some(addr))
 }
 
 /// Return current wall-clock Unix timestamp in milliseconds (saturating safely to `0`).

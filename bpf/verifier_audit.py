@@ -120,6 +120,8 @@ VALID_SEC_PATTERNS = [
 MAX_ALLOWED_LOOP_BOUND = 64
 MAX_ALLOWED_BPF_INSNS = 4096
 MAX_ALLOWED_BPF_STACK = 512
+TIGHTENED_V02_BPF_INSNS = 1500
+TIGHTENED_V02_BPF_STACK = 160
 
 
 class AuditReport:
@@ -458,8 +460,10 @@ def check_licenses_and_sections(report: AuditReport, bpf_sources: Dict[Path, str
 
 
 def check_ringbuf_pairing(report: AuditReport, sources: Dict[Path, str]) -> None:
-    print("\n[5/9] Auditing `bpf_ringbuf_reserve` / `bpf_ringbuf_submit` pairing & NULL checks...")
+    print("\n[5/9] Auditing `bpf_ringbuf_reserve` / `bpf_ringbuf_submit` pairing, NULL checks & `_reserved` zeroing...")
     reserve_count = 0
+    causal_edge_emitters: List[str] = []
+    unzeroed_emitters: List[str] = []
 
     for path, src in sorted(sources.items()):
         clean = strip_c_comments_and_strings(src, keep_strings=False)
@@ -468,7 +472,9 @@ def check_ringbuf_pairing(report: AuditReport, sources: Dict[Path, str]) -> None
             var = m.group(1)
             line_no = clean[: m.start()].count("\n") + 1
 
-            # Extract surrounding function body from match to matching closing brace
+            # Extract surrounding function body from enclosing '{' to matching '}'
+            fn_open = clean.rfind("{", 0, m.start())
+            fn_prefix = clean[fn_open : m.start()] if fn_open != -1 else ""
             depth = 1
             pos = m.end()
             while pos < len(clean) and depth > 0:
@@ -504,8 +510,46 @@ def check_ringbuf_pairing(report: AuditReport, sources: Dict[Path, str]) -> None
 
             report.ok(f"{path.name}:{line_no}: `bpf_ringbuf_reserve` -> NULL check -> `bpf_ringbuf_submit/discard` strictly paired on `{var}`")
 
+            # 4. v0.2.0 invariant: every `struct causal_edge` emitter must explicitly zero all 6 `_reserved[0..5]` bytes
+            is_causal_edge = bool(
+                re.search(rf"\bstruct\s+causal_edge\s*\*\s*{re.escape(var)}\b", fn_prefix)
+                or re.search(r"\bsizeof\s*\(\s*struct\s+causal_edge\s*\)", tail[: tail.find(";") + 1])
+            )
+            if is_causal_edge:
+                loc = f"{path.name}:{line_no}"
+                causal_edge_emitters.append(loc)
+                has_memset = bool(
+                    re.search(
+                        rf"__builtin_memset\s*\(\s*{re.escape(var)}(?:->_reserved)?\s*,\s*0[uUlL]*\s*,",
+                        between,
+                    )
+                )
+                if not has_memset:
+                    missing_idx = [
+                        idx
+                        for idx in range(6)
+                        if not re.search(
+                            rf"\b{re.escape(var)}->_reserved\s*\[\s*{idx}[uUlL]*\s*\]\s*=\s*0[uUlL]*\s*;",
+                            between,
+                        )
+                    ]
+                    if missing_idx:
+                        unzeroed_emitters.append(f"{loc} (missing _reserved indices {missing_idx})")
+
     if reserve_count == 0:
         report.err("No `bpf_ringbuf_reserve` calls found across BPF codebase")
+    if not causal_edge_emitters:
+        report.err("No `struct causal_edge` ringbuf emitters found across BPF codebase")
+    elif unzeroed_emitters:
+        report.err(
+            "Unzeroed `struct causal_edge._reserved[0..5]` bytes in emitter(s): "
+            + ", ".join(unzeroed_emitters)
+        )
+    else:
+        report.ok(
+            f"All {len(causal_edge_emitters)} `struct causal_edge` emitter(s) explicitly zero all 6 `_reserved[0..5]` bytes "
+            f"({', '.join(causal_edge_emitters)})"
+        )
 
 
 def check_stack_and_security_invariants(
@@ -589,16 +633,45 @@ def check_makefile_alignment(report: AuditReport) -> None:
 
 
 def check_host_c_abi_and_siphash(report: AuditReport) -> None:
-    print("\n[8/9] Running host C (`gcc`/`cc`) ABI & SipHash-2-4 golden vector test...")
+    print("\n[8/9] Running host C (`gcc`/`cc`) ABI, SipHash-2-4 golden vector & SWAR header test...")
     cc = shutil.which("gcc") or shutil.which("cc")
     if not cc:
         report.skip("No host C compiler (`gcc`/`cc`) found; skipping live SipHash-2-4 golden vector run")
         return
 
-    harness = r'''
+    # Extract exact SWAR constants from agentsight_tls.bpf.c so host test checks live code values
+    tls_src = (BPF_DIR / "agentsight_tls.bpf.c").read_text(encoding="utf-8")
+    swar_block_m = re.search(
+        r"(#if defined\(__BYTE_ORDER__\).*?#endif)",
+        tls_src,
+        re.S,
+    )
+    swar_defs = swar_block_m.group(1) if swar_block_m else ""
+
+    harness = (
+        r'''
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "include/bulkhead_common.h"
+'''
+        + "\n"
+        + swar_defs
+        + r'''
+
+static int swar_match_hdr(const __u8 *buf, __u32 off) {
+    __u64 w1 = 0, w2 = 0;
+    off &= 0xFFU;
+    if ((buf[off] | 0x20U) != 'x' || buf[off + 1U] != '-')
+        return 0;
+    memcpy(&w1, buf + off + 2U, sizeof(w1));
+    if ((w1 | AGENTSIGHT_SWAR_MASK) != AGENTSIGHT_SWAR_W1)
+        return 0;
+    memcpy(&w2, buf + off + 10U, sizeof(w2));
+    if ((w2 | AGENTSIGHT_SWAR_MASK) != AGENTSIGHT_SWAR_W2)
+        return 0;
+    return 1;
+}
 
 int main(void) {
     __u64 k0 = 0x0706050403020100ULL;
@@ -629,9 +702,40 @@ int main(void) {
             BULKHEAD_TAINT_I_VIOLATION) != 0);
     assert((bulkhead_apply_hard_split(BULKHEAD_TAINT_C_CLEAN, BULKHEAD_TAINT_I_UNTRUSTED) &
             BULKHEAD_TAINT_I_VIOLATION) == 0);
+
+    /* 64-bit SWAR header matching equivalence & anti-punctuation-aliasing checks */
+    const char *matches[] = {
+        "x-caplock-lineage:",
+        "X-Caplock-Lineage:",
+        "X-CAPLOCK-LINEAGE:",
+        "x-CaPlOcK-lInEaGe:"
+    };
+    const char *non_matches[] = {
+        "x-caplock\rlineage:",   /* 0x0d | 0x20 == '-' (0x2d): MUST NOT alias */
+        "x-caplock-lineage\x1a", /* 0x1a | 0x20 == ':' (0x3a): MUST NOT alias */
+        "x\rcaplock-lineage:",   /* 0x0d at byte 1: MUST NOT alias */
+        "x-caplock-lineage;",
+        "y-caplock-lineage:",
+        "x-caplock-lineagf:",
+        "x-caplocl-lineage:"
+    };
+    __u8 scratch[64];
+    for (__u32 off = 0; off < 8U; off++) {
+        for (size_t i = 0; i < sizeof(matches) / sizeof(matches[0]); i++) {
+            memset(scratch, 0, sizeof(scratch));
+            memcpy(scratch + off, matches[i], 18);
+            assert(swar_match_hdr(scratch, off) == 1);
+        }
+        for (size_t i = 0; i < sizeof(non_matches) / sizeof(non_matches[0]); i++) {
+            memset(scratch, 0, sizeof(scratch));
+            memcpy(scratch + off, non_matches[i], 18);
+            assert(swar_match_hdr(scratch, off) == 0);
+        }
+    }
     return 0;
 }
 '''
+    )
     with tempfile.TemporaryDirectory(prefix="bulkhead_abi_") as tmpdir:
         src_p = Path(tmpdir) / "test_abi.c"
         bin_p = Path(tmpdir) / "test_abi"
@@ -646,11 +750,11 @@ int main(void) {
             return
         r_res = subprocess.run([str(bin_p)], capture_output=True, text=True)
         if r_res.returncode != 0:
-            report.err(f"Host C ABI/SipHash assertion failed:\n{r_res.stderr}")
+            report.err(f"Host C ABI/SipHash/SWAR assertion failed:\n{r_res.stderr}")
             return
         report.ok(
             "Host C `_Static_assert`s + SipHash-2-4 golden vectors "
-            "(Aumasson-Bernstein 0xa129ca6149be45e5 & LineageTaint/v1 0xb74b) passed 100%"
+            "(0xa129ca6149be45e5 & LineageTaint/v1 0xb74b) + SWAR header anti-alias tests passed 100%"
         )
 
 
@@ -664,8 +768,26 @@ def find_libbpf_include() -> Optional[Path]:
     return None
 
 
+def parse_bpf_function_stacks(disassembly: str) -> Dict[str, int]:
+    """Compute peak stack offset (bytes below r10) for each named BPF function."""
+    fn_stacks: Dict[str, int] = {}
+    cur_fn: Optional[str] = None
+    for line in disassembly.splitlines():
+        hm = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:", line)
+        if hm and not hm.group(1).startswith("LBB"):
+            cur_fn = hm.group(1)
+            fn_stacks.setdefault(cur_fn, 0)
+            continue
+        if cur_fn is not None and re.match(r"^\s+[0-9]+:", line):
+            for sm in re.finditer(r"r10\s*-\s*(0x[0-9a-fA-F]+|\d+)", line):
+                off = int(sm.group(1), 0)
+                if off > fn_stacks[cur_fn]:
+                    fn_stacks[cur_fn] = off
+    return fn_stacks
+
+
 def check_clang_bpf_compile(report: AuditReport) -> None:
-    print("\n[9/9] Running live `clang -target bpf` CO-RE ELF/BTF/<4096-insn audit (if toolchain present)...")
+    print("\n[9/9] Running live `clang -target bpf` CO-RE ELF/BTF/<4096-insn & v0.2.0 tightened cap audit...")
     clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("clang-16")
     readelf = shutil.which("llvm-readelf") or shutil.which("llvm-readelf-18") or shutil.which("llvm-readelf-16")
     objdump = shutil.which("llvm-objdump") or shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump-16")
@@ -680,7 +802,12 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
     sys_inc = f"/usr/include/{arch_m}-linux-gnu"
 
     modes: List[Tuple[str, Optional[Path]]] = [("no-vmlinux (Dockerfile)", None)]
-    bpftool = shutil.which("bpftool")
+    bpftool = shutil.which("bpftool") or (
+        "/usr/sbin/bpftool" if Path("/usr/sbin/bpftool").is_file() else None
+    )
+
+    obj_insn_records: List[Tuple[str, str, int]] = []
+    fn_stack_records: List[Tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory(prefix="bulkhead_bpf_audit_") as tmpdir:
         tmp = Path(tmpdir)
@@ -733,8 +860,11 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
                 if objdump:
                     dis = subprocess.run([objdump, "-d", str(obj)], capture_output=True, text=True).stdout
                     insns = sum(1 for line in dis.splitlines() if re.match(r"^\s+[0-9]+:", line))
-                    offs = [int(m.group(1), 0) for m in re.finditer(r"r10\s*-\s*(0x[0-9a-fA-F]+|\d+)", dis)]
-                    max_stack = max(offs) if offs else 0
+                    fn_stacks = parse_bpf_function_stacks(dis)
+                    max_stack = max(fn_stacks.values()) if fn_stacks else 0
+                    obj_insn_records.append((mode_name, fname, insns))
+                    for fn_name, fstack in fn_stacks.items():
+                        fn_stack_records.append((mode_name, fname, fn_name, fstack))
                     if insns > MAX_ALLOWED_BPF_INSNS:
                         report.err(f"[{mode_name}] {fname}: {insns} insns exceeds {MAX_ALLOWED_BPF_INSNS} cap")
                         continue
@@ -744,6 +874,45 @@ def check_clang_bpf_compile(report: AuditReport) -> None:
                     insn_info = f" ({insns} insns < {MAX_ALLOWED_BPF_INSNS}, max_stack={max_stack}B <= 512B)"
 
                 report.ok(f"[{mode_name}] {fname} compiled cleanly with -Wall -Werror{insn_info}")
+
+    # v0.2.0 tightened budgets: per-function stack <= 160B and per-object insns <= 1,500
+    if objdump and fn_stack_records:
+        stack_violations = [
+            f"[{m}] {f}:{fn}={st}B"
+            for m, f, fn, st in fn_stack_records
+            if st > TIGHTENED_V02_BPF_STACK
+        ]
+        if stack_violations:
+            report.err(
+                f"v0.2.0 tightened per-function BPF stack cap (<= {TIGHTENED_V02_BPF_STACK}B) exceeded: "
+                + ", ".join(stack_violations)
+            )
+        else:
+            worst_m, worst_f, worst_fn, worst_st = max(fn_stack_records, key=lambda x: x[3])
+            report.ok(
+                f"v0.2.0 tightened per-function BPF stack cap: peak {worst_st}B "
+                f"([{worst_m}] {worst_f}:{worst_fn}) <= {TIGHTENED_V02_BPF_STACK}B "
+                f"(3.2x below {MAX_ALLOWED_BPF_STACK}B Linux ceiling)"
+            )
+
+    if objdump and obj_insn_records:
+        insn_violations = [
+            f"[{m}] {f}={cnt}"
+            for m, f, cnt in obj_insn_records
+            if cnt > TIGHTENED_V02_BPF_INSNS
+        ]
+        if insn_violations:
+            report.err(
+                f"v0.2.0 tightened per-object instruction cap (<= {TIGHTENED_V02_BPF_INSNS}) exceeded: "
+                + ", ".join(insn_violations)
+            )
+        else:
+            worst_m, worst_f, worst_cnt = max(obj_insn_records, key=lambda x: x[2])
+            report.ok(
+                f"v0.2.0 tightened per-object instruction cap: peak {worst_cnt} insns "
+                f"([{worst_m}] {worst_f}) <= {TIGHTENED_V02_BPF_INSNS} "
+                f"(vs {MAX_ALLOWED_BPF_INSNS} TCB ceiling)"
+            )
 
 
 def main() -> int:

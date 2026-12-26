@@ -25,7 +25,7 @@ pub mod error;
 pub mod planner;
 pub mod simulator;
 
-pub use dinic::{CutEdge, DinicNetwork, DinicResult};
+pub use dinic::{CutEdge, DinicNetwork, DinicResult, DinicWorkspace};
 pub use error::MincutError;
 pub use planner::{
     is_edge_healthy, AirlockConfig, AirlockPlanner, ContainmentPlan, ContainmentRequest,
@@ -2816,5 +2816,1075 @@ mod tests {
             report.naive_process_kill.processes_disrupted >= 1,
             "simulator must resolve TGID-only trigger anchor just like planner"
         );
+    }
+
+    // === v0.2.0 Flat CSR, DinicWorkspace, Enterprise 500-Node Scale & Algebraic Proptest Suites ===
+
+    #[test]
+    fn csr_multi_edge_parallel_capacities_and_partial_disable_mask() {
+        let mut net = DinicNetwork::new(4);
+        let e0 = net.add_edge(0, 1, 3.0, "p0").expect("e0");
+        let e1 = net.add_edge(0, 1, 5.0, "p1").expect("e1");
+        let e2 = net.add_edge(0, 1, 7.0, "p2").expect("e2");
+        let _e3 = net.add_edge(1, 2, 100.0, "mid").expect("e3");
+        let _e4 = net.add_edge(2, 3, 20.0, "end").expect("e4");
+
+        let mut ws = DinicWorkspace::new();
+        let r_all = net.solve_with_workspace(0, 3, &mut ws).expect("all");
+        assert!((r_all.max_flow - 15.0).abs() < 1e-9);
+        assert_eq!(r_all.cut_edges.len(), 3);
+
+        // Disable middle parallel edge `e1` (cap 5.0) without rebuilding network
+        let mut disabled = vec![false; net.edge_count()];
+        disabled[e1] = true;
+        let r_masked = net
+            .solve_with_disabled_mask(0, 3, &disabled, &mut ws)
+            .expect("masked");
+        assert!((r_masked.max_flow - 10.0).abs() < 1e-9);
+        assert!((r_masked.total_cut_weight - 10.0).abs() < 1e-9);
+        let mut tags: Vec<&str> = r_masked.cut_edges.iter().map(|e| e.tag).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, vec!["p0", "p2"]);
+
+        // Disable all 3 parallel edges -> disconnected 0 flow
+        disabled[e0] = true;
+        disabled[e2] = true;
+        let r_zero = net
+            .solve_with_disabled_mask(0, 3, &disabled, &mut ws)
+            .expect("zero");
+        assert_eq!(r_zero.max_flow, 0.0);
+        assert!(r_zero.cut_edges.is_empty());
+    }
+
+    #[test]
+    fn csr_self_loops_finite_zero_infinite_and_workspace_shrink_grow_reuse() {
+        let mut ws = DinicWorkspace::new();
+
+        // Large graph first (120 nodes) to grow workspace buffers
+        let mut big = DinicNetwork::new(120);
+        for i in 0..119 {
+            big.add_edge(i, i + 1, if i == 60 { 4.5 } else { 50.0 }, i)
+                .expect("chain");
+        }
+        let r_big = big.solve_with_workspace(0, 119, &mut ws).expect("big");
+        assert!((r_big.max_flow - 4.5).abs() < 1e-9);
+
+        // Shrink to tiny 3-node graph packed with finite, zero, and infinite self-loops
+        let mut small = DinicNetwork::new(3);
+        small.add_edge(0, 0, 99.0, "s_loop_fin").expect("l1");
+        small.add_immutable_edge(0, 0, "s_loop_inf").expect("l2");
+        small.add_edge(1, 1, 0.0, "m_loop_zero").expect("l3");
+        small.add_immutable_edge(1, 1, "m_loop_inf").expect("l4");
+        small.add_edge(2, 2, 12.0, "t_loop_fin").expect("l5");
+        small.add_edge(0, 1, 6.0, "0->1").expect("e1");
+        small.add_edge(1, 2, 4.0, "1->2").expect("e2");
+
+        let r_small_ws = small.solve_with_workspace(0, 2, &mut ws).expect("small ws");
+        let r_small_fresh = small.solve(0, 2).expect("small fresh");
+        assert!((r_small_ws.max_flow - 4.0).abs() < 1e-9);
+        assert_eq!(r_small_ws.cut_edges, r_small_fresh.cut_edges);
+        assert_eq!(r_small_ws.source_partition, r_small_fresh.source_partition);
+        assert_eq!(r_small_ws.sink_partition, r_small_fresh.sink_partition);
+        assert!(r_small_ws.cut_edges.iter().all(|e| e.from != e.to));
+
+        // Grow again on the same workspace
+        let r_big2 = big.solve_with_workspace(0, 119, &mut ws).expect("big2");
+        assert!((r_big2.max_flow - 4.5).abs() < 1e-9);
+        assert_eq!(r_big2.cut_edges, r_big.cut_edges);
+    }
+
+    #[test]
+    fn csr_add_node_and_add_edge_after_solve_invalidates_cached_csr() {
+        let mut net = DinicNetwork::new(2);
+        net.add_edge(0, 1, 5.0, "initial").expect("e1");
+        let r1 = net.solve(0, 1).expect("s1");
+        assert!((r1.max_flow - 5.0).abs() < 1e-9);
+
+        // Add parallel capacity after CSR was already compiled
+        net.add_edge(0, 1, 3.0, "added").expect("e2");
+        let r2 = net.solve(0, 1).expect("s2");
+        assert!((r2.max_flow - 8.0).abs() < 1e-9);
+        assert_eq!(r2.cut_edges.len(), 2);
+
+        // Append a new node and reroute to it
+        let t2 = net.add_node();
+        assert_eq!(t2, 2);
+        net.add_edge(1, t2, 2.5, "ext").expect("e3");
+        let r3 = net.solve(0, t2).expect("s3");
+        assert!((r3.max_flow - 2.5).abs() < 1e-9);
+        assert_eq!(r3.cut_edges.len(), 1);
+        assert_eq!(r3.cut_edges[0].tag, "ext");
+    }
+
+    #[test]
+    fn csr_disabled_mask_shorter_and_longer_than_edge_count_safe() {
+        let mut net = DinicNetwork::new(3);
+        net.add_edge(0, 1, 4.0, "a").expect("a");
+        net.add_edge(1, 2, 4.0, "b").expect("b");
+        let mut ws = DinicWorkspace::new();
+
+        // Empty mask (shorter than edge_count)
+        let r_empty = net
+            .solve_with_disabled_mask(0, 2, &[], &mut ws)
+            .expect("ok");
+        assert!((r_empty.max_flow - 4.0).abs() < 1e-9);
+
+        // 1-element mask disabling only edge 0
+        let r_short = net
+            .solve_with_disabled_mask(0, 2, &[true], &mut ws)
+            .expect("ok");
+        assert_eq!(r_short.max_flow, 0.0);
+
+        // Oversized mask (longer than edge_count) never panics
+        let r_long = net
+            .solve_with_disabled_mask(0, 2, &[false, true, true, true, true], &mut ws)
+            .expect("ok");
+        assert_eq!(r_long.max_flow, 0.0);
+    }
+
+    #[test]
+    fn csr_disabled_infinite_edge_unblocks_finite_min_cut() {
+        let mut net = DinicNetwork::new(4);
+        let inf_edge = net.add_immutable_edge(0, 1, "inf_bridge").expect("inf");
+        net.add_immutable_edge(1, 3, "inf_tail").expect("inf2");
+        net.add_edge(0, 2, 3.0, "fin_a").expect("fin1");
+        net.add_edge(2, 3, 5.0, "fin_b").expect("fin2");
+
+        let mut ws = DinicWorkspace::new();
+        let r_inf = net.solve_with_workspace(0, 3, &mut ws).expect("inf solve");
+        assert!(!r_inf.has_finite_cut);
+        assert_eq!(r_inf.infinite_witness_edges.len(), 2);
+
+        // Disabling `inf_edge` in-place via mask must clear IS_INFINITE and expose exact finite cut (3.0)
+        let mut disabled = vec![false; net.edge_count()];
+        disabled[inf_edge] = true;
+        let r_fin = net
+            .solve_with_disabled_mask(0, 3, &disabled, &mut ws)
+            .expect("fin solve");
+        assert!(r_fin.has_finite_cut);
+        assert!((r_fin.max_flow - 3.0).abs() < 1e-9);
+        assert_eq!(r_fin.cut_edges.len(), 1);
+        assert_eq!(r_fin.cut_edges[0].tag, "fin_a");
+    }
+
+    #[test]
+    fn dinic_workspace_with_capacity_reused_across_heterogeneous_topologies() {
+        let mut ws = DinicWorkspace::with_capacity(16, 32);
+
+        // 1. Disconnected
+        let mut g1 = DinicNetwork::new(4);
+        g1.add_edge(0, 1, 5.0, 1u32).expect("e");
+        let r1 = g1.solve_with_workspace(0, 3, &mut ws).expect("g1");
+        assert_eq!(r1.max_flow, 0.0);
+
+        // 2. Infinite witness
+        let mut g2 = DinicNetwork::new(3);
+        g2.add_immutable_edge(0, 1, 1u32).expect("e");
+        g2.add_immutable_edge(1, 2, 2u32).expect("e");
+        let r2 = g2.solve_with_workspace(0, 2, &mut ws).expect("g2");
+        assert!(!r2.has_finite_cut);
+        assert_eq!(r2.infinite_witness_edges.len(), 2);
+
+        // 3. Bipartite matching (unit capacities)
+        let mut g3 = DinicNetwork::new(8);
+        for l in 1..=3 {
+            g3.add_edge(0, l, 1.0, l as u32).expect("e");
+        }
+        for r in 4..=6 {
+            g3.add_edge(r, 7, 1.0, r as u32).expect("e");
+        }
+        for (l, r) in [(1, 4), (1, 5), (2, 4), (3, 5), (3, 6)] {
+            g3.add_edge(l, r, 1.0, (l * 10 + r) as u32).expect("e");
+        }
+        let r3_ws = g3.solve_with_workspace(0, 7, &mut ws).expect("g3 ws");
+        let r3_ref = g3.solve(0, 7).expect("g3 ref");
+        assert!((r3_ws.max_flow - 3.0).abs() < 1e-9);
+        assert_eq!(r3_ws.cut_edges, r3_ref.cut_edges);
+    }
+
+    #[test]
+    fn planner_with_workspace_split_isolation_multi_iteration_parity() {
+        // Multi-iteration Split-Isolation: 3 shared immutable pools + collateral-capped finite hub
+        let mut graph = CausalGraph::default();
+        for i in 1..=20_u32 {
+            ingest_connect(
+                &mut graph,
+                1_000 + u64::from(i),
+                100 + u64::from(i),
+                2000 + i,
+                5000 + u64::from(i),
+                0x1000 + u64::from(i),
+                0,
+                TAINT_I_SIGNED,
+                0,
+                EdgeEnrichment {
+                    proc_path: Some(format!("/app/bg-{i}")),
+                    sink_uri: Some(format!("tls://bg-svc-{i}:8443")),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut sinks = Vec::new();
+        let mut proxy_node = NodeId(0);
+        for p in 1..=3_u32 {
+            let out = ingest_connect(
+                &mut graph,
+                2_000 + u64::from(p),
+                50,
+                50,
+                7000 + u64::from(p),
+                0,
+                0,
+                TAINT_I_SIGNED,
+                CausalEdgeFlags::SHARED_DAEMON.bits(),
+                EdgeEnrichment {
+                    proc_path: Some("/usr/sbin/envoy".to_owned()),
+                    sink_uri: Some(format!("tcp://postgres-shard-{p}:5432")),
+                    is_shared_daemon: true,
+                    is_immutable_pool: true,
+                    is_protected_sink: true,
+                    ..Default::default()
+                },
+            );
+            proxy_node = out.src_node;
+            sinks.push(out.dst_node);
+        }
+        let c2 = ingest_connect(
+            &mut graph,
+            3_000,
+            50,
+            50,
+            0,
+            0xDEAD_0000_0000_0001,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            CausalEdgeFlags::SHARED_DAEMON.bits(),
+            EdgeEnrichment {
+                proc_path: Some("/usr/sbin/envoy".to_owned()),
+                sink_uri: Some("tls://c2.attacker.invalid:443".to_owned()),
+                is_shared_daemon: true,
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        sinks.push(c2.dst_node);
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![proxy_node],
+            protected_sinks: sinks,
+            now_ms: 1_798_234_810_412,
+            ..Default::default()
+        };
+
+        let mut ws = DinicWorkspace::new();
+        let p_fresh = planner.plan_containment(&graph, &req, None).expect("fresh");
+        let p_ws = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("ws1");
+        let p_ws2 = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("ws2");
+
+        for plan in [&p_fresh, &p_ws, &p_ws2] {
+            assert_eq!(plan.leaks_remaining, 0);
+            assert!(plan.split_isolation_triggered);
+            assert!(plan.cut_edges.iter().any(|e| e.edge_id == c2.edge_id));
+            assert!(plan.cut_edges.iter().all(|e| !e.is_immutable_pool));
+        }
+        assert_eq!(p_fresh.cut_edges, p_ws.cut_edges);
+        assert_eq!(p_ws.cut_edges, p_ws2.cut_edges);
+        assert_eq!(
+            p_fresh.split_isolated_shared_daemons,
+            p_ws.split_isolated_shared_daemons
+        );
+    }
+
+    #[test]
+    fn planner_verified_with_workspace_acknowledges_signed_trigger() {
+        let mut graph = CausalGraph::default();
+        let cl_sk = test_key(0x55);
+        let cl_vk = cl_sk.verifying_key();
+        let bh_sk = test_key(0x44);
+        let bh_vk = bh_sk.verifying_key();
+        let bad_epoch = 0x0194_b8f2_7c41_7e20_u64;
+
+        ingest_connect(
+            &mut graph,
+            1_000,
+            10,
+            808,
+            0,
+            bad_epoch,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/app/agent".to_owned()),
+                sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        let trig = ContainmentTriggerV1::new_signed(
+            "spiffe://acme/ns/sec/sa/caplock",
+            format!("{bad_epoch:016x}"),
+            "spiffe://acme/ns/app/sa/agent",
+            808,
+            ContainmentTriggerReason::TaintViolation,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            1_798_234_810_100,
+            &cl_sk,
+        )
+        .expect("trig");
+
+        let planner = AirlockPlanner::with_default_config();
+        let mut ws = DinicWorkspace::new();
+        let plan = planner
+            .plan_containment_verified_with_workspace(
+                &graph,
+                &ContainmentRequest {
+                    trigger: Some(trig),
+                    now_ms: 1_798_234_810_150,
+                    ..Default::default()
+                },
+                Some(&bh_sk),
+                Some(&cl_vk),
+                &mut ws,
+            )
+            .expect("verified ws plan");
+        assert_eq!(plan.leaks_remaining, 0);
+        assert_eq!(plan.soft_fenced_pids, vec![808]);
+        assert_eq!(
+            plan.soft_fence
+                .trigger_ack
+                .as_ref()
+                .map(|a| a.status.as_str()),
+            Some("ok")
+        );
+        plan.kill_signal
+            .as_ref()
+            .expect("ks")
+            .verify(
+                &bh_vk,
+                Some(1_798_234_810_200),
+                DEFAULT_CONTROL_FRESHNESS_MS,
+            )
+            .expect("ks verifies");
+    }
+
+    #[test]
+    fn dinic_csr_empty_and_isolated_vertices_workspace_reuse() {
+        let net: DinicNetwork<u32> = DinicNetwork::new(10);
+        let mut ws = DinicWorkspace::new();
+        let res = net
+            .solve_with_workspace(0, 9, &mut ws)
+            .expect("empty edges");
+        assert!(res.has_finite_cut);
+        assert_eq!(res.max_flow, 0.0);
+        assert_eq!(res.source_partition, vec![0]);
+        assert_eq!(res.sink_partition.len(), 9);
+        assert!(res.cut_edges.is_empty());
+    }
+
+    #[test]
+    fn dinic_csr_antiparallel_edges_and_backflow_cancellation() {
+        // Antiparallel edges between every interior pair verifying CSR reverse-edge pairing.
+        let mut net = DinicNetwork::new(5);
+        net.add_edge(0, 1, 10.0, "s->1").expect("e");
+        net.add_edge(0, 2, 10.0, "s->2").expect("e");
+        net.add_edge(1, 2, 5.0, "1->2").expect("e");
+        net.add_edge(2, 1, 5.0, "2->1").expect("e");
+        net.add_edge(1, 3, 6.0, "1->3").expect("e");
+        net.add_edge(3, 1, 4.0, "3->1").expect("e");
+        net.add_edge(2, 3, 7.0, "2->3").expect("e");
+        net.add_edge(3, 2, 3.0, "3->2").expect("e");
+        net.add_edge(3, 4, 15.0, "3->t").expect("e");
+        net.add_edge(2, 4, 5.0, "2->t").expect("e");
+
+        let mut ws = DinicWorkspace::new();
+        let r1 = net.solve(0, 4).expect("solve");
+        let r2 = net.solve_with_workspace(0, 4, &mut ws).expect("ws");
+        assert!(r1.has_finite_cut);
+        assert!((r1.max_flow - 18.0).abs() < 1e-9);
+        assert!((r1.max_flow - r1.total_cut_weight).abs() < 1e-9);
+        assert_eq!(r1.cut_edges, r2.cut_edges);
+    }
+
+    #[test]
+    fn enterprise_scale_500_node_1500_edge_airlock_sla_and_invariants() {
+        // Multi-tier enterprise graph: >=500 nodes, >=1,500 edges:
+        // - 100 microservices × 4 healthy socket/service edges each (400+ nodes, ~1,200 edges)
+        // - 5 shared multi-tenant daemons (Nginx/Envoy/Redis/Kafka/Postgres-Proxy) with w = inf pools
+        // - 20 protected high-value sinks (IMDS, KMS, secrets, DB ledgers)
+        // - 3-hop lateral compromise attempting both direct exfil & shared-daemon contagion
+        let mut graph = CausalGraph::default();
+        let mut ts = 1_000_000_u64;
+
+        // 5 shared daemons (PIDs 50..=54) connected to 20 protected immutable pools (4 each)
+        let mut protected_sinks = Vec::new();
+        let mut shared_daemon_pids = Vec::new();
+        for d in 0..5_u32 {
+            let dpid = 50 + d;
+            shared_daemon_pids.push(dpid);
+            for k in 0..4_u32 {
+                ts += 10;
+                let out = ingest_connect(
+                    &mut graph,
+                    ts,
+                    10 + u64::from(d),
+                    dpid,
+                    80_000 + u64::from(d * 10 + k),
+                    0,
+                    0,
+                    TAINT_I_SIGNED,
+                    CausalEdgeFlags::SHARED_DAEMON.bits(),
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/usr/sbin/shared-daemon-{d}")),
+                        sink_uri: Some(format!("tcp://immutable-ledger-{d}-{k}:5432")),
+                        is_shared_daemon: true,
+                        is_immutable_pool: true,
+                        is_protected_sink: true,
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+                protected_sinks.push(out.dst_node);
+            }
+        }
+
+        // 100 microservices (PIDs 1000..1100), each with 4 dedicated healthy endpoints + calls to
+        // neighboring services + shared daemons -> >=500 nodes & >=1,500 edges!
+        for svc in 0..100_u32 {
+            let pid = 1000 + svc;
+            // 4 unique healthy endpoint nodes per microservice = 400 endpoint nodes + 100 svc nodes = 500!
+            for ep in 0..4_u32 {
+                ts += 10;
+                ingest_connect(
+                    &mut graph,
+                    ts,
+                    100 + u64::from(svc),
+                    pid,
+                    100_000 + u64::from(svc * 10 + ep),
+                    0x5000 + u64::from(svc),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/app/microsvc-{svc}")),
+                        sink_uri: Some(format!("tls://internal-ep-{svc}-{ep}:8443")),
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+            // 9 mesh fan-out edges per microservice (to shared endpoints & peers) -> +900 edges
+            for hop in 1..=9_u32 {
+                ts += 10;
+                let peer_ep = (svc + hop * 7) % 100;
+                ingest_connect(
+                    &mut graph,
+                    ts,
+                    100 + u64::from(svc),
+                    pid,
+                    100_000 + u64::from(peer_ep * 10 + (hop % 4)),
+                    0x5000 + u64::from(svc),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        proc_path: Some(format!("/app/microsvc-{svc}")),
+                        sink_uri: Some(format!("tls://internal-ep-{peer_ep}-{}:8443", hop % 4)),
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+            // 2 healthy tenant edges into shared daemons -> +200 edges
+            for slot in 0..2_u32 {
+                ts += 10;
+                let dpid = 50 + ((svc + slot) % 5);
+                ingest_fork(
+                    &mut graph,
+                    ts,
+                    100 + u64::from(svc),
+                    pid,
+                    dpid,
+                    0x6000 + u64::from(svc),
+                    0,
+                    TAINT_I_SIGNED,
+                    0,
+                    EdgeEnrichment {
+                        parent_proc_path: Some(format!("/app/microsvc-{svc}")),
+                        proc_path: Some(format!("/usr/sbin/shared-daemon-{}", (svc + slot) % 5)),
+                        is_shared_daemon: true,
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        // 3-hop lateral compromise: PID 9001 -> 9002 -> 9003 -> (IMDS + KMS + Shared Daemon 0 & 1)
+        let bad_epoch = 0xDEAD_BEEF_5000_0001_u64;
+        ts += 100;
+        let hop1 = ingest_fork(
+            &mut graph,
+            ts,
+            999,
+            9001,
+            9002,
+            bad_epoch,
+            0,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/app/triage-agent".to_owned()),
+                proc_path: Some("/usr/bin/python3".to_owned()),
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        ts += 100;
+        let _hop2 = ingest_fork(
+            &mut graph,
+            ts,
+            999,
+            9002,
+            9003,
+            bad_epoch,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/usr/bin/python3".to_owned()),
+                proc_path: Some("/bin/sh".to_owned()),
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        ts += 100;
+        let imds = ingest_connect(
+            &mut graph,
+            ts,
+            999,
+            9003,
+            0,
+            bad_epoch,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                proc_path: Some("/bin/sh".to_owned()),
+                sink_uri: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+                is_protected_sink: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+        protected_sinks.push(imds.dst_node);
+
+        ts += 100;
+        let _to_shared0 = ingest_fork(
+            &mut graph,
+            ts,
+            999,
+            9003,
+            50,
+            bad_epoch,
+            TAINT_C_PII,
+            TAINT_I_UNTRUSTED,
+            0,
+            EdgeEnrichment {
+                parent_proc_path: Some("/bin/sh".to_owned()),
+                proc_path: Some("/usr/sbin/shared-daemon-0".to_owned()),
+                is_shared_daemon: true,
+                matches_baseline: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let stats = graph.stats();
+        assert!(
+            stats.node_count >= 500,
+            "expected >= 500 nodes, got {}",
+            stats.node_count
+        );
+        assert!(
+            stats.edge_count >= 1_500,
+            "expected >= 1,500 edges, got {}",
+            stats.edge_count
+        );
+
+        let planner = AirlockPlanner::with_default_config();
+        let req = ContainmentRequest {
+            compromised_sources: vec![hop1.src_node],
+            protected_sinks,
+            now_ms: 1_798_234_810_412,
+            ..Default::default()
+        };
+
+        let mut ws = DinicWorkspace::with_capacity(stats.node_count + 4, stats.edge_count + 32);
+        let plan_fresh = planner
+            .plan_containment(&graph, &req, None)
+            .expect("500-node plan");
+        let plan_ws = planner
+            .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+            .expect("500-node ws plan");
+
+        assert_eq!(plan_ws.leaks_remaining, 0);
+        assert!(plan_ws.collateral_ratio <= DEFAULT_MAX_COLLATERAL_RATIO + 1e-12);
+        assert!(plan_ws.cut_edges.iter().all(|e| !e.is_immutable_pool));
+        for dpid in &shared_daemon_pids {
+            assert!(
+                !plan_ws.soft_fenced_pids.contains(dpid),
+                "shared daemon PID {dpid} must never be soft-fenced"
+            );
+        }
+        assert!(
+            plan_ws.solve_time_us < DEFAULT_MINCUT_SLA_MS * 1_000,
+            "500-node solve {}us exceeded 180ms SLA",
+            plan_ws.solve_time_us
+        );
+        assert_eq!(plan_fresh.cut_edges, plan_ws.cut_edges);
+        assert_eq!(
+            plan_fresh.split_isolated_shared_daemons,
+            plan_ws.split_isolated_shared_daemons
+        );
+    }
+
+    mod prop_tests {
+        use std::collections::VecDeque;
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn has_positive_path_excluding(
+            n: usize,
+            edges: &[(usize, usize, f64)],
+            excluded: &[bool],
+            src: usize,
+            sink: usize,
+        ) -> bool {
+            let mut visited = vec![false; n];
+            let mut q = VecDeque::new();
+            visited[src] = true;
+            q.push_back(src);
+            while let Some(u) = q.pop_front() {
+                if u == sink {
+                    return true;
+                }
+                for (idx, &(from, to, cap)) in edges.iter().enumerate() {
+                    if from == u && !excluded[idx] && cap > 0.0 && !visited[to] {
+                        visited[to] = true;
+                        q.push_back(to);
+                    }
+                }
+            }
+            false
+        }
+
+        fn has_infinite_path(
+            n: usize,
+            edges: &[(usize, usize, f64)],
+            src: usize,
+            sink: usize,
+        ) -> bool {
+            let mut visited = vec![false; n];
+            let mut q = VecDeque::new();
+            visited[src] = true;
+            q.push_back(src);
+            while let Some(u) = q.pop_front() {
+                if u == sink {
+                    return true;
+                }
+                for &(from, to, cap) in edges {
+                    if from == u && cap.is_infinite() && !visited[to] {
+                        visited[to] = true;
+                        q.push_back(to);
+                    }
+                }
+            }
+            false
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_dinic_max_flow_equals_min_cut_theorem_and_workspace_parity(
+                n in 2usize..=18,
+                raw_edges in proptest::collection::vec((0usize..32, 0usize..32, 0u16..=400), 0..=64),
+            ) {
+                let src = 0usize;
+                let sink = n - 1;
+                let mut net = DinicNetwork::new(n);
+                let mut edges = Vec::with_capacity(raw_edges.len());
+
+                for (idx, (u_raw, v_raw, cap_q)) in raw_edges.into_iter().enumerate() {
+                    let u = u_raw % n;
+                    let v = v_raw % n;
+                    // Exact quarter-unit capacities (eliminates rounding noise while testing fractional floats)
+                    let cap = f64::from(cap_q) / 4.0;
+                    net.add_edge(u, v, cap, idx).expect("valid edge");
+                    edges.push((u, v, cap));
+                }
+
+                // Pre-dirty workspace with a small dummy solve to test full scratch buffer reset!
+                let mut ws = DinicWorkspace::new();
+                let mut dummy = DinicNetwork::new(3);
+                dummy.add_edge(0, 1, 9.0, 0usize).expect("d1");
+                dummy.add_edge(1, 2, 9.0, 1usize).expect("d2");
+                let _ = dummy.solve_with_workspace(0, 2, &mut ws).expect("dummy");
+
+                let res_fresh = net.solve(src, sink).expect("fresh solve");
+                let res_ws = net.solve_with_workspace(src, sink, &mut ws).expect("ws solve");
+
+                // 1. Exact solve() == solve_with_workspace() parity
+                prop_assert!(res_fresh.has_finite_cut);
+                prop_assert_eq!(res_fresh.has_finite_cut, res_ws.has_finite_cut);
+                prop_assert!((res_fresh.max_flow - res_ws.max_flow).abs() <= 1e-12);
+                prop_assert!((res_fresh.total_cut_weight - res_ws.total_cut_weight).abs() <= 1e-12);
+                prop_assert_eq!(&res_fresh.cut_edges, &res_ws.cut_edges);
+                prop_assert_eq!(&res_fresh.source_partition, &res_ws.source_partition);
+                prop_assert_eq!(&res_fresh.sink_partition, &res_ws.sink_partition);
+                prop_assert_eq!(res_fresh.phases, res_ws.phases);
+
+                // 2. (S, T) partition axioms: S union T == V, S intersect T == empty, s in S, t in T
+                let mut in_s = vec![false; n];
+                let mut in_t = vec![false; n];
+                for &v in &res_ws.source_partition {
+                    prop_assert!(!in_s[v]);
+                    in_s[v] = true;
+                }
+                for &v in &res_ws.sink_partition {
+                    prop_assert!(!in_t[v]);
+                    prop_assert!(!in_s[v]);
+                    in_t[v] = true;
+                }
+                prop_assert_eq!(res_ws.source_partition.len() + res_ws.sink_partition.len(), n);
+                prop_assert!(in_s[src]);
+                prop_assert!(in_t[sink]);
+
+                // 3. Algebraic Max-Flow == Min-Cut theorem
+                let cut_sum: f64 = res_ws.cut_edges.iter().map(|e| e.capacity).sum();
+                let tol = 1e-9 * res_ws.max_flow.max(1.0);
+                prop_assert!((res_ws.max_flow - cut_sum).abs() <= tol);
+                prop_assert!((res_ws.total_cut_weight - cut_sum).abs() <= tol);
+
+                // 4. Every cut edge is forward S -> T with positive capacity; EVERY S -> T positive
+                //    edge is in the cut (proving saturation & minimality!)
+                let mut in_cut = vec![false; edges.len()];
+                for ce in &res_ws.cut_edges {
+                    prop_assert!(in_s[ce.from]);
+                    prop_assert!(in_t[ce.to]);
+                    prop_assert!(ce.capacity > 0.0);
+                    prop_assert!(!in_cut[ce.tag]);
+                    in_cut[ce.tag] = true;
+                    let (orig_u, orig_v, orig_cap) = edges[ce.tag];
+                    prop_assert_eq!(ce.from, orig_u);
+                    prop_assert_eq!(ce.to, orig_v);
+                    prop_assert!((ce.capacity - orig_cap).abs() <= 1e-12);
+                }
+                for (idx, &(u, v, cap)) in edges.iter().enumerate() {
+                    if in_s[u] && in_t[v] && cap > 0.0 {
+                        prop_assert!(in_cut[idx], "positive S->T edge {idx} missing from cut");
+                    }
+                }
+
+                // 5. Removing cut_edges eliminates EVERY positive-capacity s -> t path!
+                prop_assert!(!has_positive_path_excluding(n, &edges, &in_cut, src, sink));
+            }
+
+            #[test]
+            fn prop_dinic_disabled_mask_exact_equivalence_to_rebuilt_network(
+                n in 2usize..=14,
+                raw_edges in proptest::collection::vec(
+                    (0usize..24, 0usize..24, 0u16..=60, any::<bool>(), any::<bool>()),
+                    0..=48,
+                ),
+            ) {
+                let src = 0usize;
+                let sink = n - 1;
+                let mut full_net = DinicNetwork::new(n);
+                let mut rebuilt_net = DinicNetwork::new(n);
+                let mut disabled = Vec::with_capacity(raw_edges.len());
+
+                for (idx, (u_raw, v_raw, cap_q, is_inf, is_disabled)) in
+                    raw_edges.into_iter().enumerate()
+                {
+                    let u = u_raw % n;
+                    let v = v_raw % n;
+                    let cap = if is_inf {
+                        f64::INFINITY
+                    } else {
+                        f64::from(cap_q) / 2.0
+                    };
+                    full_net.add_edge(u, v, cap, idx).expect("full");
+                    disabled.push(is_disabled);
+                    if !is_disabled {
+                        rebuilt_net.add_edge(u, v, cap, idx).expect("rebuilt");
+                    }
+                }
+
+                let mut ws = DinicWorkspace::new();
+                let r_masked = full_net
+                    .solve_with_disabled_mask(src, sink, &disabled, &mut ws)
+                    .expect("masked");
+                let r_rebuilt = rebuilt_net.solve(src, sink).expect("rebuilt");
+
+                prop_assert_eq!(r_masked.has_finite_cut, r_rebuilt.has_finite_cut);
+                if r_masked.has_finite_cut {
+                    prop_assert!((r_masked.max_flow - r_rebuilt.max_flow).abs() <= 1e-9);
+                    prop_assert!(
+                        (r_masked.total_cut_weight - r_rebuilt.total_cut_weight).abs() <= 1e-9
+                    );
+                    prop_assert_eq!(r_masked.cut_edges, r_rebuilt.cut_edges);
+                    prop_assert_eq!(r_masked.source_partition, r_rebuilt.source_partition);
+                    prop_assert_eq!(r_masked.sink_partition, r_rebuilt.sink_partition);
+                } else {
+                    prop_assert!(r_masked.max_flow.is_infinite());
+                    prop_assert_eq!(
+                        r_masked.infinite_witness_edges,
+                        r_rebuilt.infinite_witness_edges
+                    );
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_dinic_infinite_capacity_witness_duality(
+                n in 2usize..=16,
+                raw_edges in proptest::collection::vec(
+                    (0usize..24, 0usize..24, 1u16..=50, 0u8..=4),
+                    0..=48,
+                ),
+            ) {
+                let src = 0usize;
+                let sink = n - 1;
+                let mut net = DinicNetwork::new(n);
+                let mut edges = Vec::with_capacity(raw_edges.len());
+
+                for (idx, (u_raw, v_raw, cap_q, inf_roll)) in raw_edges.into_iter().enumerate() {
+                    let u = u_raw % n;
+                    let v = v_raw % n;
+                    let cap = if inf_roll == 0 {
+                        f64::INFINITY
+                    } else {
+                        f64::from(cap_q)
+                    };
+                    net.add_edge(u, v, cap, idx).expect("edge");
+                    edges.push((u, v, cap));
+                }
+
+                let mut ws = DinicWorkspace::new();
+                let res = net.solve_with_workspace(src, sink, &mut ws).expect("solve");
+                let expected_inf_path = has_infinite_path(n, &edges, src, sink);
+
+                prop_assert_eq!(!res.has_finite_cut, expected_inf_path);
+                if expected_inf_path {
+                    prop_assert!(res.max_flow.is_infinite());
+                    prop_assert!(res.total_cut_weight.is_infinite());
+                    prop_assert!(res.cut_edges.is_empty());
+                    prop_assert!(!res.infinite_witness_edges.is_empty());
+                    prop_assert_eq!(res.infinite_witness_edges[0].from, src);
+                    prop_assert_eq!(
+                        res.infinite_witness_edges
+                            .last()
+                            .map(|e| e.to),
+                        Some(sink)
+                    );
+                    for pair in res.infinite_witness_edges.windows(2) {
+                        prop_assert_eq!(pair[0].to, pair[1].from);
+                    }
+                    for we in &res.infinite_witness_edges {
+                        prop_assert!(we.capacity.is_infinite());
+                    }
+                } else {
+                    prop_assert!(res.max_flow.is_finite());
+                    prop_assert!(res.infinite_witness_edges.is_empty());
+                    for ce in &res.cut_edges {
+                        prop_assert!(ce.capacity.is_finite());
+                    }
+                    let tol = 1e-9 * res.max_flow.max(1.0);
+                    prop_assert!((res.max_flow - res.total_cut_weight).abs() <= tol);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_airlock_collateral_cap_zero_leak_and_workspace_parity(
+                healthy_bg in 10u32..=30,
+                hub_healthy_sinks in 1u32..=6,
+                use_immutable_pool in any::<bool>(),
+                include_direct_c2 in any::<bool>(),
+                max_ratio_pct in 0u8..=40,
+            ) {
+                let mut graph = CausalGraph::default();
+                let mut ts = 1_000u64;
+
+                // Background healthy business edges
+                for i in 1..=healthy_bg {
+                    ts += 10;
+                    ingest_connect(
+                        &mut graph,
+                        ts,
+                        100 + u64::from(i),
+                        2000 + i,
+                        5000 + u64::from(i),
+                        0x1000 + u64::from(i),
+                        0,
+                        TAINT_I_SIGNED,
+                        0,
+                        EdgeEnrichment {
+                            proc_path: Some(format!("/app/bg-{i}")),
+                            sink_uri: Some(format!("tls://bg-db-{i}:5432")),
+                            matches_baseline: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                // Shared daemon / hub node (PID 50) serving protected sinks
+                let mut sinks = Vec::new();
+                let mut hub_node = NodeId(0);
+                for k in 1..=hub_healthy_sinks {
+                    ts += 10;
+                    let is_pool = use_immutable_pool && k == 1;
+                    let out = ingest_connect(
+                        &mut graph,
+                        ts,
+                        50,
+                        50,
+                        7000 + u64::from(k),
+                        0,
+                        0,
+                        TAINT_I_SIGNED,
+                        if is_pool {
+                            CausalEdgeFlags::SHARED_DAEMON.bits()
+                        } else {
+                            0
+                        },
+                        EdgeEnrichment {
+                            proc_path: Some("/usr/sbin/shared-hub".to_owned()),
+                            sink_uri: Some(format!("tcp://protected-db-{k}:5432")),
+                            is_shared_daemon: use_immutable_pool,
+                            is_immutable_pool: is_pool,
+                            is_protected_sink: true,
+                            matches_baseline: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    hub_node = out.src_node;
+                    sinks.push(out.dst_node);
+                }
+
+                // Compromised client (PID 9001) -> hub_node (+ optional direct C2 egress)
+                let bad_epoch = 0xCAFE_0000_0000_0001_u64;
+                ts += 10;
+                let atk = ingest_fork(
+                    &mut graph,
+                    ts,
+                    999,
+                    9001,
+                    50,
+                    bad_epoch,
+                    TAINT_C_PII,
+                    TAINT_I_UNTRUSTED,
+                    0,
+                    EdgeEnrichment {
+                        parent_proc_path: Some("/tmp/rogue-client".to_owned()),
+                        proc_path: Some("/usr/sbin/shared-hub".to_owned()),
+                        is_shared_daemon: use_immutable_pool,
+                        matches_baseline: Some(false),
+                        ..Default::default()
+                    },
+                );
+
+                if include_direct_c2 {
+                    ts += 10;
+                    let c2 = ingest_connect(
+                        &mut graph,
+                        ts,
+                        999,
+                        9001,
+                        0,
+                        bad_epoch,
+                        TAINT_C_IAM_CREDS,
+                        TAINT_I_UNTRUSTED,
+                        0,
+                        EdgeEnrichment {
+                            proc_path: Some("/tmp/rogue-client".to_owned()),
+                            sink_uri: Some("tls://c2.invalid:443".to_owned()),
+                            is_protected_sink: true,
+                            matches_baseline: Some(false),
+                            ..Default::default()
+                        },
+                    );
+                    sinks.push(c2.dst_node);
+                }
+
+                let max_ratio = f64::from(max_ratio_pct) / 100.0;
+                let planner = AirlockPlanner::new(AirlockConfig {
+                    max_collateral_ratio: max_ratio,
+                    ..Default::default()
+                })
+                .expect("valid config");
+
+                let req = ContainmentRequest {
+                    compromised_sources: vec![atk.src_node, hub_node],
+                    protected_sinks: sinks,
+                    now_ms: 1_798_234_810_412,
+                    ..Default::default()
+                };
+
+                let mut ws = DinicWorkspace::new();
+                let plan_fresh = planner.plan_containment(&graph, &req, None).expect("plan");
+                let plan_ws = planner
+                    .plan_containment_with_workspace(&graph, &req, None, &mut ws)
+                    .expect("ws plan");
+
+                // Core Airlock security & availability invariants
+                prop_assert_eq!(plan_ws.leaks_remaining, 0);
+                prop_assert!(plan_ws.collateral_ratio <= max_ratio + 1e-12);
+                prop_assert!(plan_ws.cut_edges.iter().all(|e| !e.is_immutable_pool));
+                if use_immutable_pool {
+                    prop_assert!(!plan_ws.soft_fenced_pids.contains(&50));
+                }
+
+                // Exact parity between fresh and workspace-reusing planning
+                prop_assert_eq!(plan_fresh.leaks_remaining, plan_ws.leaks_remaining);
+                prop_assert_eq!(plan_fresh.healthy_edges_cut, plan_ws.healthy_edges_cut);
+                prop_assert!((plan_fresh.collateral_ratio - plan_ws.collateral_ratio).abs() <= 1e-12);
+                prop_assert_eq!(plan_fresh.cut_edges, plan_ws.cut_edges);
+                prop_assert_eq!(
+                    plan_fresh.split_isolated_shared_daemons,
+                    plan_ws.split_isolated_shared_daemons
+                );
+                prop_assert_eq!(plan_fresh.soft_fenced_pids, plan_ws.soft_fenced_pids);
+            }
+        }
     }
 }

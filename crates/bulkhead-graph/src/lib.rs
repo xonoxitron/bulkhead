@@ -12,7 +12,8 @@ pub mod matcher;
 
 pub use backpressure::{
     BackpressureConfig, BackpressureController, BackpressureDecision, BackpressureMetrics,
-    CgroupBackpressureState, DEFAULT_RINGBUF_BACKPRESSURE_PCT,
+    CgroupBackpressureState, DEFAULT_MAX_SEEN_EPOCHS, DEFAULT_MAX_TRACKED_CGROUPS,
+    DEFAULT_RINGBUF_BACKPRESSURE_PCT,
 };
 pub use compressor::{CompressionMetrics, SiemCompressor, ESTIMATED_RAW_SIEM_EVENT_BYTES};
 pub use dag::{
@@ -253,6 +254,7 @@ mod tests {
             per_cgroup_burst_limit: 4,
             window_ns: 100_000_000,
             flood_alert_threshold: 10,
+            ..BackpressureConfig::default()
         });
 
         // Ringbuf hits 75% fill (> 70% watermark)
@@ -613,6 +615,7 @@ mod tests {
             per_cgroup_burst_limit: 2,
             window_ns: 100_000_000,
             flood_alert_threshold: 5,
+            ..BackpressureConfig::default()
         });
         bp.set_global_fill_pct(80);
 
@@ -689,5 +692,116 @@ mod tests {
                 .expect("compress_graph");
         sg.verify(&vk).expect("verify compressed graph");
         assert!(metrics.raw_events_ingested >= 3);
+    }
+
+    #[test]
+    fn exec_label_change_from_immutable_pool_to_shell_clears_immutability_and_propagates_taint() {
+        let mut graph = CausalGraph::new(GraphConfig::default());
+        graph.add_immutable_pool("/opt/pool-worker");
+
+        let p = pid_tgid(4200);
+        let parent = pid_tgid(4100);
+        let attack_epoch = 0x0194_b8f2_7c41_7e20_u64;
+
+        // 1. Process P initially execs an immutable pool binary -> marked immutable (`w = ∞`).
+        let pool_exec = CausalEdge {
+            ts_ns: 1_000_000,
+            cgroup_id: 50,
+            pid_tgid: p,
+            parent_pid_tgid: parent,
+            obj_id: 0,
+            lineage_epoch: 0,
+            taint_c: 0,
+            taint_i: TAINT_I_SIGNED,
+            op_code: CausalOpCode::Exec.as_u8(),
+            flags: 0,
+            lineage_flags: 0,
+            _reserved: [0; 6],
+        };
+        let out1 = graph
+            .ingest_edge_with_meta(
+                &pool_exec,
+                &EdgeEnrichment {
+                    parent_proc_path: Some("/usr/sbin/supervisor".to_owned()),
+                    proc_path: Some("/opt/pool-worker".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("pool exec");
+        assert!(
+            graph
+                .node(out1.dst_node)
+                .expect("dst1")
+                .is_immutable_pool_node
+        );
+        assert!(graph.edge(out1.edge_id).expect("edge1").is_immutable_pool);
+        assert!(graph
+            .edge(out1.edge_id)
+            .expect("edge1")
+            .weight
+            .is_infinite());
+
+        // 2. Process P subsequently execs `/bin/sh` with PII + UNTRUSTED + attack epoch:
+        //    MUST NOT inherit stale `is_immutable_pool = true`, MUST get finite weight,
+        //    MUST propagate taint & epoch onto `/bin/sh`!
+        let shell_exec = CausalEdge {
+            ts_ns: 2_000_000,
+            cgroup_id: 50,
+            pid_tgid: p,
+            parent_pid_tgid: parent,
+            obj_id: 0,
+            lineage_epoch: attack_epoch,
+            taint_c: TAINT_C_PII,
+            taint_i: TAINT_I_UNTRUSTED,
+            op_code: CausalOpCode::Exec.as_u8(),
+            flags: 0,
+            lineage_flags: 0xb74b,
+            _reserved: [0; 6],
+        };
+        let out2 = graph
+            .ingest_edge_with_meta(
+                &shell_exec,
+                &EdgeEnrichment {
+                    proc_path: Some("/bin/sh".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("shell exec");
+
+        let dst2 = graph.node(out2.dst_node).expect("dst2");
+        let edge2 = graph.edge(out2.edge_id).expect("edge2");
+        assert_eq!(dst2.label, "/bin/sh");
+        assert!(
+            !dst2.is_immutable_pool_node,
+            "exec into /bin/sh must clear cached is_immutable_pool_node"
+        );
+        assert!(
+            !edge2.is_immutable_pool,
+            "exec edge into /bin/sh must NOT inherit stale is_immutable_pool"
+        );
+        assert!(
+            edge2.weight.is_finite(),
+            "exec edge into /bin/sh must be cuttable by Airlock Dinic"
+        );
+        assert_ne!(
+            dst2.taint_c & TAINT_C_PII,
+            0,
+            "PII taint must propagate to /bin/sh"
+        );
+        assert_ne!(
+            dst2.taint_i & TAINT_I_UNTRUSTED,
+            0,
+            "UNTRUSTED integrity taint must propagate to /bin/sh"
+        );
+        assert_ne!(
+            dst2.taint_i & bulkhead_protocol::TAINT_I_VIOLATION,
+            0,
+            "Hard Context Split violation must be recorded on /bin/sh"
+        );
+        assert_eq!(dst2.lineage_epoch, attack_epoch);
+        assert!(
+            graph.nodes_for_epoch(attack_epoch).contains(&out2.dst_node),
+            "/bin/sh must be indexed under attack_epoch"
+        );
     }
 }

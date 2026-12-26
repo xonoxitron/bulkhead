@@ -34,8 +34,9 @@ pub const MAX_WATCHDOG_DETACH_MS: u64 = 10;
 pub use error::KevError;
 pub use ram_kev::{
     infer_library_patterns_from_purl, inspect_elf_bytes, inspect_elf_file, parse_proc_maps,
-    ElfObjectInfo, KevAdvisory, KevCatalog, KevReachabilityStatus, ProcMapRegion,
-    ProcessRamSnapshot, RamKevFinding, RamKevProfiler, RamKevReport, MAX_ELF_READ_BYTES,
+    ElfCacheKey, ElfCacheStats, ElfObjectInfo, KevAdvisory, KevCatalog, KevReachabilityStatus,
+    ProcMapRegion, ProcessRamSnapshot, RamKevFinding, RamKevProfiler, RamKevReport,
+    SharedProcessRamSnapshot, DEFAULT_MAX_ELF_CACHE_ENTRIES, MAX_ELF_READ_BYTES,
 };
 pub use shadow_gate::{
     ExploitSample, ShadowGateEvaluator, ShadowGateVerdict, ShadowRejectionReason,
@@ -2980,5 +2981,678 @@ mod tests {
         max_ev
             .verify(&bh_vk)
             .expect("u64::MAX obs detach sig valid");
+    }
+
+    // =========================================================================
+    // v0.2.0: Proptest Suite (512-case parse_proc_maps fuzzing & round-trip)
+    //         + ELF Cache, Parallel Determinism & Dynamic-Only goblin Parity
+    // =========================================================================
+
+    fn full_goblin_elf_parse_reference(path: &str, bytes: &[u8]) -> ElfObjectInfo {
+        use goblin::elf::header::ET_DYN;
+        use goblin::elf::note::NT_GNU_BUILD_ID;
+        use goblin::elf::section_header::SHN_UNDEF;
+        use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FILE, STT_SECTION};
+        use goblin::elf::Elf;
+        use std::collections::BTreeSet;
+
+        const STB_GNU_UNIQUE: u8 = 10;
+
+        let elf = Elf::parse(bytes).expect("reference full Elf::parse");
+        let build_id = elf
+            .iter_note_headers(bytes)
+            .and_then(|notes| {
+                notes.flatten().find_map(|note| {
+                    (note.n_type == NT_GNU_BUILD_ID
+                        && note.name.trim_end_matches('\0') == "GNU"
+                        && !note.desc.is_empty())
+                    .then(|| hex::encode(note.desc))
+                })
+            })
+            .or_else(|| {
+                elf.iter_note_sections(bytes, None).and_then(|notes| {
+                    notes.flatten().find_map(|note| {
+                        (note.n_type == NT_GNU_BUILD_ID
+                            && note.name.trim_end_matches('\0') == "GNU"
+                            && !note.desc.is_empty())
+                        .then(|| hex::encode(note.desc))
+                    })
+                })
+            });
+        let soname = elf.soname.map(str::to_owned);
+        let dt_needed = elf.libraries.iter().map(|s| (*s).to_owned()).collect();
+        let mut exported_symbols = BTreeSet::new();
+        let mut imported_symbols = BTreeSet::new();
+        for sym in &elf.dynsyms {
+            let Some(raw_name) = elf.dynstrtab.get_at(sym.st_name) else {
+                continue;
+            };
+            if raw_name.is_empty() {
+                continue;
+            }
+            let bind = sym.st_bind();
+            if bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE {
+                continue;
+            }
+            let st_type = sym.st_type();
+            if st_type == STT_SECTION || st_type == STT_FILE {
+                continue;
+            }
+            let symbol_name = raw_name.split('@').next().unwrap_or(raw_name);
+            if symbol_name.is_empty() {
+                continue;
+            }
+            if sym.st_shndx == SHN_UNDEF as usize {
+                imported_symbols.insert(symbol_name.to_owned());
+            } else {
+                exported_symbols.insert(symbol_name.to_owned());
+            }
+        }
+        let fname = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let looks_so = fname.ends_with(".so") || fname.contains(".so.");
+        let is_shared_library = soname.is_some() || (elf.header.e_type == ET_DYN && looks_so);
+        ElfObjectInfo {
+            path: path.to_owned(),
+            build_id,
+            file_blake3: bulkhead_protocol::blake3_digest_str(bytes),
+            soname,
+            dt_needed,
+            exported_symbols,
+            imported_symbols,
+            is_shared_library,
+            is_64: elf.is_64,
+        }
+    }
+
+    fn strip_section_headers(elf_bytes: &[u8]) -> Vec<u8> {
+        let mut stripped = elf_bytes.to_vec();
+        // Zero e_shoff (bytes 40..48), e_shnum (bytes 60..62), e_shstrndx (bytes 62..64).
+        stripped[40..48].copy_from_slice(&0u64.to_le_bytes());
+        stripped[60..62].copy_from_slice(&0u16.to_le_bytes());
+        stripped[62..64].copy_from_slice(&0u16.to_le_bytes());
+        stripped
+    }
+
+    fn arb_ascii_path_segment() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789._- ";
+        vec(0usize..ALPHABET.len(), 1..14).prop_map(|idxs| {
+            let s: String = idxs.into_iter().map(|i| char::from(ALPHABET[i])).collect();
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                "libfoo.so".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 512,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn proptest_parse_proc_maps_never_panics_on_arbitrary_input(
+            raw_bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256),
+        ) {
+            let input = String::from_utf8_lossy(&raw_bytes);
+            let _ = parse_proc_maps(&input);
+        }
+
+        #[test]
+        fn proptest_parse_proc_maps_structured_valid_roundtrip(
+            entries in proptest::collection::vec(
+                (
+                    0u64..0x0000_7fff_0000_0000u64,
+                    0u64..0x0010_0000u64,
+                    0u8..16u8,
+                    0u64..0x0010_0000u64,
+                    0u16..0x0fffu16,
+                    0u16..0x0fffu16,
+                    0u64..10_000_000u64,
+                    0u8..4u8,
+                    arb_ascii_path_segment(),
+                    proptest::prelude::any::<bool>(),
+                ),
+                0..8,
+            ),
+        ) {
+            let mut text = String::new();
+            let mut expected = Vec::with_capacity(entries.len());
+            for (start, delta, perms_bits, offset, maj, min, inode, path_kind, seg, deleted) in entries {
+                let r = (perms_bits & 1) != 0;
+                let w = (perms_bits & 2) != 0;
+                let x = (perms_bits & 4) != 0;
+                let shared = (perms_bits & 8) != 0;
+                let end = start.saturating_add(delta);
+                let perms = format!(
+                    "{}{}{}{}",
+                    if r { 'r' } else { '-' },
+                    if w { 'w' } else { '-' },
+                    if x { 'x' } else { '-' },
+                    if shared { 's' } else { 'p' },
+                );
+                let dev = format!("{maj:02x}:{min:02x}");
+                let (canonical, is_del, pathname) = match path_kind {
+                    0 => (None, false, None),
+                    1 => {
+                        let p = format!("/usr/lib/{seg}");
+                        if deleted {
+                            (Some(p.clone()), true, Some(format!("{p} (deleted)")))
+                        } else {
+                            (Some(p.clone()), false, Some(p))
+                        }
+                    }
+                    2 => (Some("[vdso]".to_owned()), false, Some("[vdso]".to_owned())),
+                    _ => {
+                        let p = format!("/memfd:{seg}");
+                        (Some(p.clone()), true, Some(format!("{p} (deleted)")))
+                    }
+                };
+                if let Some(ref p) = pathname {
+                    text.push_str(&format!("{start:x}-{end:x} {perms} {offset:08x} {dev} {inode}   {p}\n"));
+                } else {
+                    text.push_str(&format!("{start:x}-{end:x} {perms} {offset:08x} {dev} {inode}\n"));
+                }
+                expected.push((start, end, perms, offset, dev, inode, pathname, canonical, is_del, r && x, path_kind == 1));
+            }
+
+            let parsed = parse_proc_maps(&text).expect("structured valid maps must parse");
+            proptest::prop_assert_eq!(parsed.len(), expected.len());
+            for (reg, (start, end, perms, offset, dev, inode, pathname, canonical, is_del, rx, is_file_path)) in
+                parsed.iter().zip(expected.iter())
+            {
+                proptest::prop_assert_eq!(reg.start_addr, *start);
+                proptest::prop_assert_eq!(reg.end_addr, *end);
+                proptest::prop_assert_eq!(&reg.perms, perms);
+                proptest::prop_assert_eq!(reg.offset, *offset);
+                proptest::prop_assert_eq!(&reg.dev, dev);
+                proptest::prop_assert_eq!(reg.inode, *inode);
+                proptest::prop_assert_eq!(&reg.pathname, pathname);
+                proptest::prop_assert_eq!(&reg.canonical_path, canonical);
+                proptest::prop_assert_eq!(reg.is_deleted, *is_del);
+                proptest::prop_assert_eq!(reg.is_readable_executable(), *rx);
+                proptest::prop_assert_eq!(reg.is_file_backed_exec_candidate(), *rx && *is_file_path);
+            }
+        }
+    }
+
+    #[test]
+    fn elf_cache_hit_miss_stats_bytes_saved_and_clear_cache() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+        fs::create_dir_all(sysroot.join("app")).expect("mkdir app");
+
+        let ssl_bid = hex::decode("4e9a11223344556677889900aabbccddeeff00f1").expect("hex");
+        let app_bid = hex::decode("11223344556677889900aabbccddeeff00112233").expect("hex");
+        let ssl_elf = build_synthetic_elf64(
+            Some(&ssl_bid),
+            Some("libssl.so.3"),
+            &["libc.so.6"],
+            &["SSL_do_handshake"],
+            &["malloc"],
+        );
+        let app_elf = build_synthetic_elf64(
+            Some(&app_bid),
+            None,
+            &["libssl.so.3"],
+            &["main"],
+            &["SSL_do_handshake"],
+        );
+        fs::write(sysroot.join("usr/lib/libssl.so.3"), &ssl_elf).expect("write ssl");
+        fs::write(sysroot.join("app/svc"), &app_elf).expect("write svc");
+
+        let maps = "\
+555555554000-555555560000 r-xp 00001000 fc:01 1001 /app/svc
+7f0000100000-7f0000200000 r-xp 00002000 fc:01 1002 /usr/lib/libssl.so.3
+";
+        for pid in [101u32, 102, 103, 104] {
+            let pdir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&pdir).expect("mkdir pid");
+            fs::write(pdir.join("maps"), maps).expect("write maps");
+        }
+
+        let profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let expected_pair_bytes = (ssl_elf.len() + app_elf.len()) as u64;
+
+        // Cold scan across 4 PIDs sharing 2 ELFs: 2 misses, 6 hits (3 extra PIDs * 2 ELFs).
+        let cold = profiler.inspect_all_readable_pids_shared().expect("cold");
+        assert_eq!(cold.len(), 4);
+        let s1 = profiler.cache_stats();
+        assert_eq!(s1.misses, 2);
+        assert_eq!(s1.hits, 6);
+        assert_eq!(s1.cached_entries, 2);
+        assert_eq!(s1.bytes_read, expected_pair_bytes);
+        assert_eq!(s1.bytes_saved_by_cache, expected_pair_bytes * 3);
+
+        // Warm scan: 0 new misses, +8 hits, +4 * pair_bytes saved!
+        let warm = profiler.inspect_all_readable_pids_shared().expect("warm");
+        assert_eq!(warm.len(), 4);
+        let s2 = profiler.cache_stats();
+        assert_eq!(s2.misses, 2);
+        assert_eq!(s2.hits, 14);
+        assert_eq!(s2.cached_entries, 2);
+        assert_eq!(s2.bytes_read, expected_pair_bytes);
+        assert_eq!(s2.bytes_saved_by_cache, expected_pair_bytes * 7);
+
+        // clear_cache() empties entries so next scan re-parses as cold misses.
+        profiler.clear_cache();
+        assert_eq!(profiler.cache_stats().cached_entries, 0);
+        let post_clear = profiler.inspect_pid_shared(101).expect("post clear");
+        assert_eq!(post_clear.mapped_elfs.len(), 2);
+        let s3 = profiler.cache_stats();
+        assert_eq!(s3.misses, 4);
+        assert_eq!(s3.cached_entries, 2);
+    }
+
+    #[test]
+    fn elf_cache_invalidates_on_size_mtime_and_inode_change() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(proc_root.join("200")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        let bid_v1 = hex::decode("1111111111111111111111111111111111111111").expect("hex");
+        let bid_v2 = hex::decode("2222222222222222222222222222222222222222").expect("hex");
+        let bid_v3 = hex::decode("3333333333333333333333333333333333333333").expect("hex");
+
+        let elf_v1 =
+            build_synthetic_elf64(Some(&bid_v1), Some("libfoo.so.1"), &[], &["sym_v1"], &[]);
+        // Different size (extra exported symbol -> longer file)
+        let elf_v2 = build_synthetic_elf64(
+            Some(&bid_v2),
+            Some("libfoo.so.1"),
+            &[],
+            &["sym_v1", "sym_v2_extra_length"],
+            &[],
+        );
+        // Same size as v1, replaced via atomic rename (different inode!)
+        let elf_v3 =
+            build_synthetic_elf64(Some(&bid_v3), Some("libfoo.so.1"), &[], &["sym_v3"], &[]);
+        assert_eq!(elf_v1.len(), elf_v3.len());
+
+        let lib_path = sysroot.join("usr/lib/libfoo.so.1");
+        fs::write(&lib_path, &elf_v1).expect("write v1");
+        fs::write(
+            proc_root.join("200/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 500 /usr/lib/libfoo.so.1\n",
+        )
+        .expect("write maps");
+
+        let profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+
+        // 1. Initial parse -> miss
+        let s1 = profiler.inspect_pid(200).expect("v1");
+        assert_eq!(
+            s1.mapped_elfs[0].build_id.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(profiler.cache_stats().misses, 1);
+
+        // 2. Second parse unchanged -> hit
+        let _ = profiler.inspect_pid(200).expect("v1 hit");
+        assert_eq!(profiler.cache_stats().hits, 1);
+
+        // 3. In-place overwrite with different size -> cache invalidated immediately!
+        fs::write(&lib_path, &elf_v2).expect("write v2");
+        let s2 = profiler.inspect_pid(200).expect("v2");
+        assert_eq!(
+            s2.mapped_elfs[0].build_id.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+        assert!(s2.mapped_elfs[0].exports_symbol("sym_v2_extra_length"));
+        assert_eq!(profiler.cache_stats().misses, 2);
+
+        // 4. Atomic package-upgrade rename (same size as v1, new inode) -> cache invalidated!
+        let staged = sysroot.join("usr/lib/libfoo.so.1.new");
+        fs::write(&staged, &elf_v3).expect("write v3");
+        fs::rename(&staged, &lib_path).expect("atomic rename");
+        let s3 = profiler.inspect_pid(200).expect("v3");
+        assert_eq!(
+            s3.mapped_elfs[0].build_id.as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+        assert!(s3.mapped_elfs[0].exports_symbol("sym_v3"));
+        assert_eq!(profiler.cache_stats().misses, 3);
+    }
+
+    #[test]
+    fn elf_cache_bounded_fifo_eviction_respects_max_entries() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        for i in 1u8..=4 {
+            let bid = vec![i; 20];
+            let so_name = format!("libcap{i}.so");
+            let elf =
+                build_synthetic_elf64(Some(&bid), Some(&so_name), &[], &[&format!("fn_{i}")], &[]);
+            fs::write(sysroot.join(format!("usr/lib/{so_name}")), &elf).expect("write elf");
+            let pid_dir = proc_root.join(format!("{}", 300 + u32::from(i)));
+            fs::create_dir_all(&pid_dir).expect("mkdir pid");
+            fs::write(
+                pid_dir.join("maps"),
+                format!(
+                    "7f0000100000-7f0000200000 r-xp 00000000 fc:01 {} /usr/lib/{so_name}\n",
+                    700 + u32::from(i)
+                ),
+            )
+            .expect("write maps");
+        }
+
+        // Bound cache strictly to 2 entries (FIFO).
+        let profiler = RamKevProfiler::with_proc_root(&proc_root)
+            .with_sysroot(&sysroot)
+            .with_max_cache_entries(2);
+
+        let all = profiler.inspect_all_readable_pids_shared().expect("scan 4");
+        assert_eq!(all.len(), 4);
+        let st = profiler.cache_stats();
+        assert_eq!(st.misses, 4);
+        assert_eq!(st.cached_entries, 2);
+
+        // PIDs 303 & 304 (the newest 2) MUST be cache hits.
+        let _ = profiler.inspect_pid_shared(303).expect("303");
+        let _ = profiler.inspect_pid_shared(304).expect("304");
+        let st_hits = profiler.cache_stats();
+        assert_eq!(st_hits.hits, 2);
+        assert_eq!(st_hits.misses, 4);
+
+        // PID 301 (oldest, FIFO-evicted) MUST be a cache miss, keeping cached_entries <= 2.
+        let _ = profiler.inspect_pid_shared(301).expect("301");
+        let st_evict = profiler.cache_stats();
+        assert_eq!(st_evict.misses, 5);
+        assert_eq!(st_evict.cached_entries, 2);
+    }
+
+    #[test]
+    fn elf_cache_parallel_scan_equals_sequential_deterministically() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+        fs::create_dir_all(sysroot.join("app")).expect("mkdir app");
+
+        // Write 6 distinct ELFs + 2 non-ELF executable scripts to exercise parallel worker pool & skips.
+        for i in 1u8..=6 {
+            let bid = vec![0xA0 + i; 20];
+            let so_name = format!("libpar{i}.so");
+            let elf = build_synthetic_elf64(
+                Some(&bid),
+                Some(&so_name),
+                &[],
+                &[&format!("par_export_{i}")],
+                &[&format!("par_import_{i}")],
+            );
+            fs::write(sysroot.join(format!("usr/lib/{so_name}")), &elf).expect("write elf");
+        }
+        fs::write(sysroot.join("app/helper.sh"), b"#!/bin/sh\necho hi\n").expect("write script");
+
+        for pid in 401u32..=412 {
+            let pdir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&pdir).expect("mkdir pid");
+            let idx1 = ((pid - 401) % 6) + 1;
+            let idx2 = ((pid - 401 + 2) % 6) + 1;
+            let maps = format!(
+                "555555554000-555555560000 r-xp 00000000 fc:01 10 /usr/lib/libpar{idx1}.so\n\
+                 7f0000100000-7f0000200000 r-xp 00000000 fc:01 11 /usr/lib/libpar{idx2}.so\n\
+                 7f0000300000-7f0000301000 r-xp 00000000 fc:01 12 /app/helper.sh\n"
+            );
+            fs::write(pdir.join("maps"), maps).expect("write maps");
+        }
+
+        let par_profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let seq_profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+
+        let parallel_snaps = par_profiler
+            .inspect_all_readable_pids()
+            .expect("parallel scan");
+        let sequential_snaps: Vec<ProcessRamSnapshot> = (401u32..=412)
+            .map(|pid| seq_profiler.inspect_pid(pid).expect("seq pid"))
+            .collect();
+
+        assert_eq!(parallel_snaps, sequential_snaps);
+        assert_eq!(par_profiler.cache_stats().misses, 6);
+        assert_eq!(par_profiler.cache_stats().hits, 18); // 12 PIDs * 2 ELFs = 24 refs -> 6 misses + 18 hits
+
+        // Verify shared-snapshot parallel scan produces identical ElfObjectInfos & report.
+        let shared_profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let shared_snaps = shared_profiler
+            .inspect_all_readable_pids_shared()
+            .expect("shared parallel");
+        assert_eq!(shared_snaps.len(), sequential_snaps.len());
+        for (sh, sq) in shared_snaps.iter().zip(sequential_snaps.iter()) {
+            assert_eq!(sh.pid, sq.pid);
+            assert_eq!(sh.skipped_exec_paths, sq.skipped_exec_paths);
+            let deref_elfs: Vec<ElfObjectInfo> =
+                sh.mapped_elfs.iter().map(|a| (**a).clone()).collect();
+            assert_eq!(deref_elfs, sq.mapped_elfs);
+        }
+    }
+
+    #[test]
+    fn elf_cache_clone_shares_state_across_profiler_handles() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(proc_root.join("501")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        let bid = hex::decode("5566778899aabbccddeeff001122334455667788").expect("hex");
+        let elf = build_synthetic_elf64(Some(&bid), Some("libshared.so"), &[], &["api"], &[]);
+        fs::write(sysroot.join("usr/lib/libshared.so"), &elf).expect("write");
+        fs::write(
+            proc_root.join("501/maps"),
+            "7f0000100000-7f0000200000 r-xp 00000000 fc:01 1 /usr/lib/libshared.so\n",
+        )
+        .expect("write maps");
+
+        let handle_a = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let handle_b = handle_a.clone();
+
+        let snap_a = handle_a.inspect_pid_shared(501).expect("a");
+        assert_eq!(handle_a.cache_stats().misses, 1);
+        assert_eq!(handle_b.cache_stats().misses, 1);
+
+        let snap_b = handle_b.inspect_pid_shared(501).expect("b");
+        assert_eq!(handle_a.cache_stats().hits, 1);
+        assert_eq!(handle_b.cache_stats().hits, 1);
+        assert!(std::sync::Arc::ptr_eq(
+            &snap_a.mapped_elfs[0],
+            &snap_b.mapped_elfs[0]
+        ));
+    }
+
+    #[test]
+    fn dynamic_only_goblin_parser_matches_full_elf_parse_on_live_and_synthetic_binaries() {
+        // 1. Live `/proc/self/exe` (real Rust x86_64 ELF binary with rich .symtab/.rela/.debug)
+        let self_bytes = fs::read("/proc/self/exe").expect("read /proc/self/exe");
+        let fast_self =
+            inspect_elf_bytes("/proc/self/exe", &self_bytes).expect("fast parse /proc/self/exe");
+        let ref_self = full_goblin_elf_parse_reference("/proc/self/exe", &self_bytes);
+        assert_eq!(fast_self, ref_self);
+
+        // 2. Live host `libc.so.6` (discovered directly from `/proc/self/maps`)
+        let maps = fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        let regions = parse_proc_maps(&maps).expect("parse maps");
+        let libc_path = regions
+            .iter()
+            .filter(|r| r.is_file_backed_exec_candidate())
+            .filter_map(|r| r.canonical_path.as_deref())
+            .find(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libc.so"))
+            })
+            .expect("expected live mapped libc.so in /proc/self/maps");
+        let libc_bytes = fs::read(libc_path).expect("read host libc.so");
+        let fast_libc = inspect_elf_bytes(libc_path, &libc_bytes).expect("fast parse libc.so");
+        let ref_libc = full_goblin_elf_parse_reference(libc_path, &libc_bytes);
+        assert_eq!(fast_libc, ref_libc);
+
+        // 3. Synthetic ELF64 (both normal AND stripped of all section headers `e_shnum == 0`)
+        let bid = hex::decode("fedcba9876543210fedcba9876543210fedcba98").expect("hex");
+        let synth = build_synthetic_elf64(
+            Some(&bid),
+            Some("libcrypto.so.3"),
+            &["libc.so.6", "libz.so.1"],
+            &["EVP_EncryptInit", "RSA_verify"],
+            &["malloc", "free"],
+        );
+        assert_eq!(
+            inspect_elf_bytes("/usr/lib/libcrypto.so.3", &synth).expect("fast synth"),
+            full_goblin_elf_parse_reference("/usr/lib/libcrypto.so.3", &synth)
+        );
+
+        let stripped_synth = strip_section_headers(&synth);
+        assert_eq!(
+            inspect_elf_bytes("/usr/lib/libcrypto.so.3", &stripped_synth)
+                .expect("fast stripped synth"),
+            full_goblin_elf_parse_reference("/usr/lib/libcrypto.so.3", &stripped_synth)
+        );
+    }
+
+    #[test]
+    fn shared_process_ram_snapshot_api_and_serde_roundtrip() {
+        let profiler = RamKevProfiler::new();
+        let shared_self = profiler
+            .inspect_self_shared()
+            .expect("inspect_self_shared on live Linux");
+        assert!(shared_self.pid > 0);
+        assert!(!shared_self.mapped_elfs.is_empty());
+        assert!(!shared_self.all_imported_symbols().is_empty());
+        assert!(!shared_self.all_exported_symbols().is_empty());
+
+        // Serde JSON round-trip for SharedProcessRamSnapshot, ElfCacheKey, ElfCacheStats
+        let snap_json = serde_json::to_string(&shared_self).expect("serialize shared snap");
+        let snap_rt: SharedProcessRamSnapshot =
+            serde_json::from_str(&snap_json).expect("deserialize shared snap");
+        assert_eq!(snap_rt, shared_self);
+
+        let key = ElfCacheKey {
+            dev: 2049,
+            ino: 987_654,
+            size: 1_048_576,
+            mtime_sec: 1_798_234_800,
+            mtime_nsec: 123_456_789,
+        };
+        let key_rt: ElfCacheKey =
+            serde_json::from_str(&serde_json::to_string(&key).expect("ser key")).expect("de key");
+        assert_eq!(key_rt, key);
+
+        let stats = profiler.cache_stats();
+        let stats_rt: ElfCacheStats =
+            serde_json::from_str(&serde_json::to_string(&stats).expect("ser stats"))
+                .expect("de stats");
+        assert_eq!(stats_rt, stats);
+    }
+
+    #[test]
+    fn evaluate_reachability_shared_and_owned_multi_advisory_parity() {
+        let tmp = TempDir::new().expect("tempdir");
+        let proc_root = tmp.path().join("proc");
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(sysroot.join("app")).expect("mkdir app");
+        fs::create_dir_all(sysroot.join("usr/lib")).expect("mkdir lib");
+
+        let app_bid = hex::decode("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("hex");
+        let ssl_bid = hex::decode("4e9a11223344556677889900aabbccddeeff00f1").expect("hex");
+        let z_bid = hex::decode("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").expect("hex");
+
+        let app_elf = build_synthetic_elf64(
+            Some(&app_bid),
+            None,
+            &["libssl.so.3", "libz.so.1"],
+            &["main"],
+            &["SSL_do_handshake", "inflate"],
+        );
+        let ssl_elf = build_synthetic_elf64(
+            Some(&ssl_bid),
+            Some("libssl.so.3"),
+            &[],
+            &["SSL_do_handshake", "SSL_unused_fn"],
+            &[],
+        );
+        let z_elf = build_synthetic_elf64(
+            Some(&z_bid),
+            Some("libz.so.1"),
+            &[],
+            &["inflate", "deflate_unused"],
+            &[],
+        );
+        fs::write(sysroot.join("app/server"), &app_elf).expect("write app");
+        fs::write(sysroot.join("usr/lib/libssl.so.3"), &ssl_elf).expect("write ssl");
+        fs::write(sysroot.join("usr/lib/libz.so.1"), &z_elf).expect("write z");
+
+        for pid in [601u32, 602, 603] {
+            let pdir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&pdir).expect("mkdir pid");
+            fs::write(
+                pdir.join("maps"),
+                "555555554000-555555560000 r-xp 00000000 fc:01 1 /app/server\n\
+                 7f0000100000-7f0000200000 r-xp 00000000 fc:01 2 /usr/lib/libssl.so.3\n\
+                 7f0000300000-7f0000400000 r-xp 00000000 fc:01 3 /usr/lib/libz.so.1\n",
+            )
+            .expect("write maps");
+        }
+
+        let mut catalog = KevCatalog::new();
+        catalog.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-10001".to_owned(),
+            kev_catalog_entry: true,
+            purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            library_patterns: vec!["libssl.so".to_owned()],
+            vulnerable_symbols: vec!["SSL_do_handshake".to_owned()],
+            affected_build_ids: Vec::new(),
+        });
+        catalog.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-10002".to_owned(),
+            kev_catalog_entry: true,
+            purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            library_patterns: vec!["libssl.so".to_owned()],
+            vulnerable_symbols: vec!["SSL_unused_fn".to_owned()],
+            affected_build_ids: Vec::new(),
+        });
+        catalog.add_advisory(KevAdvisory {
+            cve_id: "CVE-2026-10003".to_owned(),
+            kev_catalog_entry: true,
+            purl: "pkg:deb/debian/zlib@1.3".to_owned(),
+            library_patterns: vec!["libz.so".to_owned()],
+            vulnerable_symbols: vec!["inflate".to_owned()],
+            affected_build_ids: Vec::new(),
+        });
+        for i in 4..=20 {
+            catalog.add_advisory(KevAdvisory {
+                cve_id: format!("CVE-2026-100{i:02}"),
+                kev_catalog_entry: false,
+                purl: format!("pkg:deb/debian/ghost{i}@1.0"),
+                library_patterns: vec![format!("libghost{i}.so")],
+                vulnerable_symbols: vec!["unused".to_owned()],
+                affected_build_ids: Vec::new(),
+            });
+        }
+
+        let profiler = RamKevProfiler::with_proc_root(&proc_root).with_sysroot(&sysroot);
+        let owned = profiler.inspect_all_readable_pids().expect("owned");
+        let shared = profiler.inspect_all_readable_pids_shared().expect("shared");
+
+        let r_owned = profiler.evaluate_reachability(&owned, &catalog, None);
+        let r_shared = profiler.evaluate_reachability_shared(&shared, &catalog, None);
+        assert_eq!(r_owned, r_shared);
+        assert_eq!(r_shared.reachable_in_ram_count, 2);
+        assert_eq!(r_shared.loaded_symbol_unused_count, 1);
+        assert_eq!(r_shared.on_disk_not_mapped_count, 17);
     }
 }

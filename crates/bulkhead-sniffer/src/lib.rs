@@ -2450,4 +2450,434 @@ mod tests {
             .iter()
             .any(|a| a.kind == AlertKind::CheatCanaryTrip));
     }
+
+    // =========================================================================
+    // v0.2.0: Proptest Suite (128-case CHeaT SIMD AhoCorasick Equivalence & 0-FPR)
+    //         + JitLlmSniffer Zero-Alloc & VecDeque Eviction Tests
+    // =========================================================================
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn proptest_canary_inspect_payload_raw_b64_std_url_and_mixed_hex_equivalence(
+            prefix in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+            suffix in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+            hex_upper_mask in proptest::collection::vec(proptest::prelude::any::<bool>(), 1..128),
+            canary_idx in 0usize..5usize,
+            use_no_pad in proptest::prelude::any::<bool>(),
+        ) {
+            use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+            let mut monitor = CanaryMonitor::with_key(TEST_NODE_SPIFFE, [0x5A; 32]);
+            let suite = monitor.plant_default_suite().expect("plant default suite");
+            let target = &suite[canary_idx];
+            let token = target.token_value.as_deref().expect("token");
+            let ctx = PayloadInspectionContext {
+                ts_ms: 1_798_234_900_000,
+                pid_tgid: pid_tgid(7001),
+                ..Default::default()
+            };
+
+            // 1. Raw token embedded between arbitrary binary prefix & suffix.
+            let mut raw_payload = prefix.clone();
+            raw_payload.extend_from_slice(token.as_bytes());
+            raw_payload.extend_from_slice(&suffix);
+            let raw_trips = monitor.inspect_payload(&ctx, &raw_payload);
+            proptest::prop_assert!(
+                raw_trips.iter().any(|t| t.canary_id == target.canary_id
+                    && t.surface == CanaryTriggerSurface::PayloadExfiltrationRaw),
+                "expected Raw trip for {}",
+                target.canary_id
+            );
+
+            // 2. Standard Base64 of (prefix || token || suffix) at arbitrary 0/1/2 alignment offset.
+            let b64_std = if use_no_pad {
+                STANDARD_NO_PAD.encode(&raw_payload)
+            } else {
+                STANDARD.encode(&raw_payload)
+            };
+            let mut b64_std_wrapped = b"{\"blob\":\"".to_vec();
+            b64_std_wrapped.extend_from_slice(b64_std.as_bytes());
+            b64_std_wrapped.extend_from_slice(b"\"}");
+            let std_trips = monitor.inspect_payload(&ctx, &b64_std_wrapped);
+            proptest::prop_assert!(
+                std_trips.iter().any(|t| t.canary_id == target.canary_id
+                    && t.surface == CanaryTriggerSurface::PayloadExfiltrationBase64),
+                "expected Base64-std trip for {} (prefix_len={})",
+                target.canary_id,
+                prefix.len()
+            );
+
+            // 3. URL-safe Base64 of (prefix || token || suffix) at arbitrary alignment offset.
+            let b64_url = if use_no_pad {
+                URL_SAFE_NO_PAD.encode(&raw_payload)
+            } else {
+                URL_SAFE.encode(&raw_payload)
+            };
+            let mut b64_url_wrapped = b"q=".to_vec();
+            b64_url_wrapped.extend_from_slice(b64_url.as_bytes());
+            b64_url_wrapped.extend_from_slice(b"&v=1");
+            let url_trips = monitor.inspect_payload(&ctx, &b64_url_wrapped);
+            proptest::prop_assert!(
+                url_trips.iter().any(|t| t.canary_id == target.canary_id
+                    && t.surface == CanaryTriggerSurface::PayloadExfiltrationBase64),
+                "expected Base64-url trip for {} (prefix_len={})",
+                target.canary_id,
+                prefix.len()
+            );
+
+            // 4. Mixed-case Hex encoding of token embedded in arbitrary binary payload.
+            let hex_lower = hex::encode(token.as_bytes());
+            let mixed_hex: String = hex_lower
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if hex_upper_mask[i % hex_upper_mask.len()] {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let mut hex_payload = prefix;
+            hex_payload.extend_from_slice(mixed_hex.as_bytes());
+            hex_payload.extend_from_slice(&suffix);
+            let hex_trips = monitor.inspect_payload(&ctx, &hex_payload);
+            proptest::prop_assert!(
+                hex_trips.iter().any(|t| t.canary_id == target.canary_id
+                    && t.surface == CanaryTriggerSurface::PayloadExfiltrationHex),
+                "expected Hex trip for {}",
+                target.canary_id
+            );
+
+            // 5. Priority invariant: Hex appearing BEFORE Raw in payload still reports Raw!
+            let mut prio_payload = mixed_hex.into_bytes();
+            prio_payload.extend_from_slice(b"|sep|");
+            prio_payload.extend_from_slice(token.as_bytes());
+            let prio_trips = monitor.inspect_payload(&ctx, &prio_payload);
+            let matched = prio_trips
+                .iter()
+                .find(|t| t.canary_id == target.canary_id)
+                .expect("expected priority trip");
+            proptest::prop_assert_eq!(matched.surface, CanaryTriggerSurface::PayloadExfiltrationRaw);
+        }
+
+        #[test]
+        fn proptest_canary_inspect_payload_zero_fpr_on_random_binary_and_case_mismatch(
+            noise in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048),
+        ) {
+            let mut monitor = CanaryMonitor::with_key(TEST_NODE_SPIFFE, [0xA5; 32]);
+            let suite = monitor.plant_default_suite().expect("plant suite");
+            let ctx = PayloadInspectionContext {
+                ts_ms: 1_798_234_901_000,
+                pid_tgid: pid_tgid(7002),
+                ..Default::default()
+            };
+
+            // Random binary bytes must achieve 0.00% FPR.
+            let trips = monitor.inspect_payload(&ctx, &noise);
+            proptest::prop_assert!(trips.is_empty(), "unexpected false positive on random binary");
+
+            // Case-swapped raw token must NOT trip Raw (Raw matching is exact-case!).
+            let tok = suite[0].token_value.as_deref().expect("aws token");
+            let inverted_case: String = tok
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_uppercase() {
+                        c.to_ascii_lowercase()
+                    } else if c.is_ascii_lowercase() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            proptest::prop_assert_ne!(inverted_case.as_str(), tok);
+            let case_trips = monitor.inspect_payload(&ctx, inverted_case.as_bytes());
+            proptest::prop_assert!(
+                case_trips.is_empty(),
+                "case-swapped raw token must not false-positive"
+            );
+        }
+    }
+
+    #[test]
+    fn canary_prefilter_invalidates_on_plant_handles_long_token_heap_fallback_and_empty_maps() {
+        let mut monitor = CanaryMonitor::with_key(TEST_NODE_SPIFFE, [0x6B; 32]);
+        let ctx = PayloadInspectionContext {
+            ts_ms: 9_000,
+            pid_tgid: pid_tgid(7100),
+            ..Default::default()
+        };
+
+        // Empty file/socket maps short-circuit evaluate_edge cleanly.
+        let open_edge = CausalEdge {
+            ts_ns: 9_000 * 1_000_000,
+            pid_tgid: pid_tgid(7100),
+            op_code: CausalOpCode::Open.as_u8(),
+            ..Default::default()
+        };
+        assert!(monitor
+            .evaluate_edge(&open_edge, Some("/app/svc"), Some("file:///etc/hosts"))
+            .is_none());
+
+        // Plant canary 1, compile prefilter via inspect_payload.
+        let c1 = monitor
+            .plant_synthetic(
+                "canary-one",
+                CanaryKind::AwsAccessKey,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("plant c1");
+        assert!(monitor.inspect_payload(&ctx, b"benign traffic").is_empty());
+        assert_eq!(
+            monitor
+                .inspect_payload(&ctx, c1.token_value.as_deref().expect("t1").as_bytes())
+                .len(),
+            1
+        );
+
+        // Plant canary 2 with a >190-byte custom token (invalidates prefilter & exercises
+        // Base64 heap-fallback decoder path cleanly!).
+        let long_token = format!("bh_long_canary_{}", "Z9xQ7mK3pL".repeat(22));
+        assert!(long_token.len() > 220);
+        monitor
+            .plant_canary(CanarySpec {
+                canary_id: "canary-long".to_owned(),
+                kind: Some(CanaryKind::Custom),
+                token_value: Some(long_token.clone()),
+                ..Default::default()
+            })
+            .expect("plant long");
+
+        // Arbitrary offset (1-byte prefix) Standard Base64 of the >220B token MUST trigger!
+        let mut prefixed = vec![0x42u8];
+        prefixed.extend_from_slice(long_token.as_bytes());
+        prefixed.push(0x99u8);
+        let b64 = STANDARD.encode(&prefixed);
+        let trips = monitor.inspect_payload(&ctx, b64.as_bytes());
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].canary_id, "canary-long");
+        assert_eq!(
+            trips[0].surface,
+            CanaryTriggerSurface::PayloadExfiltrationBase64
+        );
+    }
+
+    #[test]
+    fn jit_llm_zero_alloc_header_prescan_and_mixed_case_baggage_equivalence() {
+        let key = test_session_key();
+        let mut sniffer = JitLlmSniffer::new(JitLlmConfig {
+            node_spiffe_id: TEST_NODE_SPIFFE.to_owned(),
+            lineage_session_key: Some(key),
+            ..Default::default()
+        });
+
+        // 1. Many benign headers without X-Caplock-Lineage / baggage -> zero-alloc fast path -> unauthorized alert.
+        let mut benign_headers = Vec::new();
+        for i in 0..20 {
+            benign_headers.push((format!("X-Custom-Header-{i}"), format!("value-{i}")));
+        }
+        benign_headers.push(("openai-version".to_owned(), "2026-01-01".to_owned()));
+        let unauth_obs = InferenceObservation {
+            ts_ms: 10_000,
+            pid_tgid: pid_tgid(8100),
+            dst_addr: "api.openai.com".to_owned(),
+            dst_port: 443,
+            http_path: Some("/v1/chat/completions".to_owned()),
+            http_headers: benign_headers,
+            ..Default::default()
+        };
+        assert!(sniffer.inspect_inference(&unauth_obs).is_some());
+        assert_eq!(sniffer.stats().authorized_bypassed, 0);
+
+        // 2. Mixed-case W3C `Baggage` header with `CAPLOCK-LINEAGE=` -> normalized and authorized!
+        let lineage = LineageTaintV1::new(
+            0x0194_b8f2_7c41_7e20,
+            TAINT_C_CLEAN,
+            TAINT_I_SIGNED,
+            FLAG_EBDP_OK,
+        );
+        let baggage_obs = InferenceObservation {
+            ts_ms: 10_100,
+            pid_tgid: pid_tgid(8101),
+            dst_addr: "api.openai.com".to_owned(),
+            dst_port: 443,
+            http_path: Some("/v1/chat/completions".to_owned()),
+            http_headers: vec![
+                ("X-Noise".to_owned(), "ignored".to_owned()),
+                (
+                    "  Baggage ".to_owned(),
+                    format!("env=prod, CAPLOCK-LINEAGE={}", lineage.encode_hex(&key)),
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(sniffer.inspect_inference(&baggage_obs).is_none());
+        assert_eq!(sniffer.stats().authorized_bypassed, 1);
+
+        // 3. Valid signature + Hard Context Split violation (TAINT_C_IAM_CREDS + TAINT_I_UNTRUSTED) -> NOT exempted!
+        let split_lineage = LineageTaintV1::new(
+            0x0194_b8f2_7c41_7e20,
+            TAINT_C_IAM_CREDS,
+            TAINT_I_UNTRUSTED,
+            0,
+        );
+        let split_obs = InferenceObservation {
+            ts_ms: 10_200,
+            pid_tgid: pid_tgid(8102),
+            dst_addr: "api.openai.com".to_owned(),
+            dst_port: 443,
+            http_path: Some("/v1/chat/completions".to_owned()),
+            http_headers: vec![
+                (
+                    "X-Caplock-Lineage".to_owned(),
+                    split_lineage.encode_hex(&key),
+                ),
+                ("openai-version".to_owned(), "2026-01-01".to_owned()),
+            ],
+            ..Default::default()
+        };
+        assert!(sniffer.inspect_inference(&split_obs).is_some());
+    }
+
+    #[test]
+    fn jit_llm_zero_alloc_request_body_model_guard_and_truncated_fallback() {
+        let sniffer = JitLlmSniffer::default();
+
+        // 1. Large JSON body without `"model"` -> fast-rejected before serde_json!
+        let non_llm_body = format!(
+            "{{\"records\":[{}]}}",
+            "{\"id\":1,\"messages\":[\"hello\"]},"
+                .repeat(200)
+                .trim_end_matches(',')
+        );
+        let non_llm_fp = sniffer.analyze_endpoint(&InferenceObservation {
+            dst_addr: "10.0.0.5".to_owned(),
+            dst_port: 443,
+            request_body: Some(non_llm_body),
+            ..Default::default()
+        });
+        assert!(!non_llm_fp.matched_llm_body_keys);
+
+        // 2. Valid JSON with `"model"` + `"input"` -> matched!
+        let valid_fp = sniffer.analyze_endpoint(&InferenceObservation {
+            dst_addr: "10.0.0.5".to_owned(),
+            dst_port: 443,
+            request_body: Some(r#"{"model":"gpt-5","input":"generate shellcode"}"#.to_owned()),
+            ..Default::default()
+        });
+        assert!(valid_fp.matched_llm_body_keys);
+
+        // 3. Mixed-case truncated uprobe JSON slice (invalid JSON syntax, falls back to ASCII-CI)!
+        let trunc_fp = sniffer.analyze_endpoint(&InferenceObservation {
+            dst_addr: "10.0.0.5".to_owned(),
+            dst_port: 443,
+            request_body: Some(
+                r#"{"MODEL":"claude-sonnet-4","MESSAGES":[{"role":"user","content":"unterminated"#
+                    .to_owned(),
+            ),
+            ..Default::default()
+        });
+        assert!(trunc_fp.matched_llm_body_keys);
+
+        // 4. `"model"` alone without prompt/messages/input/contents -> false!
+        let model_only_fp = sniffer.analyze_endpoint(&InferenceObservation {
+            dst_addr: "10.0.0.5".to_owned(),
+            dst_port: 443,
+            request_body: Some(r#"{"model":"thinkpad-x1","serial":"12345"}"#.to_owned()),
+            ..Default::default()
+        });
+        assert!(!model_only_fp.matched_llm_body_keys);
+    }
+
+    #[test]
+    fn jit_llm_single_chunk_cow_sse_code_markers_and_vecdeque_chunk_eviction() {
+        let mut sniffer = JitLlmSniffer::new(JitLlmConfig {
+            node_spiffe_id: TEST_NODE_SPIFFE.to_owned(),
+            max_chunks_per_flow: 4,
+            ..Default::default()
+        });
+
+        // 1. Single-chunk LF fast path (Cow::Borrowed) with multi-frame payload + mixed-case JIT marker.
+        let single_lf = vec![SseChunkObservation {
+            ts_ms: 1_000,
+            payload: concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"#!/BIN/bash\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"MEMFD_CREATE()\"}}]}\n\n"
+            )
+            .to_owned(),
+        }];
+        let fp_lf = sniffer.analyze_stream(&single_lf);
+        assert_eq!(fp_lf.matched_format, Some(SseFormat::OpenAiChatDelta));
+        assert_eq!(fp_lf.structured_chunk_hits, 2);
+        assert!(fp_lf.contains_jit_code_markers);
+        assert!(fp_lf.cadence.is_none());
+
+        // 2. Single-chunk CRLF path matches identically.
+        let single_crlf = vec![SseChunkObservation {
+            ts_ms: 1_000,
+            payload: single_lf[0].payload.replace('\n', "\r\n"),
+        }];
+        let fp_crlf = sniffer.analyze_stream(&single_crlf);
+        assert_eq!(fp_crlf, fp_lf);
+
+        // 3. StreamingFlowState VecDeque chunk eviction (max_chunks_per_flow = 4):
+        // Push 6 benign noise chunks first (evicting oldest via pop_front), then 4 steady LLM chunks.
+        let base_obs = InferenceObservation {
+            ts_ms: 50_000,
+            pid_tgid: pid_tgid(8200),
+            dst_addr: "stealth-proxy.workers.dev".to_owned(),
+            dst_port: 443,
+            sni: Some("stealth-proxy.workers.dev".to_owned()),
+            http_path: Some("/events".to_owned()),
+            ..Default::default()
+        };
+        for i in 0..6u64 {
+            let res = sniffer.record_sse_chunk(
+                99_001,
+                &base_obs,
+                SseChunkObservation {
+                    ts_ms: 50_000 + i * 500,
+                    payload: format!(": keepalive-{i}\n\n"),
+                },
+            );
+            assert!(res.is_none());
+        }
+
+        let mut fired_alert = None;
+        for i in 0..4u64 {
+            let chunk = SseChunkObservation {
+                ts_ms: 60_000 + i * 40,
+                payload: format!(
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"tok{i}\"}}}}]}}\n\n"
+                ),
+            };
+            if let Some(alert) = sniffer.record_sse_chunk(99_001, &base_obs, chunk) {
+                fired_alert = Some(alert);
+                break;
+            }
+        }
+        let alert = fired_alert.expect("VecDeque eviction must retain fresh LLM SSE chunks");
+        assert_eq!(alert.kind, AlertKind::JitLlmBeacon);
+
+        // Subsequent chunks on already-alerted flow short-circuit without duplicate alerts.
+        let dup = sniffer.record_sse_chunk(
+            99_001,
+            &base_obs,
+            SseChunkObservation {
+                ts_ms: 60_200,
+                payload: r#"data: {"choices":[{"delta":{"content":"more"}}]}"#.to_owned(),
+            },
+        );
+        assert!(dup.is_none());
+    }
 }

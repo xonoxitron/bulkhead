@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/xonoxitron/bulkhead
-  tag: "0.1.0"
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -30,6 +30,34 @@ daemon:
   triggerSocketPath: "/run/bulkhead/trigger.sock"
   caplockControlSocketPath: "/run/caplock/control.sock"
   ocsfExportEndpoint: ""
+
+metrics:
+  enabled: true
+  # Loopback by default so hostNetwork: true DaemonSet nodes never expose /metrics externally.
+  # Override to "0.0.0.0" (or "::") when enabling remote Prometheus ServiceMonitor scraping.
+  bindAddress: "127.0.0.1"
+  port: 9464
+  service:
+    enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: "30s"
+    scrapeTimeout: "10s"
+    additionalLabels: {}
+
+probes:
+  liveness:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 15
+    timeoutSeconds: 2
+    failureThreshold: 3
+  readiness:
+    enabled: true
+    initialDelaySeconds: 2
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
 
 podAnnotations:
   prometheus.io/scrape: "true"

@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use bulkhead_daemon::{
     build_27s_breakout_graph, build_default_kev_catalog, build_graph_from_replay_records,
     load_build_trust_bundle_file, load_replay_edges_file, load_signing_key_from_arg_or_file,
-    load_verifying_key_from_arg_or_file, now_unix_ms, now_unix_secs, parse_session_key_hex,
-    BulkheadDaemon, DaemonConfig, DaemonMode, ReplayEdgeRecord,
+    load_verifying_key_from_arg_or_file, now_unix_ms, now_unix_secs, parse_optional_metrics_addr,
+    parse_session_key_hex, BulkheadDaemon, DaemonConfig, DaemonMode, ReplayEdgeRecord,
 };
 use bulkhead_forensics::{
     extract_and_verify_forensic_bundle, verify_forensic_bundle, verify_forensic_snapshot_dir,
@@ -488,13 +488,16 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
     let (scope, snapshots) = if opts.all {
         (
             "all-readable-pids".to_owned(),
-            profiler.inspect_all_readable_pids()?,
+            profiler.inspect_all_readable_pids_shared()?,
         )
     } else if let Some(pid) = opts.pid {
-        (format!("pid:{pid}"), vec![profiler.inspect_pid(pid)?])
+        (
+            format!("pid:{pid}"),
+            vec![profiler.inspect_pid_shared(pid)?],
+        )
     } else {
         let _ = opts.self_proc;
-        ("self".to_owned(), vec![profiler.inspect_self()?])
+        ("self".to_owned(), vec![profiler.inspect_self_shared()?])
     };
 
     let mut catalog = match opts.catalog {
@@ -520,7 +523,7 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
         catalog.merge_bulkhead_handoff(h);
     }
 
-    let report = profiler.evaluate_reachability(&snapshots, &catalog, handoff);
+    let report = profiler.evaluate_reachability_shared(&snapshots, &catalog, handoff);
     let scanned_pids: Vec<u32> = snapshots.iter().map(|s| s.pid).collect();
 
     let mut preview = Vec::new();
@@ -1568,6 +1571,7 @@ pub struct ServeOptions {
     pub max_collateral: f64,
     pub proc_root: PathBuf,
     pub observed_edges_out: Option<PathBuf>,
+    pub metrics_addr: Option<String>,
     pub json: bool,
 }
 
@@ -1605,6 +1609,9 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
     }
     if let Some(ref lk) = opts.lineage_key {
         cfg.lineage_session_key = Some(parse_session_key_hex(lk)?);
+    }
+    if let Some(ref addr) = opts.metrics_addr {
+        cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
     }
 
     let daemon = BulkheadDaemon::new(cfg)?;
@@ -1678,41 +1685,263 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
 // 7. `bulkhead doctor`
 // =============================================================================
 
-#[derive(Debug, Serialize)]
-struct DoctorOutput {
-    version: String,
-    protocol_version: String,
-    arena_max_mb: usize,
-    ringbuf_backpressure_pct: u8,
-    kernel_release: String,
-    btf_vmlinux_present: bool,
-    bpf_lsm_enabled: bool,
-    cgroup_v2_mounted: bool,
-    proc_self_readable: bool,
+/// Linux `CAP_SYS_PTRACE` capability bit (19).
+const CAP_SYS_PTRACE_BIT: u32 = 19;
+/// Linux `CAP_SYS_ADMIN` capability bit (21).
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+/// Linux `CAP_PERFMON` capability bit (38).
+const CAP_PERFMON_BIT: u32 = 38;
+/// Linux `CAP_BPF` capability bit (39).
+const CAP_BPF_BIT: u32 = 39;
+
+/// Structured host Linux kernel, BTF CO-RE, BPF LSM, bpffs, and capability diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorDiagnostics {
+    pub version: String,
+    pub protocol_version: String,
+    pub arena_max_mb: usize,
+    pub ringbuf_backpressure_pct: u8,
+    pub kernel_release: String,
+    pub kernel_major: Option<u32>,
+    pub kernel_minor: Option<u32>,
+    pub kernel_patch: Option<u32>,
+    pub kernel_version_ok: bool,
+    pub kernel_ringbuf_ok: bool,
+    pub kernel_task_storage_ok: bool,
+    pub btf_vmlinux_present: bool,
+    pub bpf_lsm_enabled: bool,
+    pub active_lsm_list: Vec<String>,
+    pub bpffs_mounted: bool,
+    pub bpffs_writable: bool,
+    pub cgroup_v2_mounted: bool,
+    pub proc_self_readable: bool,
+    pub cap_eff_hex: String,
+    pub has_cap_bpf: bool,
+    pub has_cap_perfmon: bool,
+    pub has_cap_sys_ptrace: bool,
+    pub has_cap_sys_admin: bool,
+    pub unprivileged_bpf_disabled: Option<u8>,
+    pub readiness_tier: String,
+    pub recommendations: Vec<String>,
+}
+
+/// Parse leading `major.minor[.patch]` integers from `/proc/sys/kernel/osrelease`
+/// (e.g., `"6.8.0-155-generic"` -> `(Some(6), Some(8), Some(0))`).
+fn parse_kernel_semver(release: &str) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let core = release
+        .trim()
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok());
+    (major, minor, patch)
+}
+
+fn kernel_at_least(major: Option<u32>, minor: Option<u32>, req_maj: u32, req_min: u32) -> bool {
+    match (major, minor) {
+        (Some(maj), Some(min)) => (maj, min) >= (req_maj, req_min),
+        _ => false,
+    }
+}
+
+/// Inspect `<proc_root>/self/mounts` for a mounted `bpf` filesystem at `/sys/fs/bpf`
+/// (or `<sys_root>/fs/bpf`) without performing any filesystem writes.
+fn inspect_bpffs_mount(proc_root: &Path, sys_root: &Path) -> (bool, bool) {
+    let mounts_path = proc_root.join("self/mounts");
+    let Ok(raw) = fs::read_to_string(&mounts_path) else {
+        return (false, false);
+    };
+    let custom_bpffs = sys_root.join("fs/bpf");
+    let custom_bpffs_str = custom_bpffs.to_string_lossy();
+
+    for line in raw.lines() {
+        let mut fields = line.split_whitespace();
+        let _source = fields.next();
+        let Some(target) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+        let opts = fields.next().unwrap_or("");
+        if fstype == "bpf" && (target == "/sys/fs/bpf" || target == custom_bpffs_str.as_ref()) {
+            let writable = opts.split(',').any(|opt| opt == "rw");
+            return (true, writable);
+        }
+    }
+    (false, false)
+}
+
+/// Parse `CapEff:` hexadecimal bitmask from `<proc_root>/self/status`.
+fn parse_cap_eff(proc_root: &Path) -> (String, u64) {
+    let status_path = proc_root.join("self/status");
+    let Ok(raw) = fs::read_to_string(&status_path) else {
+        return ("0000000000000000".to_owned(), 0);
+    };
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("CapEff:") {
+            let trimmed = rest.trim();
+            if let Ok(bits) = u64::from_str_radix(trimmed, 16) {
+                return (format!("{bits:016x}"), bits);
+            }
+        }
+    }
+    ("0000000000000000".to_owned(), 0)
+}
+
+impl DoctorDiagnostics {
+    /// Probe Linux kernel eBPF CO-RE, LSM, bpffs, cgroup v2, and process capability readiness
+    /// from explicit `proc_root` and `sys_root` paths (100% read-only & non-root safe).
+    #[must_use]
+    pub fn probe_from_roots(proc_root: &Path, sys_root: &Path) -> Self {
+        let kernel_release = fs::read_to_string(proc_root.join("sys/kernel/osrelease"))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "unknown".to_owned());
+        let (kernel_major, kernel_minor, kernel_patch) = parse_kernel_semver(&kernel_release);
+        let kernel_version_ok = kernel_at_least(kernel_major, kernel_minor, 5, 7);
+        let kernel_ringbuf_ok = kernel_at_least(kernel_major, kernel_minor, 5, 8);
+        let kernel_task_storage_ok = kernel_at_least(kernel_major, kernel_minor, 5, 11);
+
+        let btf_vmlinux_present = sys_root.join("kernel/btf/vmlinux").exists();
+        let active_lsm_list: Vec<String> = fs::read_to_string(sys_root.join("kernel/security/lsm"))
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bpf_lsm_enabled = active_lsm_list.iter().any(|item| item == "bpf");
+
+        let (bpffs_mounted, bpffs_writable) = inspect_bpffs_mount(proc_root, sys_root);
+        let cgroup_v2_mounted = sys_root.join("fs/cgroup/cgroup.controllers").exists();
+        let proc_self_readable = proc_root.join("self/maps").exists();
+
+        let (cap_eff_hex, cap_eff_bits) = parse_cap_eff(proc_root);
+        let has_cap_sys_admin = (cap_eff_bits & (1u64 << CAP_SYS_ADMIN_BIT)) != 0;
+        let has_cap_bpf = ((cap_eff_bits & (1u64 << CAP_BPF_BIT)) != 0) || has_cap_sys_admin;
+        let has_cap_perfmon =
+            ((cap_eff_bits & (1u64 << CAP_PERFMON_BIT)) != 0) || has_cap_sys_admin;
+        let has_cap_sys_ptrace = (cap_eff_bits & (1u64 << CAP_SYS_PTRACE_BIT)) != 0;
+
+        let unprivileged_bpf_disabled =
+            fs::read_to_string(proc_root.join("sys/kernel/unprivileged_bpf_disabled"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok());
+
+        let mut recommendations = Vec::new();
+        if !kernel_version_ok {
+            recommendations.push(format!(
+                "Upgrade Linux kernel to >= 5.11 (detected `{kernel_release}`) for BPF LSM, BPF_MAP_TYPE_RINGBUF (>=5.8), and BPF_MAP_TYPE_TASK_STORAGE (>=5.11)."
+            ));
+        } else if !kernel_task_storage_ok {
+            recommendations.push(format!(
+                "Upgrade Linux kernel to >= 5.11 (detected `{kernel_release}`) to enable BPF_MAP_TYPE_TASK_STORAGE per-task taint maps."
+            ));
+        }
+        if !btf_vmlinux_present {
+            recommendations.push(
+                "Enable CONFIG_DEBUG_INFO_BTF=y so /sys/kernel/btf/vmlinux is present for portable eBPF CO-RE."
+                    .to_owned(),
+            );
+        }
+        if !bpf_lsm_enabled {
+            let suggested_lsm = if active_lsm_list.is_empty() {
+                "lockdown,capability,landlock,yama,apparmor,bpf".to_owned()
+            } else {
+                format!("{},bpf", active_lsm_list.join(","))
+            };
+            recommendations.push(format!(
+                "Add `bpf` to kernel boot parameter `lsm={suggested_lsm}` (requires CONFIG_BPF_LSM=y) to enable active eBPF LSM enforcement."
+            ));
+        }
+        if !bpffs_mounted {
+            recommendations.push(
+                "Mount bpffs at /sys/fs/bpf (`mount -t bpf bpffs /sys/fs/bpf`) for pinned BULKHEAD maps and links."
+                    .to_owned(),
+            );
+        } else if !bpffs_writable {
+            recommendations.push(
+                "Remount /sys/fs/bpf read-write (`rw`) so bulkheadd can pin eBPF ringbuf and policy maps."
+                    .to_owned(),
+            );
+        }
+        if !cgroup_v2_mounted {
+            recommendations.push(
+                "Enable cgroup v2 unified hierarchy (`systemd.unified_cgroup_hierarchy=1`) for per-cgroup 70% ringbuf backpressure."
+                    .to_owned(),
+            );
+        }
+        if !has_cap_bpf || !has_cap_perfmon {
+            recommendations.push(
+                "Grant least-privilege Linux capabilities `CAP_BPF`, `CAP_PERFMON`, and `CAP_SYS_PTRACE` to bulkheadd (matching deploy/helm/bulkhead/values.yaml; never `--privileged`)."
+                    .to_owned(),
+            );
+        }
+
+        let readiness_tier = if kernel_task_storage_ok
+            && btf_vmlinux_present
+            && bpf_lsm_enabled
+            && bpffs_mounted
+            && bpffs_writable
+            && cgroup_v2_mounted
+            && has_cap_bpf
+            && has_cap_perfmon
+        {
+            "FULL_EBPF_LSM_ENFORCE"
+        } else if kernel_version_ok
+            && proc_self_readable
+            && (btf_vmlinux_present || cgroup_v2_mounted)
+        {
+            "OBSERVE_AND_USERSPACE_READY"
+        } else {
+            "DEGRADED_LEGACY_FALLBACK"
+        }
+        .to_owned();
+
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: bulkhead_protocol::PROTOCOL_VERSION.to_owned(),
+            arena_max_mb: bulkhead_graph::DEFAULT_ARENA_MAX_MB,
+            ringbuf_backpressure_pct: bulkhead_graph::DEFAULT_RINGBUF_BACKPRESSURE_PCT,
+            kernel_release,
+            kernel_major,
+            kernel_minor,
+            kernel_patch,
+            kernel_version_ok,
+            kernel_ringbuf_ok,
+            kernel_task_storage_ok,
+            btf_vmlinux_present,
+            bpf_lsm_enabled,
+            active_lsm_list,
+            bpffs_mounted,
+            bpffs_writable,
+            cgroup_v2_mounted,
+            proc_self_readable,
+            cap_eff_hex,
+            has_cap_bpf,
+            has_cap_perfmon,
+            has_cap_sys_ptrace,
+            has_cap_sys_admin,
+            unprivileged_bpf_disabled,
+            readiness_tier,
+            recommendations,
+        }
+    }
+
+    /// Probe the live host `/proc` and `/sys` filesystems (100% read-only & non-root safe).
+    #[must_use]
+    pub fn probe_live() -> Self {
+        Self::probe_from_roots(Path::new("/proc"), Path::new("/sys"))
+    }
 }
 
 pub fn cmd_doctor(json_mode: bool) -> Result<()> {
-    let kernel_release = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unknown".to_owned());
-    let btf_vmlinux_present = Path::new("/sys/kernel/btf/vmlinux").exists();
-    let bpf_lsm_enabled = fs::read_to_string("/sys/kernel/security/lsm")
-        .map(|s| s.split(',').any(|item| item.trim() == "bpf"))
-        .unwrap_or(false);
-    let cgroup_v2_mounted = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
-    let proc_self_readable = Path::new("/proc/self/maps").exists();
-
-    let out = DoctorOutput {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        protocol_version: bulkhead_protocol::PROTOCOL_VERSION.to_owned(),
-        arena_max_mb: bulkhead_graph::DEFAULT_ARENA_MAX_MB,
-        ringbuf_backpressure_pct: bulkhead_graph::DEFAULT_RINGBUF_BACKPRESSURE_PCT,
-        kernel_release,
-        btf_vmlinux_present,
-        bpf_lsm_enabled,
-        cgroup_v2_mounted,
-        proc_self_readable,
-    };
+    let out = DoctorDiagnostics::probe_live();
 
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -1720,12 +1949,31 @@ pub fn cmd_doctor(json_mode: bool) -> Result<()> {
     }
 
     print_masthead("HOST KERNEL, BTF CO-RE, BPF LSM & CGROUP V2 DIAGNOSTICS");
-    print_section("HOST", "Linux Kernel & Runtime Readiness");
+    print_section("HOST", "Linux Kernel & eBPF Pre-Flight Readiness");
     print_kv_cyan(
         "BULKHEAD / Protocol",
         &format!("v{} / v{}", out.version, out.protocol_version),
     );
-    print_kv("Kernel Release", &out.kernel_release);
+    let tier_badge = match out.readiness_tier.as_str() {
+        "FULL_EBPF_LSM_ENFORCE" => badge_ok(&out.readiness_tier),
+        "OBSERVE_AND_USERSPACE_READY" => badge_amber(&out.readiness_tier),
+        _ => badge_alert(&out.readiness_tier),
+    };
+    print_kv("Readiness Tier", &tier_badge);
+    print_kv(
+        "Kernel Release",
+        &format!(
+            "{} (BPF_LSM>=5.7: {} · RINGBUF>=5.8: {} · TASK_STORAGE>=5.11: {})",
+            out.kernel_release,
+            if out.kernel_version_ok { "OK" } else { "NO" },
+            if out.kernel_ringbuf_ok { "OK" } else { "NO" },
+            if out.kernel_task_storage_ok {
+                "OK"
+            } else {
+                "NO"
+            }
+        ),
+    );
     print_kv(
         "CO-RE BTF (/sys/kernel/btf/vmlinux)",
         &if out.btf_vmlinux_present {
@@ -1739,7 +1987,23 @@ pub fn cmd_doctor(json_mode: bool) -> Result<()> {
         &if out.bpf_lsm_enabled {
             badge_ok("ENABLED")
         } else {
-            badge_amber("NOT IN lsm= LIST (observe/seccomp fallback)")
+            format!(
+                "{} (active: {})",
+                badge_amber("NOT IN lsm= LIST"),
+                if out.active_lsm_list.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    out.active_lsm_list.join(",")
+                }
+            )
+        },
+    );
+    print_kv(
+        "bpffs (/sys/fs/bpf)",
+        &match (out.bpffs_mounted, out.bpffs_writable) {
+            (true, true) => badge_ok("MOUNTED (rw)"),
+            (true, false) => badge_amber("MOUNTED (ro)"),
+            (false, _) => badge_amber("NOT MOUNTED"),
         },
     );
     print_kv(
@@ -1750,6 +2014,22 @@ pub fn cmd_doctor(json_mode: bool) -> Result<()> {
             badge_amber("UNAVAILABLE")
         },
     );
+    print_kv(
+        "Process Capabilities (CapEff)",
+        &format!(
+            "0x{} (CAP_BPF={} · CAP_PERFMON={} · CAP_SYS_PTRACE={})",
+            out.cap_eff_hex,
+            if out.has_cap_bpf { "YES" } else { "NO" },
+            if out.has_cap_perfmon { "YES" } else { "NO" },
+            if out.has_cap_sys_ptrace { "YES" } else { "NO" },
+        ),
+    );
+    if let Some(unpriv) = out.unprivileged_bpf_disabled {
+        print_kv(
+            "unprivileged_bpf_disabled",
+            &format!("{unpriv} (hardened={})", unpriv >= 1),
+        );
+    }
     print_kv(
         "Live /proc/self/maps Access",
         &if out.proc_self_readable {
@@ -1767,6 +2047,12 @@ pub fn cmd_doctor(json_mode: bool) -> Result<()> {
             bulkhead_kev::MAX_BEE_SHIELD_TTL_DAYS
         ),
     );
+    if !out.recommendations.is_empty() {
+        print_section("HINTS", "Actionable eBPF Pre-Flight Recommendations");
+        for (i, rec) in out.recommendations.iter().enumerate() {
+            println!("  {}. {}", i + 1, rec);
+        }
+    }
     Ok(())
 }
 

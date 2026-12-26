@@ -28,3 +28,10 @@ data:
     [telemetry]
     ocsf_export_endpoint = {{ .Values.daemon.ocsfExportEndpoint | quote }}
     siem_compression_enabled = true
+    {{- if .Values.metrics.enabled }}
+    {{- if contains ":" .Values.metrics.bindAddress }}
+    metrics_addr = "[{{ .Values.metrics.bindAddress }}]:{{ .Values.metrics.port }}"
+    {{- else }}
+    metrics_addr = "{{ .Values.metrics.bindAddress }}:{{ .Values.metrics.port }}"
+    {{- end }}
+    {{- end }}

@@ -17,17 +17,25 @@
 //! - [`KevReachabilityStatus::OnDiskNotMapped`] (`ON_DISK_NOT_MAPPED`)
 //! - [`KevReachabilityStatus::UntrustedElfBuildId`] (`UNTRUSTED_ELF_BUILD_ID`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use bulkhead_protocol::{blake3_digest_str, BulkheadHandoff, KevSymbolEntry};
+use goblin::container::{Container, Ctx, Endian};
 use goblin::elf::header::ET_DYN;
-use goblin::elf::note::NT_GNU_BUILD_ID;
-use goblin::elf::section_header::SHN_UNDEF;
+use goblin::elf::note::{NoteDataIterator, NT_GNU_BUILD_ID};
+use goblin::elf::program_header::PT_NOTE;
+use goblin::elf::section_header::{SHN_UNDEF, SHT_DYNSYM, SHT_NOTE};
 use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FILE, STT_SECTION};
-use goblin::elf::Elf;
+use goblin::elf::{Dynamic, Elf, ProgramHeader, SectionHeader, Symtab};
+use goblin::strtab::Strtab;
+use parking_lot::RwLock;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -36,8 +44,187 @@ use crate::error::KevError;
 /// GNU unique symbol binding (`STB_GNU_UNIQUE = 10`).
 const STB_GNU_UNIQUE: u8 = 10;
 
+/// Default maximum number of parsed ELF objects retained in [`RamKevProfiler`]'s bounded FIFO cache.
+pub const DEFAULT_MAX_ELF_CACHE_ENTRIES: usize = 4_096;
+
+/// Maximum worker threads spawned during parallel multi-PID ELF discovery.
+const MAX_PARALLEL_ELF_WORKERS: usize = 8;
+
 /// Maximum ELF file size read into memory per mapped object (256 MiB safety cap).
 pub const MAX_ELF_READ_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Cache key uniquely identifying an immutable on-disk ELF file state via POSIX stat metadata.
+///
+/// Capturing `(dev, ino, size, mtime_sec, mtime_nsec)` guarantees that both atomic package
+/// upgrades (replace-by-rename changes `ino`) and in-place overwrites (changes `size` or `mtime`)
+/// invalidate stale cache entries immediately with zero stale-read risk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ElfCacheKey {
+    /// Backing filesystem device ID (`st_dev`).
+    pub dev: u64,
+    /// Inode number (`st_ino`).
+    pub ino: u64,
+    /// File length in bytes (`st_size`).
+    pub size: u64,
+    /// Last modification time seconds (`st_mtime`).
+    pub mtime_sec: i64,
+    /// Last modification time nanoseconds (`st_mtime_nsec`).
+    pub mtime_nsec: i64,
+}
+
+/// Telemetry counters describing ELF parse cache efficiency inside [`RamKevProfiler`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElfCacheStats {
+    /// Total cache hits avoiding re-opening, hashing, and parsing an ELF file.
+    pub hits: u64,
+    /// Total cache misses requiring disk read, BLAKE3 hashing, and dynamic ELF parsing.
+    pub misses: u64,
+    /// Current number of cached ELF objects retained (bounded by `max_cache_entries`).
+    pub cached_entries: usize,
+    /// Total ELF file bytes read from disk on cache misses.
+    pub bytes_read: u64,
+    /// Total ELF file bytes avoided via cache hits.
+    pub bytes_saved_by_cache: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedElfRecord {
+    info: Arc<ElfObjectInfo>,
+    file_bytes: u64,
+    is_et_dyn: bool,
+}
+
+impl CachedElfRecord {
+    fn for_logical_path(&self, logical_path: &str) -> Arc<ElfObjectInfo> {
+        if self.info.path == logical_path {
+            return Arc::clone(&self.info);
+        }
+        let mut cloned = (*self.info).clone();
+        cloned.path = logical_path.to_owned();
+        cloned.is_shared_library =
+            cloned.soname.is_some() || (self.is_et_dyn && path_looks_like_shared_lib(logical_path));
+        Arc::new(cloned)
+    }
+}
+
+#[derive(Debug)]
+struct ElfCacheInner {
+    max_entries: usize,
+    entries: FxHashMap<ElfCacheKey, CachedElfRecord>,
+    fifo_order: VecDeque<ElfCacheKey>,
+}
+
+impl ElfCacheInner {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: FxHashMap::default(),
+            fifo_order: VecDeque::new(),
+        }
+    }
+
+    fn insert_fifo(&mut self, key: ElfCacheKey, record: CachedElfRecord) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(key) {
+            e.insert(record);
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(evicted) = self.fifo_order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.fifo_order.push_back(key);
+        self.entries.insert(key, record);
+    }
+}
+
+#[derive(Debug)]
+struct ElfCache {
+    inner: RwLock<ElfCacheInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_saved_by_cache: AtomicU64,
+}
+
+impl ElfCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            inner: RwLock::new(ElfCacheInner::new(max_entries)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            bytes_saved_by_cache: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self, key: &ElfCacheKey) -> Option<CachedElfRecord> {
+        self.inner.read().entries.get(key).cloned()
+    }
+
+    fn record_hit(&self, file_bytes: u64) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.bytes_saved_by_cache
+            .fetch_add(file_bytes, Ordering::Relaxed);
+    }
+
+    fn record_miss_and_insert(&self, key: ElfCacheKey, record: CachedElfRecord) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read
+            .fetch_add(record.file_bytes, Ordering::Relaxed);
+        self.inner.write().insert_fifo(key, record);
+    }
+
+    fn stats(&self) -> ElfCacheStats {
+        let cached_entries = self.inner.read().entries.len();
+        ElfCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            cached_entries,
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            bytes_saved_by_cache: self.bytes_saved_by_cache.load(Ordering::Relaxed),
+        }
+    }
+
+    fn clear(&self) {
+        let mut guard = self.inner.write();
+        guard.entries.clear();
+        guard.fifo_order.clear();
+    }
+}
+
+mod arc_vec_serde {
+    use std::sync::Arc;
+
+    use serde::ser::SerializeSeq as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S, T>(items: &[Arc<T>], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        let mut seq = serializer.serialize_seq(Some(items.len()))?;
+        for item in items {
+            seq.serialize_element(item.as_ref())?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D, T>(deserializer: D) -> Result<Vec<Arc<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        let items = Vec::<T>::deserialize(deserializer)?;
+        Ok(items.into_iter().map(Arc::new).collect())
+    }
+}
 
 /// Deterministic RAM-KEV reachability classification for CVE advisories and live binaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -177,6 +364,47 @@ pub struct ProcessRamSnapshot {
 }
 
 impl ProcessRamSnapshot {
+    /// Returns all unique dynamic symbols imported by any executable ELF mapped in this process.
+    #[must_use]
+    pub fn all_imported_symbols(&self) -> BTreeSet<&str> {
+        let mut syms = BTreeSet::new();
+        for elf in &self.mapped_elfs {
+            for sym in &elf.imported_symbols {
+                syms.insert(sym.as_str());
+            }
+        }
+        syms
+    }
+
+    /// Returns all unique dynamic symbols exported by any executable ELF mapped in this process.
+    #[must_use]
+    pub fn all_exported_symbols(&self) -> BTreeSet<&str> {
+        let mut syms = BTreeSet::new();
+        for elf in &self.mapped_elfs {
+            for sym in &elf.exported_symbols {
+                syms.insert(sym.as_str());
+            }
+        }
+        syms
+    }
+}
+
+/// Zero-clone snapshot of a live Linux process's executable ELF mappings sharing cached
+/// `Arc<ElfObjectInfo>` records across processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedProcessRamSnapshot {
+    /// Process ID (`0` when inspected via `/proc/self` and PID could not be resolved).
+    pub pid: u32,
+    /// Resolved executable path from `/proc/<pid>/exe` (if accessible).
+    pub exe_path: Option<String>,
+    /// Shared parsed ELF objects mapped executable (`r-xp` / `r*x*`) in this process's RAM.
+    #[serde(with = "arc_vec_serde")]
+    pub mapped_elfs: Vec<Arc<ElfObjectInfo>>,
+    /// Non-fatal regions mapped executable that could not be parsed as ELF.
+    pub skipped_exec_paths: Vec<String>,
+}
+
+impl SharedProcessRamSnapshot {
     /// Returns all unique dynamic symbols imported by any executable ELF mapped in this process.
     #[must_use]
     pub fn all_imported_symbols(&self) -> BTreeSet<&str> {
@@ -364,11 +592,13 @@ impl RamKevReport {
     }
 }
 
-/// Live Linux `/proc` & ELF RAM-KEV reachability profiler.
+/// Live Linux `/proc` & ELF RAM-KEV reachability profiler with a bounded `(dev, ino, size, mtime)`
+/// ELF parse cache and two-phase deduplicated parallel multi-PID scanning.
 #[derive(Debug, Clone)]
 pub struct RamKevProfiler {
     proc_root: PathBuf,
     sysroot: Option<PathBuf>,
+    elf_cache: Arc<ElfCache>,
 }
 
 impl Default for RamKevProfiler {
@@ -378,12 +608,14 @@ impl Default for RamKevProfiler {
 }
 
 impl RamKevProfiler {
-    /// Create a profiler inspecting the live host `/proc` filesystem.
+    /// Create a profiler inspecting the live host `/proc` filesystem with a bounded 4,096-entry
+    /// ELF parse cache.
     #[must_use]
     pub fn new() -> Self {
         Self {
             proc_root: PathBuf::from("/proc"),
             sysroot: None,
+            elf_cache: Arc::new(ElfCache::new(DEFAULT_MAX_ELF_CACHE_ENTRIES)),
         }
     }
 
@@ -393,6 +625,7 @@ impl RamKevProfiler {
         Self {
             proc_root: proc_root.into(),
             sysroot: None,
+            elf_cache: Arc::new(ElfCache::new(DEFAULT_MAX_ELF_CACHE_ENTRIES)),
         }
     }
 
@@ -404,10 +637,30 @@ impl RamKevProfiler {
         self
     }
 
+    /// Configure a custom maximum capacity for the bounded FIFO ELF parse cache (replaces this
+    /// handle's cache with a fresh empty cache bounded to `max_entries`).
+    #[must_use]
+    pub fn with_max_cache_entries(mut self, max_entries: usize) -> Self {
+        self.elf_cache = Arc::new(ElfCache::new(max_entries));
+        self
+    }
+
     /// Return the configured `/proc` root path.
     #[must_use]
     pub fn proc_root(&self) -> &Path {
         &self.proc_root
+    }
+
+    /// Return current ELF parse cache hit/miss and bytes-saved telemetry counters.
+    #[must_use]
+    pub fn cache_stats(&self) -> ElfCacheStats {
+        self.elf_cache.stats()
+    }
+
+    /// Evict all cached ELF entries from the shared parse cache (setting `cached_entries` to `0`
+    /// while preserving monotonic lifetime hit/miss telemetry counters).
+    pub fn clear_cache(&self) {
+        self.elf_cache.clear();
     }
 
     /// Inspect the current running process via `<proc_root>/self/maps` and `<proc_root>/self/exe`.
@@ -417,16 +670,311 @@ impl RamKevProfiler {
         self.inspect_proc_dir(&self_dir, pid)
     }
 
+    /// Inspect the current running process returning a zero-clone [`SharedProcessRamSnapshot`].
+    pub fn inspect_self_shared(&self) -> Result<SharedProcessRamSnapshot, KevError> {
+        let self_dir = self.proc_root.join("self");
+        let pid = std::process::id();
+        self.inspect_proc_dir_shared(&self_dir, pid)
+    }
+
     /// Inspect a specific process via `<proc_root>/<pid>/maps` and `<proc_root>/<pid>/exe`.
     pub fn inspect_pid(&self, pid: u32) -> Result<ProcessRamSnapshot, KevError> {
         let pid_dir = self.proc_root.join(pid.to_string());
         self.inspect_proc_dir(&pid_dir, pid)
     }
 
-    /// Scan all readable numeric PID directories under `proc_root`.
+    /// Inspect a specific process returning a zero-clone [`SharedProcessRamSnapshot`].
+    pub fn inspect_pid_shared(&self, pid: u32) -> Result<SharedProcessRamSnapshot, KevError> {
+        let pid_dir = self.proc_root.join(pid.to_string());
+        self.inspect_proc_dir_shared(&pid_dir, pid)
+    }
+
+    /// Scan all readable numeric PID directories under `proc_root` using a two-phase deduplicated
+    /// parallel ELF parser backed by the shared `(dev, ino, size, mtime)` cache.
     ///
     /// Gracefully skips processes that exit mid-scan or require elevated privileges (`EACCES`).
     pub fn inspect_all_readable_pids(&self) -> Result<Vec<ProcessRamSnapshot>, KevError> {
+        let discovered = self.discover_and_parse_all_pids(true)?;
+        let mut snapshots = Vec::with_capacity(discovered.len());
+        for proc_res in discovered {
+            let mapped_elfs = proc_res
+                .mapped_elfs
+                .into_iter()
+                .map(|arc| (*arc).clone())
+                .collect();
+            snapshots.push(ProcessRamSnapshot {
+                pid: proc_res.pid,
+                exe_path: proc_res.exe_path,
+                map_regions: proc_res.map_regions,
+                mapped_elfs,
+                skipped_exec_paths: proc_res.skipped_exec_paths,
+            });
+        }
+        Ok(snapshots)
+    }
+
+    /// Scan all readable numeric PID directories under `proc_root`, returning zero-clone
+    /// [`SharedProcessRamSnapshot`] entries backed by shared `Arc<ElfObjectInfo>` cache records.
+    pub fn inspect_all_readable_pids_shared(
+        &self,
+    ) -> Result<Vec<SharedProcessRamSnapshot>, KevError> {
+        let discovered = self.discover_and_parse_all_pids(false)?;
+        let mut snapshots = Vec::with_capacity(discovered.len());
+        for proc_res in discovered {
+            snapshots.push(SharedProcessRamSnapshot {
+                pid: proc_res.pid,
+                exe_path: proc_res.exe_path,
+                mapped_elfs: proc_res.mapped_elfs,
+                skipped_exec_paths: proc_res.skipped_exec_paths,
+            });
+        }
+        Ok(snapshots)
+    }
+
+    fn discover_and_parse_all_pids(
+        &self,
+        keep_map_regions: bool,
+    ) -> Result<Vec<AssembledPidSnapshot>, KevError> {
+        let pids = self.list_readable_numeric_pids()?;
+
+        // Phase 1A: Lock-free `/proc/<pid>/maps` + `stat` discovery (zero cache lock held across
+        // disk/procfs I/O so concurrent writers/readers are never blocked).
+        let mut discovered_pids: Vec<DiscoveredPid> = Vec::with_capacity(pids.len());
+        let mut unique_candidates: Vec<(ElfCacheKey, PathBuf, String)> = Vec::new();
+        let mut seen_candidate_keys: FxHashSet<ElfCacheKey> = FxHashSet::default();
+
+        for pid in pids {
+            let pid_dir = self.proc_root.join(pid.to_string());
+            let maps_path = pid_dir.join("maps");
+            let maps_content = match fs::read_to_string(&maps_path) {
+                Ok(c) => c,
+                Err(err) => {
+                    debug!(pid, error = %err, "skipping unreadable or exited process");
+                    continue;
+                }
+            };
+            let map_regions = match parse_proc_maps(&maps_content) {
+                Ok(r) => r,
+                Err(err) => {
+                    debug!(pid, error = %err, "skipping process with unparseable maps");
+                    continue;
+                }
+            };
+
+            let exe_path = fs::read_link(pid_dir.join("exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+
+            let mut unique_exec_paths = BTreeSet::new();
+            for region in &map_regions {
+                if region.is_file_backed_exec_candidate() {
+                    if let Some(canon) = &region.canonical_path {
+                        unique_exec_paths.insert(canon.clone());
+                    }
+                }
+            }
+
+            let mut mappings = Vec::with_capacity(unique_exec_paths.len());
+            for mapped_path in unique_exec_paths {
+                let disk_path = self.resolve_mapped_path(&mapped_path);
+                let meta = match fs::metadata(&disk_path) {
+                    Ok(m) if m.is_file() && m.len() <= MAX_ELF_READ_BYTES => m,
+                    Ok(_) => {
+                        mappings.push(DiscoveredMapping::Skipped(mapped_path));
+                        continue;
+                    }
+                    Err(err) => {
+                        debug!(
+                            pid,
+                            mapped_path = %mapped_path,
+                            disk_path = %disk_path.display(),
+                            error = %err,
+                            "skipping non-ELF or unreadable executable mapping"
+                        );
+                        mappings.push(DiscoveredMapping::Skipped(mapped_path));
+                        continue;
+                    }
+                };
+
+                let key = elf_cache_key_from_metadata(&meta);
+                if seen_candidate_keys.insert(key) {
+                    unique_candidates.push((key, disk_path.clone(), mapped_path.clone()));
+                }
+                mappings.push(DiscoveredMapping::Candidate {
+                    logical_path: mapped_path,
+                    key,
+                });
+            }
+
+            discovered_pids.push(DiscoveredPid {
+                pid,
+                exe_path,
+                map_regions: if keep_map_regions {
+                    map_regions
+                } else {
+                    Vec::new()
+                },
+                mappings,
+            });
+        }
+
+        // Phase 1B: Brief pure-memory read lock to partition unique candidates into hits vs misses.
+        let mut miss_work: Vec<(ElfCacheKey, PathBuf, String)> = Vec::new();
+        let mut pre_cached: FxHashMap<ElfCacheKey, CachedElfRecord> = FxHashMap::default();
+        {
+            let cache_guard = self.elf_cache.inner.read();
+            for (key, disk_path, mapped_path) in unique_candidates {
+                if let Some(existing) = cache_guard.entries.get(&key) {
+                    pre_cached.insert(key, existing.clone());
+                } else {
+                    miss_work.push((key, disk_path, mapped_path));
+                }
+            }
+        }
+
+        // Phase 2: Two-phase deduplicated parallel parse of unique cache-miss ELFs via `std::thread::scope`.
+        // Each worker derives the authoritative cache key from `fstat` on the opened file descriptor
+        // (eliminating TOCTOU key poisoning if a binary is replaced or modified mid-scan).
+        let mut fresh_parsed: FxHashMap<ElfCacheKey, Option<CachedElfRecord>> =
+            FxHashMap::default();
+        if !miss_work.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(MAX_PARALLEL_ELF_WORKERS)
+                .min(miss_work.len())
+                .max(1);
+
+            type ParsedElfOutcome = (CachedElfRecord, Option<ElfCacheKey>);
+            let mut indexed_results: Vec<Option<ParsedElfOutcome>> = vec![None; miss_work.len()];
+            if workers <= 1 {
+                for (idx, (_, disk_path, logical_path)) in miss_work.iter().enumerate() {
+                    match parse_elf_record_from_open_fd(disk_path, logical_path) {
+                        Ok(res) => indexed_results[idx] = Some(res),
+                        Err(err) => {
+                            debug!(
+                                mapped_path = %logical_path,
+                                disk_path = %disk_path.display(),
+                                error = %err,
+                                "skipping non-ELF or unreadable executable mapping"
+                            );
+                        }
+                    }
+                }
+            } else {
+                let next_idx = AtomicUsize::new(0);
+                let work_ref = &miss_work;
+                let batches: Vec<Vec<(usize, Option<ParsedElfOutcome>)>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for _ in 0..workers {
+                            let next_ref = &next_idx;
+                            handles.push(scope.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= work_ref.len() {
+                                        break;
+                                    }
+                                    let (_, ref disk_path, ref logical_path) = work_ref[idx];
+                                    let parsed = match parse_elf_record_from_open_fd(
+                                        disk_path,
+                                        logical_path,
+                                    ) {
+                                        Ok(res) => Some(res),
+                                        Err(err) => {
+                                            debug!(
+                                                mapped_path = %logical_path,
+                                                disk_path = %disk_path.display(),
+                                                error = %err,
+                                                "skipping non-ELF or unreadable executable mapping"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    local.push((idx, parsed));
+                                }
+                                local
+                            }));
+                        }
+                        let mut out = Vec::with_capacity(workers);
+                        for handle in handles {
+                            if let Ok(batch) = handle.join() {
+                                out.push(batch);
+                            }
+                        }
+                        out
+                    });
+
+                for batch in batches {
+                    for (idx, parsed) in batch {
+                        indexed_results[idx] = parsed;
+                    }
+                }
+            }
+
+            // Commit freshly parsed ELFs into the bounded FIFO cache strictly under their
+            // `fstat`-verified fd key (never under a stale pre-open `stat` key).
+            for ((stat_key, _, _), parsed) in miss_work.into_iter().zip(indexed_results) {
+                if let Some((rec, actual_fd_key)) = parsed {
+                    if let Some(fd_key) = actual_fd_key {
+                        self.elf_cache.record_miss_and_insert(fd_key, rec.clone());
+                    } else {
+                        self.elf_cache.misses.fetch_add(1, Ordering::Relaxed);
+                        self.elf_cache
+                            .bytes_read
+                            .fetch_add(rec.file_bytes, Ordering::Relaxed);
+                    }
+                    fresh_parsed.insert(stat_key, Some(rec));
+                } else {
+                    fresh_parsed.insert(stat_key, None);
+                }
+            }
+        }
+
+        // Phase 3: Assemble deterministic per-PID snapshots & exact cache-hit accounting.
+        let mut first_miss_used: FxHashSet<ElfCacheKey> = FxHashSet::default();
+        let mut assembled = Vec::with_capacity(discovered_pids.len());
+        for disc in discovered_pids {
+            let mut mapped_elfs = Vec::new();
+            let mut skipped_exec_paths = Vec::new();
+
+            for mapping in disc.mappings {
+                match mapping {
+                    DiscoveredMapping::Skipped(path) => skipped_exec_paths.push(path),
+                    DiscoveredMapping::Candidate { logical_path, key } => {
+                        if let Some(parsed_opt) = fresh_parsed.get(&key) {
+                            match parsed_opt {
+                                Some(rec) => {
+                                    if !first_miss_used.insert(key) {
+                                        self.elf_cache.record_hit(rec.file_bytes);
+                                    }
+                                    mapped_elfs.push(rec.for_logical_path(&logical_path));
+                                }
+                                None => skipped_exec_paths.push(logical_path),
+                            }
+                        } else if let Some(rec) = pre_cached.get(&key) {
+                            self.elf_cache.record_hit(rec.file_bytes);
+                            mapped_elfs.push(rec.for_logical_path(&logical_path));
+                        } else {
+                            skipped_exec_paths.push(logical_path);
+                        }
+                    }
+                }
+            }
+
+            assembled.push(AssembledPidSnapshot {
+                pid: disc.pid,
+                exe_path: disc.exe_path,
+                map_regions: disc.map_regions,
+                mapped_elfs,
+                skipped_exec_paths,
+            });
+        }
+
+        Ok(assembled)
+    }
+
+    fn list_readable_numeric_pids(&self) -> Result<Vec<u32>, KevError> {
         let entries = fs::read_dir(&self.proc_root).map_err(|source| KevError::Io {
             path: self.proc_root.display().to_string(),
             source,
@@ -455,17 +1003,51 @@ impl RamKevProfiler {
         }
         pids.sort_unstable();
         pids.dedup();
+        Ok(pids)
+    }
 
-        let mut snapshots = Vec::new();
-        for pid in pids {
-            match self.inspect_pid(pid) {
-                Ok(snap) => snapshots.push(snap),
-                Err(err) => {
-                    debug!(pid, error = %err, "skipping unreadable or exited process");
-                }
-            }
+    fn inspect_elf_file_cached(
+        &self,
+        disk_path: &Path,
+        logical_path: &str,
+    ) -> Result<Arc<ElfObjectInfo>, KevError> {
+        let meta = fs::metadata(disk_path).map_err(|source| KevError::Io {
+            path: disk_path.display().to_string(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(KevError::ElfParse {
+                path: logical_path.to_owned(),
+                reason: "refusing to parse non-regular file".to_owned(),
+            });
         }
-        Ok(snapshots)
+        if meta.len() > MAX_ELF_READ_BYTES {
+            return Err(KevError::ElfParse {
+                path: logical_path.to_owned(),
+                reason: format!(
+                    "file size {} exceeds maximum bounded ELF read limit ({MAX_ELF_READ_BYTES} bytes)",
+                    meta.len()
+                ),
+            });
+        }
+
+        let hint_key = elf_cache_key_from_metadata(&meta);
+        if let Some(cached) = self.elf_cache.get(&hint_key) {
+            self.elf_cache.record_hit(cached.file_bytes);
+            return Ok(cached.for_logical_path(logical_path));
+        }
+
+        let (record, actual_fd_key) = parse_elf_record_from_open_fd(disk_path, logical_path)?;
+        let info = record.for_logical_path(logical_path);
+        if let Some(fd_key) = actual_fd_key {
+            self.elf_cache.record_miss_and_insert(fd_key, record);
+        } else {
+            self.elf_cache.misses.fetch_add(1, Ordering::Relaxed);
+            self.elf_cache
+                .bytes_read
+                .fetch_add(record.file_bytes, Ordering::Relaxed);
+        }
+        Ok(info)
     }
 
     fn inspect_proc_dir(&self, pid_dir: &Path, pid: u32) -> Result<ProcessRamSnapshot, KevError> {
@@ -495,8 +1077,8 @@ impl RamKevProfiler {
 
         for mapped_path in unique_exec_paths {
             let disk_path = self.resolve_mapped_path(&mapped_path);
-            match inspect_elf_file_with_logical_path(&disk_path, &mapped_path) {
-                Ok(info) => mapped_elfs.push(info),
+            match self.inspect_elf_file_cached(&disk_path, &mapped_path) {
+                Ok(info) => mapped_elfs.push((*info).clone()),
                 Err(err) => {
                     debug!(
                         pid,
@@ -514,6 +1096,60 @@ impl RamKevProfiler {
             pid,
             exe_path,
             map_regions,
+            mapped_elfs,
+            skipped_exec_paths,
+        })
+    }
+
+    fn inspect_proc_dir_shared(
+        &self,
+        pid_dir: &Path,
+        pid: u32,
+    ) -> Result<SharedProcessRamSnapshot, KevError> {
+        let maps_path = pid_dir.join("maps");
+        let maps_content = fs::read_to_string(&maps_path).map_err(|source| KevError::Io {
+            path: maps_path.display().to_string(),
+            source,
+        })?;
+        let map_regions = parse_proc_maps(&maps_content)?;
+
+        let exe_link = pid_dir.join("exe");
+        let exe_path = fs::read_link(&exe_link)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let mut unique_exec_paths = BTreeSet::new();
+        for region in &map_regions {
+            if region.is_file_backed_exec_candidate() {
+                if let Some(canon) = &region.canonical_path {
+                    unique_exec_paths.insert(canon.clone());
+                }
+            }
+        }
+
+        let mut mapped_elfs = Vec::new();
+        let mut skipped_exec_paths = Vec::new();
+
+        for mapped_path in unique_exec_paths {
+            let disk_path = self.resolve_mapped_path(&mapped_path);
+            match self.inspect_elf_file_cached(&disk_path, &mapped_path) {
+                Ok(info) => mapped_elfs.push(info),
+                Err(err) => {
+                    debug!(
+                        pid,
+                        mapped_path = %mapped_path,
+                        disk_path = %disk_path.display(),
+                        error = %err,
+                        "skipping non-ELF or unreadable executable mapping"
+                    );
+                    skipped_exec_paths.push(mapped_path);
+                }
+            }
+        }
+
+        Ok(SharedProcessRamSnapshot {
+            pid,
+            exe_path,
             mapped_elfs,
             skipped_exec_paths,
         })
@@ -545,92 +1181,177 @@ impl RamKevProfiler {
         catalog: &KevCatalog,
         handoff: Option<&BulkheadHandoff>,
     ) -> RamKevReport {
-        let mut effective_catalog = catalog.clone();
-        if let Some(h) = handoff {
-            effective_catalog.merge_bulkhead_handoff(h);
-        }
+        evaluate_reachability_impl(snapshots, catalog, handoff)
+    }
 
-        let trusted_build_ids = &effective_catalog.trusted_elf_build_ids;
+    /// Cross-reference zero-clone [`SharedProcessRamSnapshot`] entries against a KEV/CVE symbol
+    /// catalog and optional verified `BuildTrustBundle/v1` [`BulkheadHandoff`].
+    #[must_use]
+    pub fn evaluate_reachability_shared(
+        &self,
+        snapshots: &[SharedProcessRamSnapshot],
+        catalog: &KevCatalog,
+        handoff: Option<&BulkheadHandoff>,
+    ) -> RamKevReport {
+        evaluate_reachability_impl(snapshots, catalog, handoff)
+    }
+}
 
-        // Track distinct mapped ELF objects and detect untrusted Build-IDs across all processes.
-        let mut distinct_elf_keys = BTreeSet::new();
-        // Map (path, build_id) -> set of PIDs where untrusted binary is mapped executable.
-        let mut untrusted_map: BTreeMap<(String, Option<String>), BTreeSet<u32>> = BTreeMap::new();
+enum DiscoveredMapping {
+    Skipped(String),
+    Candidate {
+        logical_path: String,
+        key: ElfCacheKey,
+    },
+}
 
-        for snap in snapshots {
-            for elf in &snap.mapped_elfs {
-                distinct_elf_keys.insert((elf.path.clone(), elf.build_id.clone()));
-                if !trusted_build_ids.is_empty() && !is_elf_build_id_trusted(elf, trusted_build_ids)
-                {
-                    untrusted_map
-                        .entry((elf.path.clone(), elf.build_id.clone()))
-                        .or_default()
-                        .insert(snap.pid);
-                }
+struct DiscoveredPid {
+    pid: u32,
+    exe_path: Option<String>,
+    map_regions: Vec<ProcMapRegion>,
+    mappings: Vec<DiscoveredMapping>,
+}
+
+struct AssembledPidSnapshot {
+    pid: u32,
+    exe_path: Option<String>,
+    map_regions: Vec<ProcMapRegion>,
+    mapped_elfs: Vec<Arc<ElfObjectInfo>>,
+    skipped_exec_paths: Vec<String>,
+}
+
+trait SnapshotView {
+    fn pid(&self) -> u32;
+    fn iter_mapped_elfs(&self) -> impl Iterator<Item = &ElfObjectInfo>;
+}
+
+impl SnapshotView for ProcessRamSnapshot {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn iter_mapped_elfs(&self) -> impl Iterator<Item = &ElfObjectInfo> {
+        self.mapped_elfs.iter()
+    }
+}
+
+impl SnapshotView for SharedProcessRamSnapshot {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn iter_mapped_elfs(&self) -> impl Iterator<Item = &ElfObjectInfo> {
+        self.mapped_elfs.iter().map(Arc::as_ref)
+    }
+}
+
+fn evaluate_reachability_impl<S: SnapshotView>(
+    snapshots: &[S],
+    catalog: &KevCatalog,
+    handoff: Option<&BulkheadHandoff>,
+) -> RamKevReport {
+    let mut effective_catalog = catalog.clone();
+    if let Some(h) = handoff {
+        effective_catalog.merge_bulkhead_handoff(h);
+    }
+
+    let trusted_build_ids = &effective_catalog.trusted_elf_build_ids;
+
+    // Track distinct mapped ELF objects and detect untrusted Build-IDs across all processes.
+    let mut distinct_elf_keys = BTreeSet::new();
+    // Map (path, build_id) -> set of PIDs where untrusted binary is mapped executable.
+    let mut untrusted_map: BTreeMap<(String, Option<String>), BTreeSet<u32>> = BTreeMap::new();
+
+    for snap in snapshots {
+        for elf in snap.iter_mapped_elfs() {
+            distinct_elf_keys.insert((elf.path.clone(), elf.build_id.clone()));
+            if !trusted_build_ids.is_empty() && !is_elf_build_id_trusted(elf, trusted_build_ids) {
+                untrusted_map
+                    .entry((elf.path.clone(), elf.build_id.clone()))
+                    .or_default()
+                    .insert(snap.pid());
             }
         }
+    }
 
-        let mut untrusted_elf_findings = Vec::new();
-        for ((elf_path, build_id), pids) in untrusted_map {
-            let build_id_label = build_id
-                .clone()
-                .unwrap_or_else(|| "<missing NT_GNU_BUILD_ID>".to_owned());
-            let matched_build_ids = build_id.into_iter().collect::<Vec<_>>();
-            let pid_vec: Vec<u32> = pids.into_iter().collect();
-            untrusted_elf_findings.push(RamKevFinding {
-                status: KevReachabilityStatus::UntrustedElfBuildId,
-                cve_id: None,
-                purl: None,
-                kev_catalog_entry: false,
-                matched_pids: pid_vec,
-                matched_elf_paths: vec![elf_path.clone()],
-                matched_build_ids,
-                imported_vulnerable_symbols: Vec::new(),
-                unused_vulnerable_symbols: Vec::new(),
-                untrusted_build_id: true,
-                detail: format!(
-                    "live mapped ELF `{elf_path}` build_id `{build_id_label}` absent from BuildTrustBundle elf_build_ids"
-                ),
-            });
+    let mut untrusted_elf_findings = Vec::new();
+    for ((elf_path, build_id), pids) in untrusted_map {
+        let build_id_label = build_id
+            .clone()
+            .unwrap_or_else(|| "<missing NT_GNU_BUILD_ID>".to_owned());
+        let matched_build_ids = build_id.into_iter().collect::<Vec<_>>();
+        let pid_vec: Vec<u32> = pids.into_iter().collect();
+        untrusted_elf_findings.push(RamKevFinding {
+            status: KevReachabilityStatus::UntrustedElfBuildId,
+            cve_id: None,
+            purl: None,
+            kev_catalog_entry: false,
+            matched_pids: pid_vec,
+            matched_elf_paths: vec![elf_path.clone()],
+            matched_build_ids,
+            imported_vulnerable_symbols: Vec::new(),
+            unused_vulnerable_symbols: Vec::new(),
+            untrusted_build_id: true,
+            detail: format!(
+                "live mapped ELF `{elf_path}` build_id `{build_id_label}` absent from BuildTrustBundle elf_build_ids"
+            ),
+        });
+    }
+
+    // Lazily pre-index per-process imported symbol sets once across all advisories.
+    let mut proc_imports_cache: Vec<Option<FxHashSet<&str>>> = vec![None; snapshots.len()];
+
+    // Evaluate every CVE/KEV advisory deterministically.
+    let mut advisory_findings = Vec::with_capacity(effective_catalog.advisories.len());
+    let mut reachable_in_ram_count = 0usize;
+    let mut loaded_symbol_unused_count = 0usize;
+    let mut on_disk_not_mapped_count = 0usize;
+
+    for advisory in &effective_catalog.advisories {
+        let finding = evaluate_single_advisory(
+            advisory,
+            snapshots,
+            &mut proc_imports_cache,
+            trusted_build_ids,
+        );
+        match finding.status {
+            KevReachabilityStatus::ReachableInRam => reachable_in_ram_count += 1,
+            KevReachabilityStatus::LoadedSymbolUnused => loaded_symbol_unused_count += 1,
+            KevReachabilityStatus::OnDiskNotMapped => on_disk_not_mapped_count += 1,
+            KevReachabilityStatus::UntrustedElfBuildId => {}
         }
+        advisory_findings.push(finding);
+    }
 
-        // Evaluate every CVE/KEV advisory deterministically.
-        let mut advisory_findings = Vec::with_capacity(effective_catalog.advisories.len());
-        let mut reachable_in_ram_count = 0usize;
-        let mut loaded_symbol_unused_count = 0usize;
-        let mut on_disk_not_mapped_count = 0usize;
+    let total_advisories = effective_catalog.advisories.len();
+    let eliminated = loaded_symbol_unused_count.saturating_add(on_disk_not_mapped_count);
+    let noise_reduction_pct = if total_advisories == 0 {
+        0.0
+    } else {
+        (eliminated as f64 * 100.0) / total_advisories as f64
+    };
 
-        for advisory in &effective_catalog.advisories {
-            let finding = evaluate_single_advisory(advisory, snapshots, trusted_build_ids);
-            match finding.status {
-                KevReachabilityStatus::ReachableInRam => reachable_in_ram_count += 1,
-                KevReachabilityStatus::LoadedSymbolUnused => loaded_symbol_unused_count += 1,
-                KevReachabilityStatus::OnDiskNotMapped => on_disk_not_mapped_count += 1,
-                KevReachabilityStatus::UntrustedElfBuildId => {}
-            }
-            advisory_findings.push(finding);
-        }
+    RamKevReport {
+        processes_scanned: snapshots.len(),
+        mapped_elf_objects: distinct_elf_keys.len(),
+        total_advisories_evaluated: total_advisories,
+        reachable_in_ram_count,
+        loaded_symbol_unused_count,
+        on_disk_not_mapped_count,
+        untrusted_elf_count: untrusted_elf_findings.len(),
+        noise_reduction_pct,
+        advisory_findings,
+        untrusted_elf_findings,
+    }
+}
 
-        let total_advisories = effective_catalog.advisories.len();
-        let eliminated = loaded_symbol_unused_count.saturating_add(on_disk_not_mapped_count);
-        let noise_reduction_pct = if total_advisories == 0 {
-            0.0
-        } else {
-            (eliminated as f64 * 100.0) / total_advisories as f64
-        };
-
-        RamKevReport {
-            processes_scanned: snapshots.len(),
-            mapped_elf_objects: distinct_elf_keys.len(),
-            total_advisories_evaluated: total_advisories,
-            reachable_in_ram_count,
-            loaded_symbol_unused_count,
-            on_disk_not_mapped_count,
-            untrusted_elf_count: untrusted_elf_findings.len(),
-            noise_reduction_pct,
-            advisory_findings,
-            untrusted_elf_findings,
-        }
+fn elf_cache_key_from_metadata(meta: &fs::Metadata) -> ElfCacheKey {
+    ElfCacheKey {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
     }
 }
 
@@ -809,12 +1530,61 @@ fn inspect_elf_file_with_logical_path(
             ),
         });
     }
+    let (info, _, _, _) = read_and_parse_elf_file_from_fd(disk_path, logical_path)?;
+    Ok(info)
+}
+
+/// Open `disk_path`, inspect `fstat` (`file.metadata()`) on the opened descriptor, read & parse
+/// the ELF bytes, and verify post-read `fstat` stability so the returned `Option<ElfCacheKey>`
+/// can never poison the cache under a stale pre-open `stat` key (eliminates TOCTOU).
+fn parse_elf_record_from_open_fd(
+    disk_path: &Path,
+    logical_path: &str,
+) -> Result<(CachedElfRecord, Option<ElfCacheKey>), KevError> {
+    let (info, file_bytes, is_et_dyn, actual_fd_key) =
+        read_and_parse_elf_file_from_fd(disk_path, logical_path)?;
+    Ok((
+        CachedElfRecord {
+            info: Arc::new(info),
+            file_bytes,
+            is_et_dyn,
+        },
+        actual_fd_key,
+    ))
+}
+
+fn read_and_parse_elf_file_from_fd(
+    disk_path: &Path,
+    logical_path: &str,
+) -> Result<(ElfObjectInfo, u64, bool, Option<ElfCacheKey>), KevError> {
     let file = File::open(disk_path).map_err(|source| KevError::Io {
         path: disk_path.display().to_string(),
         source,
     })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ELF_READ_BYTES.saturating_add(1))
+    let pre_meta = file.metadata().map_err(|source| KevError::Io {
+        path: disk_path.display().to_string(),
+        source,
+    })?;
+    if !pre_meta.is_file() {
+        return Err(KevError::ElfParse {
+            path: logical_path.to_owned(),
+            reason: "refusing to parse non-regular file".to_owned(),
+        });
+    }
+    if pre_meta.len() > MAX_ELF_READ_BYTES {
+        return Err(KevError::ElfParse {
+            path: logical_path.to_owned(),
+            reason: format!(
+                "file size {} exceeds maximum bounded ELF read limit ({MAX_ELF_READ_BYTES} bytes)",
+                pre_meta.len()
+            ),
+        });
+    }
+    let pre_key = elf_cache_key_from_metadata(&pre_meta);
+    let cap = usize::try_from(pre_meta.len().min(MAX_ELF_READ_BYTES)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    (&file)
+        .take(MAX_ELF_READ_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| KevError::Io {
             path: disk_path.display().to_string(),
@@ -828,27 +1598,166 @@ fn inspect_elf_file_with_logical_path(
             ),
         });
     }
-    inspect_elf_bytes(logical_path, &bytes)
+    let file_bytes = bytes.len() as u64;
+    let cacheable_key = file
+        .metadata()
+        .ok()
+        .filter(|post_meta| {
+            file_bytes == pre_meta.len() && elf_cache_key_from_metadata(post_meta) == pre_key
+        })
+        .map(|_| pre_key);
+    let (info, is_et_dyn) = inspect_elf_bytes_detailed(logical_path, &bytes)?;
+    Ok((info, file_bytes, is_et_dyn, cacheable_key))
 }
 
-/// Parse raw ELF bytes via `goblin`, extracting `NT_GNU_BUILD_ID`, `DT_NEEDED`, `DT_SONAME`,
-/// and exported/imported dynamic symbols (`dynsym`).
+/// Parse raw ELF bytes via surgical dynamic-only `goblin` parsing (`Header`, `ProgramHeader`,
+/// `PT_NOTE`, `PT_DYNAMIC`, and `SHT_DYNSYM`/`SHT_NOTE` only — skipping static `SHT_SYMTAB`,
+/// relocations, and `.debug_*`), extracting `NT_GNU_BUILD_ID`, `DT_NEEDED`, `DT_SONAME`, and
+/// exported/imported dynamic symbols (`dynsym`).
 pub fn inspect_elf_bytes(path: impl Into<String>, bytes: &[u8]) -> Result<ElfObjectInfo, KevError> {
+    let (info, _) = inspect_elf_bytes_detailed(path, bytes)?;
+    Ok(info)
+}
+
+fn inspect_elf_bytes_detailed(
+    path: impl Into<String>,
+    bytes: &[u8],
+) -> Result<(ElfObjectInfo, bool), KevError> {
     let path_str = path.into();
-    let elf = Elf::parse(bytes).map_err(|err| KevError::ElfParse {
+    let map_err = |err: goblin::error::Error| KevError::ElfParse {
         path: path_str.clone(),
         reason: err.to_string(),
-    })?;
+    };
 
-    let build_id = extract_gnu_build_id(&elf, bytes);
-    let soname = elf.soname.map(str::to_owned);
-    let dt_needed = elf.libraries.iter().map(|s| (*s).to_owned()).collect();
+    // 1. Parse ELF header and establish 32/64-bit container + endianness context.
+    let header = Elf::parse_header(bytes).map_err(map_err)?;
+    let container = header.container().map_err(map_err)?;
+    let le = header.endianness().map_err(map_err)?;
+    let is_64 = container.is_big();
+    let ctx = Ctx::new(container, le);
+
+    // 2. Parse program headers -> PT_NOTE (NT_GNU_BUILD_ID) & PT_DYNAMIC (DT_SONAME/DT_NEEDED/DT_STRTAB).
+    let phoff = usize::try_from(header.e_phoff).map_err(|_| KevError::ElfParse {
+        path: path_str.clone(),
+        reason: "ELF program header offset exceeds usize".to_owned(),
+    })?;
+    let program_headers =
+        ProgramHeader::parse(bytes, phoff, usize::from(header.e_phnum), ctx).map_err(map_err)?;
+
+    let mut build_id = extract_gnu_build_id_from_phdrs(&program_headers, bytes, ctx);
+
+    let dynamic = Dynamic::parse(bytes, &program_headers, ctx).map_err(map_err)?;
+    let mut dynstrtab = Strtab::default();
+    let mut has_dynstrtab = false;
+    let mut soname = None;
+    let mut dt_needed = Vec::new();
+
+    if let Some(ref dyn_sec) = dynamic {
+        let dyn_info = &dyn_sec.info;
+        dynstrtab = Strtab::parse(bytes, dyn_info.strtab, dyn_info.strsz, 0x0).map_err(map_err)?;
+        has_dynstrtab = dyn_info.strsz > 0;
+        if dyn_info.soname != 0 {
+            soname = dynstrtab.get_at(dyn_info.soname).map(str::to_owned);
+        }
+        if dyn_info.needed_count > 0 {
+            dt_needed = dyn_sec
+                .get_libraries(&dynstrtab)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+
+    // 3. Parse section headers ONLY to locate `SHT_DYNSYM` and optional `SHT_NOTE` fallback.
+    //    Static `SHT_SYMTAB`, `SHT_RELA`, `SHT_REL`, `.gnu.version*`, and `.debug_*` are NEVER parsed.
+    let mut dynsyms = Symtab::default();
+    let mut parsed_dynsyms_from_shdr = false;
+
+    if header.e_shnum > 0 {
+        let shoff = usize::try_from(header.e_shoff).map_err(|_| KevError::ElfParse {
+            path: path_str.clone(),
+            reason: "ELF section header offset exceeds usize".to_owned(),
+        })?;
+        let section_headers = SectionHeader::parse(bytes, shoff, usize::from(header.e_shnum), ctx)
+            .map_err(map_err)?;
+
+        if build_id.is_none() {
+            build_id = extract_gnu_build_id_from_shdrs(&section_headers, bytes, ctx);
+        }
+
+        if let Some(shdr) = section_headers.iter().rfind(|sh| sh.sh_type == SHT_DYNSYM) {
+            let count = match shdr.sh_size.checked_div(shdr.sh_entsize) {
+                None => 0usize,
+                Some(n) => usize::try_from(n).map_err(|_| KevError::ElfParse {
+                    path: path_str.clone(),
+                    reason: "SHT_DYNSYM entry count exceeds usize".to_owned(),
+                })?,
+            };
+            if count > 0 {
+                let sym_off = usize::try_from(shdr.sh_offset).map_err(|_| KevError::ElfParse {
+                    path: path_str.clone(),
+                    reason: "SHT_DYNSYM offset exceeds usize".to_owned(),
+                })?;
+                dynsyms = Symtab::parse(bytes, sym_off, count, ctx).map_err(map_err)?;
+            }
+            if !has_dynstrtab {
+                if let Some(str_shdr) = section_headers.get(shdr.sh_link as usize) {
+                    let str_off =
+                        usize::try_from(str_shdr.sh_offset).map_err(|_| KevError::ElfParse {
+                            path: path_str.clone(),
+                            reason: "SHT_DYNSYM sh_link strtab offset exceeds usize".to_owned(),
+                        })?;
+                    let str_sz =
+                        usize::try_from(str_shdr.sh_size).map_err(|_| KevError::ElfParse {
+                            path: path_str.clone(),
+                            reason: "SHT_DYNSYM sh_link strtab size exceeds usize".to_owned(),
+                        })?;
+                    dynstrtab = Strtab::parse(bytes, str_off, str_sz, 0x0).map_err(map_err)?;
+                }
+            }
+            parsed_dynsyms_from_shdr = true;
+        }
+    }
+
+    // 4. Fallback for stripped sectionless ELFs (`e_shnum == 0` / no `SHT_DYNSYM`): derive `.dynsym`
+    //    count directly from `PT_DYNAMIC` (`DT_GNU_HASH` or SysV `DT_HASH`).
+    if !parsed_dynsyms_from_shdr {
+        if let Some(ref dyn_sec) = dynamic {
+            let dyn_info = &dyn_sec.info;
+            let num_syms = if let Some(gnu_hash_off) = dyn_info.gnu_hash {
+                let off = usize::try_from(gnu_hash_off).map_err(|_| KevError::ElfParse {
+                    path: path_str.clone(),
+                    reason: "DT_GNU_HASH offset exceeds usize".to_owned(),
+                })?;
+                gnu_hash_dynsym_count(bytes, off, container, le).map_err(|reason| {
+                    KevError::ElfParse {
+                        path: path_str.clone(),
+                        reason,
+                    }
+                })?
+            } else if let Some(hash_off) = dyn_info.hash {
+                let off = usize::try_from(hash_off).map_err(|_| KevError::ElfParse {
+                    path: path_str.clone(),
+                    reason: "DT_HASH offset exceeds usize".to_owned(),
+                })?;
+                sysv_hash_dynsym_count(bytes, off, le).map_err(|reason| KevError::ElfParse {
+                    path: path_str.clone(),
+                    reason,
+                })?
+            } else {
+                0
+            };
+            if num_syms > 0 {
+                dynsyms = Symtab::parse(bytes, dyn_info.symtab, num_syms, ctx).map_err(map_err)?;
+            }
+        }
+    }
 
     let mut exported_symbols = BTreeSet::new();
     let mut imported_symbols = BTreeSet::new();
 
-    for sym in &elf.dynsyms {
-        let Some(raw_name) = elf.dynstrtab.get_at(sym.st_name) else {
+    for sym in &dynsyms {
+        let Some(raw_name) = dynstrtab.get_at(sym.st_name) else {
             continue;
         };
         if raw_name.is_empty() {
@@ -875,26 +1784,123 @@ pub fn inspect_elf_bytes(path: impl Into<String>, bytes: &[u8]) -> Result<ElfObj
         }
     }
 
+    let is_et_dyn = header.e_type == ET_DYN;
     let is_shared_library =
-        soname.is_some() || (elf.header.e_type == ET_DYN && path_looks_like_shared_lib(&path_str));
+        soname.is_some() || (is_et_dyn && path_looks_like_shared_lib(&path_str));
 
-    Ok(ElfObjectInfo {
-        path: path_str,
-        build_id,
-        file_blake3: blake3_digest_str(bytes),
-        soname,
-        dt_needed,
-        exported_symbols,
-        imported_symbols,
-        is_shared_library,
-        is_64: elf.is_64,
+    Ok((
+        ElfObjectInfo {
+            path: path_str,
+            build_id,
+            file_blake3: blake3_digest_str(bytes),
+            soname,
+            dt_needed,
+            exported_symbols,
+            imported_symbols,
+            is_shared_library,
+            is_64,
+        },
+        is_et_dyn,
+    ))
+}
+
+fn read_u32_endian(bytes: &[u8], offset: usize, le: Endian) -> Result<u32, String> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| "integer overflow reading u32 in ELF dynamic table".to_owned())?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| format!("ELF table truncated at offset {offset:#x}"))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| "failed converting 4-byte slice".to_owned())?;
+    Ok(match le {
+        Endian::Little => u32::from_le_bytes(arr),
+        Endian::Big => u32::from_be_bytes(arr),
     })
 }
 
-fn extract_gnu_build_id(elf: &Elf<'_>, bytes: &[u8]) -> Option<String> {
-    // 1. Prefer PT_NOTE program headers (works even on stripped binaries without section headers).
-    if let Some(notes) = elf.iter_note_headers(bytes) {
-        for note in notes.flatten() {
+fn gnu_hash_dynsym_count(
+    bytes: &[u8],
+    offset: usize,
+    container: Container,
+    le: Endian,
+) -> Result<usize, String> {
+    let buckets_num = read_u32_endian(bytes, offset, le)? as usize;
+    let min_chain = read_u32_endian(bytes, offset.saturating_add(4), le)? as usize;
+    let bloom_size = read_u32_endian(bytes, offset.saturating_add(8), le)? as usize;
+    if buckets_num == 0 || min_chain == 0 || bloom_size == 0 {
+        return Err(format!(
+            "invalid DT_GNU_HASH header: buckets={buckets_num} symoffset={min_chain} bloom={bloom_size}"
+        ));
+    }
+    let word_size = if container.is_big() { 8usize } else { 4usize };
+    let bloom_bytes = bloom_size
+        .checked_mul(word_size)
+        .ok_or_else(|| "DT_GNU_HASH bloom size overflow".to_owned())?;
+    let buckets_offset = offset
+        .checked_add(16)
+        .and_then(|v| v.checked_add(bloom_bytes))
+        .ok_or_else(|| "DT_GNU_HASH buckets offset overflow".to_owned())?;
+
+    let mut max_chain = 0usize;
+    for bucket in 0..buckets_num {
+        let b_off = buckets_offset
+            .checked_add(bucket.saturating_mul(4))
+            .ok_or_else(|| "DT_GNU_HASH bucket offset overflow".to_owned())?;
+        let chain = read_u32_endian(bytes, b_off, le)? as usize;
+        if chain > max_chain {
+            max_chain = chain;
+        }
+    }
+    if max_chain < min_chain {
+        return Ok(min_chain);
+    }
+
+    let mut chain_offset = buckets_offset
+        .checked_add(buckets_num.saturating_mul(4))
+        .and_then(|v| v.checked_add((max_chain - min_chain).saturating_mul(4)))
+        .ok_or_else(|| "DT_GNU_HASH chain offset overflow".to_owned())?;
+    loop {
+        let hash = read_u32_endian(bytes, chain_offset, le)?;
+        max_chain = max_chain.saturating_add(1);
+        chain_offset = chain_offset
+            .checked_add(4)
+            .ok_or_else(|| "DT_GNU_HASH chain walk overflow".to_owned())?;
+        if (hash & 1) != 0 {
+            return Ok(max_chain);
+        }
+    }
+}
+
+fn sysv_hash_dynsym_count(bytes: &[u8], offset: usize, le: Endian) -> Result<usize, String> {
+    let nchain = read_u32_endian(bytes, offset.saturating_add(4), le)? as usize;
+    Ok(nchain)
+}
+
+fn extract_gnu_build_id_from_phdrs(
+    program_headers: &[ProgramHeader],
+    bytes: &[u8],
+    ctx: Ctx,
+) -> Option<String> {
+    for phdr in program_headers {
+        if phdr.p_type != PT_NOTE {
+            continue;
+        }
+        let Ok(offset) = usize::try_from(phdr.p_offset) else {
+            continue;
+        };
+        let Ok(filesz) = usize::try_from(phdr.p_filesz) else {
+            continue;
+        };
+        let alignment = usize::try_from(phdr.p_align).unwrap_or(4);
+        let iter = NoteDataIterator {
+            data: bytes,
+            offset,
+            size: offset.saturating_add(filesz),
+            ctx: (alignment, ctx),
+        };
+        for note in iter.flatten() {
             if note.n_type == NT_GNU_BUILD_ID
                 && note.name.trim_end_matches('\0') == "GNU"
                 && !note.desc.is_empty()
@@ -903,10 +1909,32 @@ fn extract_gnu_build_id(elf: &Elf<'_>, bytes: &[u8]) -> Option<String> {
             }
         }
     }
+    None
+}
 
-    // 2. Fallback to SHT_NOTE section headers (e.g., `.note.gnu.build-id`).
-    if let Some(notes) = elf.iter_note_sections(bytes, None) {
-        for note in notes.flatten() {
+fn extract_gnu_build_id_from_shdrs(
+    section_headers: &[SectionHeader],
+    bytes: &[u8],
+    ctx: Ctx,
+) -> Option<String> {
+    for sect in section_headers {
+        if sect.sh_type != SHT_NOTE {
+            continue;
+        }
+        let Ok(offset) = usize::try_from(sect.sh_offset) else {
+            continue;
+        };
+        let Ok(size) = usize::try_from(sect.sh_size) else {
+            continue;
+        };
+        let alignment = usize::try_from(sect.sh_addralign).unwrap_or(4);
+        let iter = NoteDataIterator {
+            data: bytes,
+            offset,
+            size: offset.saturating_add(size),
+            ctx: (alignment, ctx),
+        };
+        for note in iter.flatten() {
             if note.n_type == NT_GNU_BUILD_ID
                 && note.name.trim_end_matches('\0') == "GNU"
                 && !note.desc.is_empty()
@@ -915,7 +1943,6 @@ fn extract_gnu_build_id(elf: &Elf<'_>, bytes: &[u8]) -> Option<String> {
             }
         }
     }
-
     None
 }
 
@@ -934,9 +1961,10 @@ fn is_elf_build_id_trusted(elf: &ElfObjectInfo, trusted_build_ids: &BTreeSet<Str
     }
 }
 
-fn evaluate_single_advisory(
+fn evaluate_single_advisory<'a, S: SnapshotView>(
     advisory: &KevAdvisory,
-    snapshots: &[ProcessRamSnapshot],
+    snapshots: &'a [S],
+    proc_imports_cache: &mut [Option<FxHashSet<&'a str>>],
     trusted_build_ids: &BTreeSet<String>,
 ) -> RamKevFinding {
     let patterns = if advisory.library_patterns.is_empty() {
@@ -952,9 +1980,9 @@ fn evaluate_single_advisory(
     let mut unused_vuln_syms = BTreeSet::new();
     let mut untrusted_build_id = false;
 
-    for snap in snapshots {
+    for (snap_idx, snap) in snapshots.iter().enumerate() {
         let mut proc_matched_elfs = Vec::new();
-        for elf in &snap.mapped_elfs {
+        for elf in snap.iter_mapped_elfs() {
             if elf_matches_advisory(elf, advisory, &patterns) {
                 proc_matched_elfs.push(elf);
             }
@@ -963,8 +1991,16 @@ fn evaluate_single_advisory(
             continue;
         }
 
-        matched_pids.insert(snap.pid);
-        let proc_imports = snap.all_imported_symbols();
+        matched_pids.insert(snap.pid());
+        let proc_imports = proc_imports_cache[snap_idx].get_or_insert_with(|| {
+            let mut syms = FxHashSet::default();
+            for elf in snap.iter_mapped_elfs() {
+                for sym in &elf.imported_symbols {
+                    syms.insert(sym.as_str());
+                }
+            }
+            syms
+        });
 
         for elf in proc_matched_elfs {
             matched_elf_paths.insert(elf.path.clone());

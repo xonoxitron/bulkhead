@@ -42,6 +42,15 @@ fn bulkheadd_binary_rejects_malformed_toml_and_invalid_flags() {
         !out_key.status.success(),
         "bulkheadd must fail on invalid hex key"
     );
+
+    let out_metrics = Command::new(bin)
+        .args(["--metrics-addr", "not-a-socket-addr"])
+        .output()
+        .expect("spawn bulkheadd");
+    assert!(
+        !out_metrics.status.success(),
+        "bulkheadd must fail on invalid --metrics-addr"
+    );
 }
 
 #[cfg(unix)]

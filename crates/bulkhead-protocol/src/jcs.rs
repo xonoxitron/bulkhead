@@ -1087,4 +1087,161 @@ pub(crate) mod tests {
             Err(ProtocolError::InvalidSignature)
         ));
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_unicode_key() -> impl Strategy<Value = String> {
+            let char_strat = prop_oneof![
+                prop::char::range('a', 'z'),
+                prop::char::range('0', '9'),
+                Just('_'),
+                Just('\u{00E9}'),
+                Just('\u{D7FF}'),
+                Just('\u{E000}'),
+                Just('\u{FFFD}'),
+                Just('\u{10000}'),
+                Just('\u{1F600}'),
+            ];
+            proptest::collection::vec(char_strat, 1..10)
+                .prop_map(|chars| chars.into_iter().collect())
+        }
+
+        fn arb_leaf_value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                (-1_000_000i64..=1_000_000i64).prop_map(|n| Value::Number(n.into())),
+                (-10_000i32..=10_000i32).prop_map(|n| {
+                    let f = f64::from(n) / 100.0;
+                    Value::Number(Number::from_f64(f).unwrap_or_else(|| 0.into()))
+                }),
+                arb_unicode_key().prop_map(Value::String),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_jcs_key_permutation_determinism_and_idempotence(
+                pairs in proptest::collection::vec((arb_unicode_key(), arb_leaf_value()), 1..16),
+                rot in 0usize..16,
+            ) {
+                // Deduplicate keys keeping first occurrence so all permutations define the same JSON object.
+                let mut unique: Vec<(String, Value)> = Vec::new();
+                for (k, v) in pairs {
+                    if !unique.iter().any(|(ek, _)| ek == &k) {
+                        unique.push((k, v));
+                    }
+                }
+
+                let mut map_fwd = Map::new();
+                for (k, v) in &unique {
+                    map_fwd.insert(k.clone(), v.clone());
+                }
+                let mut map_rev = Map::new();
+                for (k, v) in unique.iter().rev() {
+                    map_rev.insert(k.clone(), v.clone());
+                }
+                let mut map_rot = Map::new();
+                let shift = rot % unique.len();
+                for i in 0..unique.len() {
+                    let (k, v) = &unique[(i + shift) % unique.len()];
+                    map_rot.insert(k.clone(), v.clone());
+                }
+
+                let jcs_fwd = canonicalize_jcs_value(&Value::Object(map_fwd)).expect("fwd");
+                let jcs_rev = canonicalize_jcs_value(&Value::Object(map_rev)).expect("rev");
+                let jcs_rot = canonicalize_jcs_value(&Value::Object(map_rot)).expect("rot");
+
+                prop_assert_eq!(&jcs_fwd, &jcs_rev);
+                prop_assert_eq!(&jcs_fwd, &jcs_rot);
+
+                // Valid JSON round-trip & strict idempotence
+                let reparsed: Value = serde_json::from_str(&jcs_fwd).expect("valid json");
+                let jcs_again = canonicalize_jcs_value(&reparsed).expect("idempotent");
+                prop_assert_eq!(jcs_fwd, jcs_again);
+            }
+
+            #[test]
+            fn prop_jcs_utf16_code_unit_key_sort_order(
+                keys in proptest::collection::vec(arb_unicode_key(), 2..16),
+            ) {
+                let mut unique: Vec<(usize, String)> = Vec::new();
+                for k in keys {
+                    if !unique.iter().any(|(_, ek)| ek == &k) {
+                        let idx = unique.len();
+                        unique.push((idx, k));
+                    }
+                }
+                prop_assume!(unique.len() >= 2);
+
+                let mut map = Map::new();
+                for (idx, k) in &unique {
+                    map.insert(k.clone(), Value::Number((*idx as u64).into()));
+                }
+                let jcs = canonicalize_jcs_value(&Value::Object(map)).expect("jcs");
+
+                unique.sort_by(|(_, a), (_, b)| a.encode_utf16().cmp(b.encode_utf16()));
+
+                let mut expected = String::from("{");
+                for (pos, (idx, k)) in unique.iter().enumerate() {
+                    if pos > 0 {
+                        expected.push(',');
+                    }
+                    let key_json = canonicalize_jcs_value(&Value::String(k.clone())).expect("key");
+                    expected.push_str(&key_json);
+                    expected.push(':');
+                    let _ = write!(expected, "{idx}");
+                }
+                expected.push('}');
+                prop_assert_eq!(jcs, expected);
+            }
+
+            #[test]
+            fn prop_jcs_numbers_and_domain_ed25519_roundtrip(
+                sk_seed in any::<[u8; 32]>(),
+                other_seed in any::<[u8; 32]>(),
+                int_val in any::<i64>(),
+                u_val in any::<u64>(),
+                neg_zero in any::<bool>(),
+                msg in arb_unicode_key(),
+            ) {
+                prop_assume!(sk_seed != other_seed);
+                let sk = SigningKey::from_bytes(&sk_seed);
+                let vk = sk.verifying_key();
+                let wrong_vk = SigningKey::from_bytes(&other_seed).verifying_key();
+
+                let f_val = if neg_zero { -0.0_f64 } else { 0.0_f64 };
+                let obj = serde_json::json!({
+                    "i": int_val,
+                    "u": u_val,
+                    "z": f_val,
+                    "m": msg,
+                    "sig": ""
+                });
+                let jcs = canonicalize_jcs_value(&obj).expect("jcs");
+                prop_assert!(jcs.contains("\"z\":0"));
+                prop_assert!(!jcs.contains("-0"));
+
+                let sig = sign_domain_jcs(b"bulkhead.prop\0", &obj, &["sig"], &sk).expect("sign");
+                verify_domain_jcs(b"bulkhead.prop\0", &obj, &["sig"], &sig, &vk).expect("verify");
+                prop_assert!(matches!(
+                    verify_domain_jcs(b"bulkhead.prop\0", &obj, &["sig"], &sig, &wrong_vk),
+                    Err(ProtocolError::InvalidSignature)
+                ));
+                prop_assert!(matches!(
+                    verify_domain_jcs(b"bulkhead.other\0", &obj, &["sig"], &sig, &vk),
+                    Err(ProtocolError::InvalidSignature)
+                ));
+            }
+        }
+    }
 }

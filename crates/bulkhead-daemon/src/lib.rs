@@ -15,16 +15,18 @@
 pub mod config;
 pub mod daemon;
 pub mod error;
+pub mod metrics;
 pub mod scenarios;
 pub mod uds;
 
 pub use config::{
     load_build_trust_bundle_file, load_build_trust_bundle_str, load_signing_key_from_arg_or_file,
-    load_verifying_key_from_arg_or_file, now_unix_ms, now_unix_secs, parse_session_key_hex,
-    parse_signing_key_hex, parse_verifying_key_hex, DaemonConfig, DaemonConfigFile, DaemonMode,
-    HelmDaemonSection, HelmIpcSection, HelmShieldsSection, HelmTelemetrySection,
-    LoadedBuildTrustBundle, DEFAULT_MAX_UDS_CONNECTIONS, DEFAULT_NODE_SPIFFE_ID,
-    DEFAULT_TARGET_SPIFFE_ID, DEFAULT_UDS_IDLE_TIMEOUT_SECS, DEFAULT_UDS_TIMEOUT_MS,
+    load_verifying_key_from_arg_or_file, now_unix_ms, now_unix_secs, parse_optional_metrics_addr,
+    parse_session_key_hex, parse_signing_key_hex, parse_verifying_key_hex, DaemonConfig,
+    DaemonConfigFile, DaemonMode, HelmDaemonSection, HelmIpcSection, HelmShieldsSection,
+    HelmTelemetrySection, LoadedBuildTrustBundle, DEFAULT_MAX_UDS_CONNECTIONS,
+    DEFAULT_NODE_SPIFFE_ID, DEFAULT_TARGET_SPIFFE_ID, DEFAULT_UDS_IDLE_TIMEOUT_SECS,
+    DEFAULT_UDS_TIMEOUT_MS,
 };
 pub use daemon::{
     BulkheadDaemon, ContainmentExecution, DaemonIngestReport, DaemonStatusSnapshot,
@@ -32,6 +34,12 @@ pub use daemon::{
     MAX_RETAINED_KILL_SIGNALS,
 };
 pub use error::DaemonError;
+pub use metrics::{
+    bind_metrics_listener, run_metrics_accept_loop, spawn_metrics_server, DaemonMetricsSnapshot,
+    MetricsServerHandle, MincutHistogramSnapshot, MincutLatencyHistogram, DEFAULT_METRICS_ADDR,
+    MAX_METRICS_CONNECTIONS, MAX_METRICS_REQUEST_BYTES, METRICS_CONN_TIMEOUT_SECS,
+    MINCUT_HISTOGRAM_BOUNDS_US,
+};
 pub use scenarios::{
     build_27s_breakout_graph, build_27s_breakout_records, build_default_kev_catalog,
     build_graph_from_replay_records, build_sample_build_trust_bundle, load_replay_edges_file,
@@ -1289,5 +1297,458 @@ max_collateral_ratio = 0.03
             },
         );
         assert!(matches!(wd_err, Err(DaemonError::UnknownWatchdog(_))));
+    }
+
+    async fn send_raw_http(addr: std::net::SocketAddr, request: &[u8]) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect metrics tcp");
+        stream.write_all(request).await.expect("write http req");
+        stream.flush().await.expect("flush http req");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read http resp");
+        String::from_utf8(resp).expect("utf8 http resp")
+    }
+
+    #[tokio::test]
+    async fn metrics_http_exposes_all_12_prometheus_families_with_valid_exposition() {
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Observe,
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        // Populate graph, backpressure, alerts, SIEM compression & histogram.
+        let now_ms = now_unix_ms();
+        for i in 0..20u64 {
+            let edge = CausalEdge {
+                ts_ns: (now_ms + i).saturating_mul(1_000_000),
+                cgroup_id: 42,
+                pid_tgid: pack_pid_tgid(5000),
+                parent_pid_tgid: pack_pid_tgid(1),
+                obj_id: 101,
+                lineage_epoch: 0,
+                taint_c: 0,
+                taint_i: TAINT_I_SIGNED,
+                op_code: CausalOpCode::Tls.as_u8(),
+                flags: 0,
+                lineage_flags: 0,
+                _reserved: [0; 6],
+            };
+            daemon
+                .ingest_causal_edge(
+                    &edge,
+                    &EdgeEnrichment {
+                        proc_path: Some("/app/worker".to_owned()),
+                        sink_uri: Some("tls://db.internal:5432".to_owned()),
+                        matches_baseline: Some(true),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("ingest");
+        }
+        let _ = daemon.flush_siem_subgraph().expect("flush");
+        daemon.set_ringbuf_fill_pct(42);
+        daemon.record_mincut_latency_us(19);
+
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+        let resp = send_raw_http(
+            srv.local_addr(),
+            b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+
+        for metric in [
+            "bulkhead_edges_ingested_total ",
+            "bulkhead_graph_nodes ",
+            "bulkhead_graph_edges ",
+            "bulkhead_graph_arena_bytes ",
+            "bulkhead_ringbuf_fill_pct 42",
+            "bulkhead_backpressure_throttled_total ",
+            "bulkhead_backpressure_pinned_bypassed_total ",
+            "bulkhead_mincut_solve_microseconds_bucket{le=\"25\"} 1",
+            "bulkhead_mincut_solve_microseconds_bucket{le=\"+Inf\"} 1",
+            "bulkhead_mincut_solve_microseconds_sum 19",
+            "bulkhead_mincut_solve_microseconds_count 1",
+            "bulkhead_siem_compression_ratio ",
+            "bulkhead_alerts_total{kind=\"jit_llm_beacon\"} ",
+            "bulkhead_alerts_total{kind=\"jit_llm_exec_chain\"} ",
+            "bulkhead_alerts_total{kind=\"cheat_canary_trip\"} ",
+            "bulkhead_alerts_total{kind=\"actplane_taint_exfil\"} ",
+            "bulkhead_kill_signals_total{status=\"generated\"} ",
+            "bulkhead_kill_signals_total{status=\"delivered\"} ",
+            "bulkhead_active_shields 0",
+            "bulkhead_watchdog_disabled 0",
+            "bulkhead_process_uptime_seconds ",
+        ] {
+            assert!(
+                resp.contains(metric),
+                "missing expected Prometheus line `{metric}` in:\n{resp}"
+            );
+        }
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn metrics_histogram_buckets_remain_strictly_monotonic_after_mincut() {
+        let tmp = TempDir::new().expect("tempdir");
+        let caplock_sk = test_key(0x55);
+        let node_sk = test_key(0x44);
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            trigger_sock: tmp.path().join("trigger.sock"),
+            caplock_sock: tmp.path().join("caplock-unused.sock"),
+            node_signing_key: node_sk,
+            caplock_verifying_key: Some(caplock_sk.verifying_key()),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        // Trigger a real Airlock min-cut + add explicit observations across buckets.
+        let trig = ContainmentTriggerV1::new_signed(
+            "spiffe://acme.prod/ns/sec/sa/caplock",
+            "0194b8f27c417e20",
+            "spiffe://acme.prod/ns/agents/sa/triage",
+            pack_pid_tgid(8001),
+            ContainmentTriggerReason::CheatCanaryHit,
+            "sha256:9b12c40000000000000000000000000000000000000000000000000000000002",
+            now_unix_ms(),
+            &caplock_sk,
+        )
+        .expect("sign trig");
+        let (ack, exec) = daemon.handle_containment_trigger(trig).await;
+        assert_eq!(ack.status, "ok");
+        assert!(exec.is_some());
+
+        for sample in [10u64, 45, 120, 600, 12_000, 250_000] {
+            daemon.record_mincut_latency_us(sample);
+        }
+
+        let snap = daemon.metrics_snapshot().mincut_histogram;
+        assert_eq!(snap.count, 7);
+        assert_eq!(snap.cumulative_buckets[10], snap.count);
+        for pair in snap.cumulative_buckets.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "histogram buckets must be monotonically non-decreasing: {:?}",
+                snap.cumulative_buckets
+            );
+        }
+        assert!(snap.sum_us >= 10 + 45 + 120 + 600 + 12_000 + 250_000);
+    }
+
+    #[tokio::test]
+    async fn metrics_watchdog_disabled_gauge_flips_on_authenticated_regression_detach() {
+        let node_sk = test_key(0x44);
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            mode: DaemonMode::Enforce,
+            node_signing_key: node_sk.clone(),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let spec = BeeStaticTemplateSpec {
+            template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+            is_static_template: true,
+            rules: vec![BeeStaticPredicateRule::PayloadMaxLen {
+                symbol: "SSL_do_handshake".to_owned(),
+                max_bytes: 4096,
+            }],
+        };
+        let mut bee = BeeShieldManifest {
+            schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+            shield_id: "bee-metrics-watchdog-v1".to_owned(),
+            cve_id: "CVE-2026-41022".to_owned(),
+            kev_catalog_entry: true,
+            disclosure_date: "2026-12-18".to_owned(),
+            target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            target_symbols: vec!["SSL_do_handshake".to_owned()],
+            target_elf_build_ids: vec![],
+            enforcement_backend: BeeBackend::EbpfLsm,
+            artifact_path: "shield.template.json".to_owned(),
+            artifact_blake3: spec.blake3_digest().expect("digest"),
+            predicate_summary: "Bound TLS ClientHello".to_owned(),
+            expected_deny_status_codes: vec![400, 403],
+            shadow_gate_policy: BeeShadowPolicy {
+                min_auth_cohort_samples: 100,
+                max_benign_divergence_pct: 0.0,
+                max_cpu_overhead_pct: 5.0,
+                watchdog_detach_ms: 10,
+            },
+            issued_at: now_unix_secs().saturating_sub(60),
+            expires_at: now_unix_secs() + 14 * 86_400 - 60,
+            ttl_days: 14,
+            publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+            sig: String::new(),
+        };
+        bee.sign(&node_sk).expect("sign bee");
+        daemon.register_bee_watchdog(&bee, 3).expect("register wd");
+
+        let before = daemon.metrics_snapshot();
+        assert_eq!(before.active_shields, 3);
+        assert!(!before.watchdog_disabled);
+
+        // Trigger authentic cohort 5xx regression -> watchdog detaches atomically!
+        let now_ms = now_unix_ms();
+        let mut detached = false;
+        for i in 0..50u64 {
+            let v = daemon
+                .record_watchdog_observation(
+                    &bee.shield_id,
+                    &WatchdogObservation {
+                        cohort: TrafficCohort::AuthenticatedBenign {
+                            spiffe_id: "spiffe://acme.prod/ns/web/sa/checkout".to_owned(),
+                            session_id: Some(format!("sess-{i}")),
+                        },
+                        status_code: 500,
+                        latency_us: 2_000,
+                        blocked_by_shield: false,
+                        timestamp_ms: now_ms + i,
+                    },
+                )
+                .expect("obs");
+            if matches!(v, WatchdogVerdict::Detached(_)) {
+                detached = true;
+                break;
+            }
+        }
+        assert!(detached, "expected watchdog to detach on 5xx regression");
+
+        let after = daemon.metrics_snapshot();
+        assert_eq!(after.active_shields, 0);
+        assert!(after.watchdog_disabled);
+        let text = after.render_prometheus();
+        assert!(text.contains("bulkhead_active_shields 0\n"));
+        assert!(text.contains("bulkhead_watchdog_disabled 1\n"));
+    }
+
+    #[tokio::test]
+    async fn metrics_healthz_and_readyz_reflect_readiness_and_shutdown_503() {
+        let daemon = BulkheadDaemon::new(DaemonConfig::default()).expect("init daemon");
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+
+        // Before trigger_sock is bound: /healthz = 200 OK, /readyz = 503 Not Ready!
+        let hz = send_raw_http(
+            srv.local_addr(),
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(hz.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(hz.contains("\"status\":\"ok\""));
+        assert!(hz.contains(env!("CARGO_PKG_VERSION")));
+
+        let rz_before = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(rz_before.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(rz_before.contains("\"status\":\"not_ready\""));
+
+        // Mark trigger_sock ready -> /readyz flips to 200 OK!
+        daemon.set_trigger_sock_ready(true);
+        let rz_ready = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(rz_ready.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(rz_ready.contains("\"status\":\"ready\""));
+
+        // Mark shutting down -> /readyz immediately returns 503 for clean K8s rolling drain!
+        daemon.mark_shutting_down();
+        let rz_drain = send_raw_http(
+            srv.local_addr(),
+            b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(rz_drain.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn metrics_http_hardening_rejects_405_404_431_and_supports_head() {
+        let daemon = BulkheadDaemon::new(DaemonConfig::default()).expect("init daemon");
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+
+        // 1. POST -> 405 Method Not Allowed
+        let r405 = send_raw_http(
+            srv.local_addr(),
+            b"POST /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(r405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(r405.contains("Allow: GET, HEAD\r\n"));
+
+        // 2. Unknown path -> 404 Not Found
+        let r404 = send_raw_http(
+            srv.local_addr(),
+            b"GET /admin/secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(r404.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // 3. Oversized headers (>4,096 bytes) -> 431 Request Header Fields Too Large
+        let big_hdr = format!(
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+            "A".repeat(MAX_METRICS_REQUEST_BYTES + 256)
+        );
+        let r431 = send_raw_http(srv.local_addr(), big_hdr.as_bytes()).await;
+        assert!(r431.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+        // 4. HEAD /metrics -> 200 OK with Content-Length > 0 and empty body
+        let rhead = send_raw_http(
+            srv.local_addr(),
+            b"HEAD /metrics?format=prom HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(rhead.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_hdrs, body) = rhead.split_once("\r\n\r\n").expect("http split");
+        assert!(body.is_empty(), "HEAD response must have an empty body");
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_serve_binds_both_trigger_uds_and_metrics_http_and_shuts_down_cleanly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trigger_sock = tmp.path().join("serve_trigger.sock");
+        // Pick an ephemeral free loopback port cleanly.
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let free_addr = probe_listener.local_addr().expect("local_addr");
+        drop(probe_listener);
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            trigger_sock: trigger_sock.clone(),
+            metrics_addr: Some(free_addr),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let d_clone = daemon.clone();
+        let serve_task = tokio::spawn(async move { d_clone.serve(rx).await });
+
+        // Wait until /readyz reports 200 OK.
+        let mut ready = false;
+        for _ in 0..40 {
+            if let Ok(mut s) = tokio::net::TcpStream::connect(free_addr).await {
+                let _ = s
+                    .write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    .await;
+                let mut buf = Vec::new();
+                use tokio::io::AsyncReadExt;
+                let _ = s.read_to_end(&mut buf).await;
+                if String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200 OK") {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "expected serve() to bring /readyz online");
+        assert!(trigger_sock.exists());
+
+        let _ = tx.send(true);
+        serve_task
+            .await
+            .expect("join serve")
+            .expect("serve exit ok");
+        assert!(!daemon.is_ready());
+        assert!(!trigger_sock.exists());
+    }
+
+    #[test]
+    fn metrics_addr_toml_config_and_validation_work_cleanly() {
+        let helm_toml = r#"
+[telemetry]
+ocsf_export_endpoint = "https://siem.example/ocsf"
+siem_compression_enabled = true
+metrics_addr = "127.0.0.1:9464"
+"#;
+        let cfg = DaemonConfig::from_toml_str(helm_toml).expect("parse helm toml");
+        assert_eq!(
+            cfg.metrics_addr,
+            Some("127.0.0.1:9464".parse().expect("addr"))
+        );
+
+        let disabled_toml = "[telemetry]\nmetrics_addr = \"off\"\n";
+        let cfg_off = DaemonConfig::from_toml_str(disabled_toml).expect("parse off");
+        assert_eq!(cfg_off.metrics_addr, None);
+
+        assert!(
+            DaemonConfig::from_toml_str("[telemetry]\nmetrics_addr = \"not-an-addr\"\n").is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_healthz_detects_query_string_and_malformed_http_400() {
+        let daemon = BulkheadDaemon::new(DaemonConfig::default()).expect("init daemon");
+        let srv = daemon
+            .spawn_metrics_server("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn metrics");
+
+        let ok_q = send_raw_http(
+            srv.local_addr(),
+            b"GET /healthz?verbose=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(ok_q.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        let bad = send_raw_http(srv.local_addr(), b"GARBAGE_LINE\r\n\r\n").await;
+        assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_serve_metrics_bind_conflict_does_not_leak_stale_uds_socket() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trigger_sock = tmp.path().join("no_leak_trigger.sock");
+        // Occupy a loopback TCP port to force `bind_metrics_listener` to fail.
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy port");
+        let busy_addr = occupied.local_addr().expect("busy addr");
+
+        let daemon = BulkheadDaemon::new(DaemonConfig {
+            trigger_sock: trigger_sock.clone(),
+            metrics_addr: Some(busy_addr),
+            ..DaemonConfig::default()
+        })
+        .expect("init daemon");
+
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let res = daemon.serve(rx).await;
+        assert!(
+            res.is_err(),
+            "serve() must fail when metrics port is in use"
+        );
+        assert!(
+            !trigger_sock.exists(),
+            "failed serve() must NOT leave a stale Unix socket at trigger_sock"
+        );
+        drop(occupied);
     }
 }

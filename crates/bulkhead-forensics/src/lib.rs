@@ -2151,4 +2151,216 @@ zzzz-00401000 r-xp 00000000 08:01 1 /bin/bad_start
         assert_eq!(extreme.eu_cra_bundle.within_24h_sla, extreme_expected);
         verify_forensic_bundle_bytes(&extreme.tar_gz_bytes, &vk).expect("verify extreme skew");
     }
+
+    // =========================================================================
+    // v0.2.0: Proptest Suite (RFC 6962 BLAKE3 Merkle Determinism, Single-Bit
+    //         Tamper Detection, and Safe Path/Traversal Sanitization)
+    // =========================================================================
+
+    fn arb_safe_segment() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        const SAFE_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_-";
+        vec(0usize..SAFE_CHARS.len(), 1..10).prop_map(|idxs| {
+            idxs.into_iter()
+                .map(|i| char::from(SAFE_CHARS[i]))
+                .collect()
+        })
+    }
+
+    fn arb_manifest_entries() -> impl proptest::strategy::Strategy<Value = Vec<ManifestEntry>> {
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        vec(
+            (arb_safe_segment(), vec(any::<u8>(), 0..64), any::<u64>()),
+            1..18,
+        )
+        .prop_map(|items| {
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (seg, payload, size_salt))| {
+                    let archive_path = format!("artifacts/item_{idx:02}_{seg}.bin");
+                    ManifestEntry {
+                        archive_path,
+                        kind: ManifestEntryKind::ExtraArtifact,
+                        blake3: blake3_digest_str(&payload),
+                        sha256: bulkhead_protocol::sha256_digest_str(&payload),
+                        size_bytes: (payload.len() as u64).wrapping_add(size_salt & 0xffff),
+                        truncated: false,
+                        origin_path_or_id: None,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn proptest_merkle_root_deterministic_and_permutation_invariant(
+            entries in arb_manifest_entries(),
+            rotate_by in 0usize..32usize,
+        ) {
+            let root1 = compute_merkle_root(&entries);
+            let root2 = compute_merkle_root(&entries);
+            proptest::prop_assert_eq!(&root1, &root2);
+            proptest::prop_assert!(is_valid_blake3_digest(&root1));
+
+            let mut reversed = entries.clone();
+            reversed.reverse();
+            proptest::prop_assert_eq!(compute_merkle_root(&reversed), root1.clone());
+
+            let mut rotated = entries;
+            let shift = rotate_by % rotated.len();
+            rotated.rotate_left(shift);
+            proptest::prop_assert_eq!(compute_merkle_root(&rotated), root1);
+        }
+
+        #[test]
+        fn proptest_merkle_root_detects_single_bit_and_field_tamper(
+            entries in arb_manifest_entries(),
+            target_idx_seed in 0usize..32usize,
+            mutation_kind in 0u8..4u8,
+            bit_pos in 0u32..64u32,
+        ) {
+            let original_root = compute_merkle_root(&entries);
+            let target_idx = target_idx_seed % entries.len();
+            let mut tampered = entries.clone();
+
+            match mutation_kind {
+                0 => {
+                    // Single-bit flip in size_bytes
+                    tampered[target_idx].size_bytes ^= 1u64 << bit_pos;
+                }
+                1 => {
+                    // Single-nibble flip in BLAKE3 hex digest (after "blake3:")
+                    let mut bytes = tampered[target_idx].blake3.as_bytes().to_vec();
+                    let pos = 7 + (usize::try_from(bit_pos).unwrap_or(0) % 64);
+                    bytes[pos] = if bytes[pos] == b'0' { b'1' } else { b'0' };
+                    tampered[target_idx].blake3 =
+                        String::from_utf8(bytes).expect("valid ascii hex");
+                }
+                2 => {
+                    // Single-nibble flip in SHA-256 hex digest (after "sha256:")
+                    let mut bytes = tampered[target_idx].sha256.as_bytes().to_vec();
+                    let pos = 7 + (usize::try_from(bit_pos).unwrap_or(0) % 64);
+                    bytes[pos] = if bytes[pos] == b'a' { b'b' } else { b'a' };
+                    tampered[target_idx].sha256 =
+                        String::from_utf8(bytes).expect("valid ascii hex");
+                }
+                _ => {
+                    // Single-character mutation in archive_path
+                    tampered[target_idx].archive_path.push('x');
+                }
+            }
+
+            let tampered_root = compute_merkle_root(&tampered);
+            proptest::prop_assert_ne!(
+                tampered_root,
+                original_root,
+                "RFC 6962 BLAKE3 Merkle root MUST change on any single-bit tamper"
+            );
+        }
+
+        #[test]
+        fn proptest_validate_archive_path_accepts_safe_and_rejects_traversal(
+            segments in proptest::collection::vec(arb_safe_segment(), 1..6),
+            hostile_kind in 0u8..8u8,
+        ) {
+            let safe = segments.join("/");
+            proptest::prop_assert!(
+                validate_archive_path(&safe).is_ok(),
+                "expected safe relative path `{safe}` to validate"
+            );
+
+            let hostile = match hostile_kind {
+                0 => format!("../{safe}"),
+                1 => format!("{safe}/.."),
+                2 => format!("/{safe}"),
+                3 => format!("{safe}/"),
+                4 => format!("a//{}", segments[0]),
+                5 => format!("a\\{}", segments[0]),
+                6 => format!("{safe}\0evil"),
+                _ => format!("./{safe}"),
+            };
+            proptest::prop_assert!(
+                validate_archive_path(&hostile).is_err(),
+                "expected hostile path `{hostile:?}` to be rejected"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn proptest_persistence_overlay_and_extra_artifact_path_sanitization(
+            raw_label_bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..96),
+            rel_segments in proptest::collection::vec(arb_safe_segment(), 1..4),
+            content in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..128),
+        ) {
+            // 1. Hostile labels passed into ForensicBundleBuilder extra artifacts are ALWAYS
+            //    sanitized into strictly valid, traversal-free archive paths that verify cleanly.
+            let hostile_label = format!(
+                "../../etc/shadow\\{}",
+                String::from_utf8_lossy(&raw_label_bytes)
+            );
+            let sk = test_signing_key(0x55);
+            let vk = sk.verifying_key();
+            let (sg, finding, _) = build_sample_graph_and_finding();
+            let built = ForensicBundleBuilder::new(
+                "spiffe://acme.prod/ns/sec/sa/bh-prop",
+                1_798_234_810_000,
+                finding,
+                sg,
+            )
+            .with_generated_at_ms(1_798_234_820_000)
+            .add_extra_artifact(ExtraArtifactInput {
+                label: hostile_label,
+                protocol_kind: PersistenceArtifactKind::CowOverlayDiff,
+                path_or_id: "/overlay/upper/payload".to_owned(),
+                bytes: content.clone(),
+                captured_at_ms: 1_798_234_815_000,
+            })
+            .build_in_memory(&sk)
+            .expect("sanitized extra artifact must build cleanly");
+
+            for entry in &built.manifest.entries {
+                proptest::prop_assert!(
+                    validate_archive_path(&entry.archive_path).is_ok(),
+                    "manifest path `{}` failed validate_archive_path",
+                    entry.archive_path
+                );
+                proptest::prop_assert!(!entry.archive_path.contains(".."));
+            }
+            verify_forensic_bundle_bytes(&built.tar_gz_bytes, &vk)
+                .expect("bundle with sanitized hostile label must verify");
+
+            // 2. OverlayFS upperdir scan normalizes nested paths safely and confines escaping symlinks.
+            let dir = TempDir::new().expect("tempdir");
+            let upperdir = dir.path().join("upper");
+            let rel_path = rel_segments.join("/");
+            write_fixture_file(&upperdir, &rel_path, &content);
+            let hunter = PersistenceHunter::with_root(dir.path());
+            let report = hunter
+                .scan_cow_upperdir(&upperdir, None)
+                .expect("overlay scan");
+            proptest::prop_assert_eq!(report.artifacts.len(), 1);
+            let art = &report.artifacts[0];
+            proptest::prop_assert!(art.relative_path.starts_with('/'));
+            proptest::prop_assert!(!art.relative_path.contains(".."));
+            proptest::prop_assert!(!art.relative_path.contains("//"));
+            proptest::prop_assert_eq!(&art.blake3, &blake3_digest_str(&content));
+        }
+    }
 }

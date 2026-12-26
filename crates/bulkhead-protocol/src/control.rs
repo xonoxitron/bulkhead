@@ -1085,4 +1085,228 @@ mod tests {
             Err(ProtocolError::InvalidSignature)
         ));
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_cmd() -> impl Strategy<Value = EpochRevocationCommand> {
+            prop_oneof![
+                Just(EpochRevocationCommand::RevokePrefix),
+                Just(EpochRevocationCommand::LeaseHeartbeat),
+                Just(EpochRevocationCommand::RevokeTenant),
+            ]
+        }
+
+        fn arb_reason() -> impl Strategy<Value = EpochRevocationReason> {
+            prop_oneof![
+                Just(EpochRevocationReason::AirlockMincut),
+                Just(EpochRevocationReason::JitLlmExec),
+                Just(EpochRevocationReason::CheatCanary),
+                Just(EpochRevocationReason::TaintViolation),
+                Just(EpochRevocationReason::EbdpSubstitution),
+                Just(EpochRevocationReason::ManifestDrift),
+                Just(EpochRevocationReason::ManualOperator),
+            ]
+        }
+
+        fn arb_kill_reason() -> impl Strategy<Value = KillTriggerReason> {
+            prop_oneof![
+                Just(KillTriggerReason::AirlockMincut),
+                Just(KillTriggerReason::JitLlmExec),
+                Just(KillTriggerReason::CheatCanary),
+                Just(KillTriggerReason::ActplaneTaintExfil),
+                Just(KillTriggerReason::BackpressureFlood),
+            ]
+        }
+
+        fn arb_trigger_reason() -> impl Strategy<Value = ContainmentTriggerReason> {
+            prop_oneof![
+                Just(ContainmentTriggerReason::CheatCanaryHit),
+                Just(ContainmentTriggerReason::EbdpSubstitution),
+                Just(ContainmentTriggerReason::ManifestDrift),
+                Just(ContainmentTriggerReason::TaintViolation),
+                Just(ContainmentTriggerReason::SpendCapBreach),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_epoch_revocation_92b_roundtrip_and_single_bit_tamper(
+                cmd in arb_cmd(),
+                reason in arb_reason(),
+                tenant_id in any::<u16>(),
+                tenant_epoch in any::<u32>(),
+                epoch_prefix in any::<u64>(),
+                prefix_bit_len in 1u8..=64,
+                flags in any::<u8>(),
+                timestamp_ms in any::<u64>(),
+                sk_seed in any::<[u8; 32]>(),
+                flip_byte in 0usize..EPOCH_REVOCATION_FRAME_LEN,
+                flip_bit in 0u8..8,
+            ) {
+                let sk = SigningKey::from_bytes(&sk_seed);
+                let vk = sk.verifying_key();
+
+                let frame = EpochRevocationFrameV1::new_signed(
+                    cmd,
+                    reason,
+                    tenant_id,
+                    tenant_epoch,
+                    epoch_prefix,
+                    prefix_bit_len,
+                    flags,
+                    timestamp_ms,
+                    &sk,
+                )
+                .expect("valid frame");
+
+                let raw = frame.encode();
+                prop_assert_eq!(raw.len(), EPOCH_REVOCATION_FRAME_LEN);
+
+                let decoded =
+                    EpochRevocationFrameV1::decode_and_verify(&raw, &vk).expect("valid decode");
+                prop_assert_eq!(decoded, frame);
+                prop_assert_eq!(decoded.header_bytes(), frame.header_bytes());
+
+                // Any single bit flip across all 92 bytes MUST be rejected
+                let mut tampered = raw;
+                tampered[flip_byte] ^= 1u8 << flip_bit;
+                prop_assert!(EpochRevocationFrameV1::decode_and_verify(&tampered, &vk).is_err());
+            }
+
+            #[test]
+            fn prop_epoch_revocation_prefix_algebra(
+                epoch_prefix in any::<u64>(),
+                candidate in any::<u64>(),
+                len_a in 1u8..=64,
+                len_b in 1u8..=64,
+                invalid_len in prop_oneof![Just(0u8), 65u8..=255u8],
+            ) {
+                let mk = |len: u8| EpochRevocationFrameV1 {
+                    version: EPOCH_REVOCATION_VERSION,
+                    cmd: EpochRevocationCommand::RevokePrefix,
+                    reason_code: EpochRevocationReason::AirlockMincut,
+                    tenant_id: 1,
+                    tenant_epoch: 1,
+                    epoch_prefix,
+                    prefix_bit_len: len,
+                    flags: 0,
+                    reserved: 0,
+                    timestamp_ms: 0,
+                    signature: [0u8; 64],
+                };
+
+                let (shorter, longer) = if len_a <= len_b {
+                    (len_a, len_b)
+                } else {
+                    (len_b, len_a)
+                };
+                let f_short = mk(shorter);
+                let f_long = mk(longer);
+
+                // Reflexivity: every valid prefix matches itself
+                prop_assert!(f_short.matches_epoch_prefix(epoch_prefix));
+                prop_assert!(f_long.matches_epoch_prefix(epoch_prefix));
+
+                // Monotonicity: matching a longer (more specific) prefix implies matching any shorter prefix
+                if f_long.matches_epoch_prefix(candidate) {
+                    prop_assert!(f_short.matches_epoch_prefix(candidate));
+                }
+
+                // Boundary bit sensitivity: flipping the LSB inside the prefix breaks match
+                let boundary_bit = 64 - shorter;
+                prop_assert!(!f_short.matches_epoch_prefix(epoch_prefix ^ (1u64 << boundary_bit)));
+
+                // Suffix bit invariance: flipping any bit below the prefix preserves match
+                if shorter < 64 {
+                    let suffix_bit = boundary_bit - 1;
+                    prop_assert!(f_short.matches_epoch_prefix(epoch_prefix ^ (1u64 << suffix_bit)));
+                }
+
+                // Invalid prefix lengths always reject and never match
+                let f_bad = mk(invalid_len);
+                prop_assert!(f_bad.validate_header().is_err());
+                prop_assert!(!f_bad.matches_epoch_prefix(epoch_prefix));
+                prop_assert!(!f_bad.matches_epoch_prefix(candidate));
+            }
+
+            #[test]
+            fn prop_killsignal_and_trigger_ndjson_roundtrip(
+                epoch in any::<u64>(),
+                pid_or_sock in any::<u64>(),
+                timestamp_ms in 100_000u64..10_000_000_000_000u64,
+                skew in 0u64..=DEFAULT_CONTROL_FRESHNESS_MS,
+                kill_reason in arb_kill_reason(),
+                trig_reason in arb_trigger_reason(),
+                sk_seed in any::<[u8; 32]>(),
+            ) {
+                let sk = SigningKey::from_bytes(&sk_seed);
+                let vk = sk.verifying_key();
+                let ep_hex = format!("{epoch:016x}");
+                let ocsf_digest = crate::jcs::sha256_digest_str(&epoch.to_be_bytes());
+
+                let ks = KillSignalV1::new_signed(
+                    "spiffe://acme/ns/sec/sa/bulkhead",
+                    ep_hex.clone(),
+                    "spiffe://acme/ns/app/sa/agent",
+                    "cut-001",
+                    kill_reason,
+                    ocsf_digest.clone(),
+                    timestamp_ms,
+                    &sk,
+                )
+                .expect("sign ks");
+
+                let wire_ks = NdjsonCodec::encode_frame(&ks).expect("encode ks");
+                let mut cur_ks = Cursor::new(wire_ks);
+                let dec_ks: KillSignalV1 = NdjsonCodec::read_frame_bounded(&mut cur_ks)
+                    .expect("read ks")
+                    .expect("some ks");
+                prop_assert_eq!(&dec_ks, &ks);
+                prop_assert_eq!(dec_ks.epoch_prefix_u64().expect("u64"), epoch);
+                dec_ks
+                    .verify(&vk, Some(timestamp_ms.saturating_add(skew)), DEFAULT_CONTROL_FRESHNESS_MS)
+                    .expect("fresh ks");
+                let is_stale = matches!(
+                    dec_ks.verify(
+                        &vk,
+                        Some(timestamp_ms.saturating_add(DEFAULT_CONTROL_FRESHNESS_MS + 1)),
+                        DEFAULT_CONTROL_FRESHNESS_MS
+                    ),
+                    Err(ProtocolError::StaleTimestamp { .. })
+                );
+                prop_assert!(is_stale, "expected StaleTimestamp beyond freshness window");
+
+                let trig = ContainmentTriggerV1::new_signed(
+                    "spiffe://acme/ns/sec/sa/caplock",
+                    ep_hex,
+                    "spiffe://acme/ns/app/sa/agent",
+                    pid_or_sock,
+                    trig_reason,
+                    ocsf_digest,
+                    timestamp_ms,
+                    &sk,
+                )
+                .expect("sign trigger");
+                let wire_tr = NdjsonCodec::encode_frame(&trig).expect("encode trigger");
+                let mut cur_tr = Cursor::new(wire_tr);
+                let dec_tr: ContainmentTriggerV1 = NdjsonCodec::read_frame_bounded(&mut cur_tr)
+                    .expect("read trigger")
+                    .expect("some trigger");
+                prop_assert_eq!(&dec_tr, &trig);
+                prop_assert_eq!(dec_tr.epoch_prefix_u64().expect("u64"), epoch);
+                dec_tr
+                    .verify(&vk, Some(timestamp_ms.saturating_sub(skew)), DEFAULT_CONTROL_FRESHNESS_MS)
+                    .expect("fresh trigger");
+            }
+        }
+    }
 }

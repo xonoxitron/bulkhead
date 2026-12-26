@@ -2,16 +2,18 @@
 
 #![forbid(unsafe_code)]
 
+mod bench;
 mod commands;
 mod demo;
 mod theme;
 
 use std::path::PathBuf;
 
-use bulkhead_daemon::DEFAULT_NODE_SPIFFE_ID;
+use bulkhead_daemon::{DEFAULT_METRICS_ADDR, DEFAULT_NODE_SPIFFE_ID};
 use bulkhead_protocol::{ENV_BULKHEAD_TRIGGER_SOCK, ENV_CAPLOCK_CONTROL_SOCK};
 use clap::{Parser, Subcommand};
 
+use crate::bench::{cmd_bench, BenchOptions};
 use crate::commands::{
     cmd_doctor, cmd_forensics_snap, cmd_forensics_verify, cmd_mincut_sim, cmd_ram_kev, cmd_serve,
     cmd_shield_shadow_test, cmd_shield_verify, cmd_watch, ForensicsSnapOptions,
@@ -187,6 +189,14 @@ enum Commands {
         /// Optional path to write collected `ObservedEdgeV1` NDJSON upon graceful shutdown.
         #[arg(long)]
         observed_edges_out: Option<PathBuf>,
+        /// Optional Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` HTTP bind address.
+        #[arg(
+            long,
+            env = "BULKHEAD_METRICS_ADDR",
+            num_args = 0..=1,
+            default_missing_value = DEFAULT_METRICS_ADDR
+        )]
+        metrics_addr: Option<String>,
     },
 
     /// Run a self-contained, live 27-Second Cyberpandemic Breakout Replay across all 7 containment layers.
@@ -196,7 +206,23 @@ enum Commands {
         out_bundle: Option<PathBuf>,
     },
 
-    /// Run host Linux kernel, BTF CO-RE, BPF LSM, and cgroup v2 readiness diagnostics.
+    /// Run built-in hot-path throughput, latency, and RAM-KEV cache speedup benchmarks.
+    Bench {
+        /// Benchmark suite (`all`, `graph`, `mincut`, `compressor`, `canary`, or `ram-kev`).
+        #[arg(long, default_value = "all")]
+        suite: String,
+        /// Number of measured iterations per suite (auto-scaled for fast workloads).
+        #[arg(long, default_value_t = 50)]
+        iterations: usize,
+        /// Number of warmup iterations discarded before timing.
+        #[arg(long, default_value_t = 5)]
+        warmup: usize,
+        /// Scan all readable host PIDs in the `ram-kev` benchmark instead of `/proc/self`.
+        #[arg(long)]
+        ram_kev_all: bool,
+    },
+
+    /// Run host Linux kernel, BTF CO-RE, BPF LSM, bpffs, capabilities, and cgroup v2 diagnostics.
     Doctor,
 }
 
@@ -344,6 +370,7 @@ async fn main() -> anyhow::Result<()> {
             max_collateral,
             proc_root,
             observed_edges_out,
+            metrics_addr,
         } => {
             cmd_serve(ServeOptions {
                 trigger_sock,
@@ -358,11 +385,24 @@ async fn main() -> anyhow::Result<()> {
                 max_collateral,
                 proc_root,
                 observed_edges_out,
+                metrics_addr,
                 json,
             })
             .await
         }
         Commands::Demo { out_bundle } => demo::run_demo(out_bundle, json),
+        Commands::Bench {
+            suite,
+            iterations,
+            warmup,
+            ram_kev_all,
+        } => cmd_bench(BenchOptions {
+            suite,
+            iterations,
+            warmup,
+            ram_kev_all,
+            json,
+        }),
         Commands::Doctor => cmd_doctor(json),
     }
 }
@@ -426,6 +466,19 @@ mod tests {
         let _ = Cli::try_parse_from(["bulkhead", "shield", "shadow-test", "--json"])
             .expect("shield shadow-test");
         let _ = Cli::try_parse_from(["bulkhead", "demo", "--json"]).expect("demo");
+        let _ = Cli::try_parse_from([
+            "bulkhead",
+            "bench",
+            "--suite",
+            "all",
+            "--iterations",
+            "5",
+            "--warmup",
+            "1",
+            "--json",
+        ])
+        .expect("bench");
+        let _ = Cli::try_parse_from(["bulkhead", "doctor", "--json"]).expect("doctor");
     }
 
     #[test]
@@ -672,5 +725,237 @@ mod tests {
             json: true,
         })
         .is_err());
+    }
+
+    #[test]
+    fn cli_bench_all_suite_json_and_error_validation_succeed() {
+        cmd_bench(BenchOptions {
+            suite: "all".to_owned(),
+            iterations: 3,
+            warmup: 1,
+            ram_kev_all: false,
+            json: true,
+        })
+        .expect("bench all json");
+
+        assert!(cmd_bench(BenchOptions {
+            suite: "unknown-suite".to_owned(),
+            iterations: 2,
+            warmup: 0,
+            ram_kev_all: false,
+            json: true,
+        })
+        .is_err());
+
+        assert!(cmd_bench(BenchOptions {
+            suite: "all".to_owned(),
+            iterations: 0,
+            warmup: 0,
+            ram_kev_all: false,
+            json: true,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn cli_doctor_live_probe_and_json_mode_succeed() {
+        let diag = crate::commands::DoctorDiagnostics::probe_live();
+        assert_eq!(diag.version, env!("CARGO_PKG_VERSION"));
+        assert!(diag.proc_self_readable);
+        assert_eq!(diag.cap_eff_hex.len(), 16);
+        assert!(matches!(
+            diag.readiness_tier.as_str(),
+            "FULL_EBPF_LSM_ENFORCE" | "OBSERVE_AND_USERSPACE_READY" | "DEGRADED_LEGACY_FALLBACK"
+        ));
+        let json_val = serde_json::to_value(&diag).expect("serialize doctor");
+        // Verify all 9 v0.1.0 keys + expanded v0.2.0 keys exist.
+        for key in [
+            "version",
+            "protocol_version",
+            "arena_max_mb",
+            "ringbuf_backpressure_pct",
+            "kernel_release",
+            "btf_vmlinux_present",
+            "bpf_lsm_enabled",
+            "cgroup_v2_mounted",
+            "proc_self_readable",
+            "kernel_version_ok",
+            "kernel_ringbuf_ok",
+            "kernel_task_storage_ok",
+            "bpffs_mounted",
+            "bpffs_writable",
+            "cap_eff_hex",
+            "has_cap_bpf",
+            "has_cap_perfmon",
+            "has_cap_sys_ptrace",
+            "readiness_tier",
+            "recommendations",
+        ] {
+            assert!(json_val.get(key).is_some(), "missing doctor key `{key}`");
+        }
+        cmd_doctor(true).expect("cmd_doctor json");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setup_fake_proc_sys(
+        tmp: &TempDir,
+        osrelease: &str,
+        has_btf: bool,
+        lsm: &str,
+        mounts: &str,
+        has_cgroup2: bool,
+        cap_eff_hex: &str,
+        unpriv_bpf: Option<&str>,
+    ) -> (PathBuf, PathBuf) {
+        let proc_root = tmp.path().join("proc");
+        let sys_root = tmp.path().join("sys");
+        fs::create_dir_all(proc_root.join("sys/kernel")).expect("mkdir proc/sys/kernel");
+        fs::create_dir_all(proc_root.join("self")).expect("mkdir proc/self");
+        fs::create_dir_all(sys_root.join("kernel/security")).expect("mkdir sys/kernel/security");
+
+        fs::write(proc_root.join("sys/kernel/osrelease"), osrelease).expect("write osrelease");
+        if let Some(u) = unpriv_bpf {
+            fs::write(proc_root.join("sys/kernel/unprivileged_bpf_disabled"), u)
+                .expect("write unpriv");
+        }
+        fs::write(proc_root.join("self/mounts"), mounts).expect("write mounts");
+        fs::write(
+            proc_root.join("self/status"),
+            format!("Name:\tbulkhead\nCapEff:\t{cap_eff_hex}\n"),
+        )
+        .expect("write status");
+        fs::write(
+            proc_root.join("self/maps"),
+            "00400000-00401000 r-xp 00000000 00:00 0\n",
+        )
+        .expect("write maps");
+
+        if has_btf {
+            fs::create_dir_all(sys_root.join("kernel/btf")).expect("mkdir btf");
+            fs::write(sys_root.join("kernel/btf/vmlinux"), b"BTF").expect("write btf");
+        }
+        fs::write(sys_root.join("kernel/security/lsm"), lsm).expect("write lsm");
+        if has_cgroup2 {
+            fs::create_dir_all(sys_root.join("fs/cgroup")).expect("mkdir cgroup");
+            fs::write(
+                sys_root.join("fs/cgroup/cgroup.controllers"),
+                "cpu memory\n",
+            )
+            .expect("write controllers");
+        }
+
+        (proc_root, sys_root)
+    }
+
+    #[test]
+    fn doctor_hermetic_linux_5_4_legacy_reports_degraded_tier() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (p, s) = setup_fake_proc_sys(
+            &tmp,
+            "5.4.0-177-generic\n",
+            false,
+            "lockdown,yama,apparmor\n",
+            "proc /proc proc rw 0 0\n",
+            false,
+            "0000000000000000",
+            Some("1\n"),
+        );
+        let d = crate::commands::DoctorDiagnostics::probe_from_roots(&p, &s);
+        assert_eq!(d.kernel_major, Some(5));
+        assert_eq!(d.kernel_minor, Some(4));
+        assert_eq!(d.kernel_patch, Some(0));
+        assert!(!d.kernel_version_ok);
+        assert!(!d.kernel_ringbuf_ok);
+        assert!(!d.kernel_task_storage_ok);
+        assert!(!d.btf_vmlinux_present);
+        assert!(!d.bpf_lsm_enabled);
+        assert!(!d.bpffs_mounted);
+        assert_eq!(d.readiness_tier, "DEGRADED_LEGACY_FALLBACK");
+        assert!(d.recommendations.len() >= 4);
+    }
+
+    #[test]
+    fn doctor_hermetic_linux_6_8_full_ebpf_lsm_and_least_privilege_caps() {
+        let tmp = TempDir::new().expect("tempdir");
+        // CAP_BPF (bit 39) | CAP_PERFMON (bit 38) | CAP_SYS_PTRACE (bit 19) = 0x000000c000080000
+        let (p, s) = setup_fake_proc_sys(
+            &tmp,
+            "6.8.0-155-generic\n",
+            true,
+            "lockdown,capability,landlock,yama,apparmor,bpf\n",
+            "bpf /sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime,mode=700 0 0\n",
+            true,
+            "000000c000080000",
+            Some("2\n"),
+        );
+        let d = crate::commands::DoctorDiagnostics::probe_from_roots(&p, &s);
+        assert!(d.kernel_version_ok);
+        assert!(d.kernel_ringbuf_ok);
+        assert!(d.kernel_task_storage_ok);
+        assert!(d.btf_vmlinux_present);
+        assert!(d.bpf_lsm_enabled);
+        assert!(d.bpffs_mounted);
+        assert!(d.bpffs_writable);
+        assert!(d.cgroup_v2_mounted);
+        assert!(d.has_cap_bpf);
+        assert!(d.has_cap_perfmon);
+        assert!(d.has_cap_sys_ptrace);
+        assert!(!d.has_cap_sys_admin);
+        assert_eq!(d.unprivileged_bpf_disabled, Some(2));
+        assert_eq!(d.readiness_tier, "FULL_EBPF_LSM_ENFORCE");
+        assert!(d.recommendations.is_empty());
+    }
+
+    #[test]
+    fn doctor_hermetic_unprivileged_host_without_bpf_lsm_is_observe_ready() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (p, s) = setup_fake_proc_sys(
+            &tmp,
+            "6.8.0-155-generic\n",
+            true,
+            "lockdown,capability,landlock,yama,apparmor\n",
+            "bpf /sys/fs/bpf bpf rw,relatime 0 0\n",
+            true,
+            "0000000000000000",
+            Some("2\n"),
+        );
+        let d = crate::commands::DoctorDiagnostics::probe_from_roots(&p, &s);
+        assert!(d.kernel_task_storage_ok);
+        assert!(d.btf_vmlinux_present);
+        assert!(!d.bpf_lsm_enabled);
+        assert!(d.bpffs_mounted);
+        assert!(d.bpffs_writable);
+        assert!(!d.has_cap_bpf);
+        assert!(!d.has_cap_perfmon);
+        assert_eq!(d.readiness_tier, "OBSERVE_AND_USERSPACE_READY");
+        assert_eq!(d.recommendations.len(), 2);
+        assert!(d.recommendations[0].contains("lsm="));
+        assert!(d.recommendations[1].contains("CAP_BPF"));
+    }
+
+    #[test]
+    fn doctor_hermetic_cap_sys_admin_implies_bpf_and_perfmon_and_ro_bpffs_flagged() {
+        let tmp = TempDir::new().expect("tempdir");
+        // CAP_SYS_ADMIN (bit 21 = 0x200000) without explicit CAP_BPF/CAP_PERFMON + ro bpffs
+        let (p, s) = setup_fake_proc_sys(
+            &tmp,
+            "5.15.104-lts\n",
+            true,
+            "capability,bpf\n",
+            "bpf /sys/fs/bpf bpf ro,nosuid 0 0\n",
+            true,
+            "0000000000200000",
+            Some("0\n"),
+        );
+        let d = crate::commands::DoctorDiagnostics::probe_from_roots(&p, &s);
+        assert!(d.kernel_task_storage_ok);
+        assert!(d.has_cap_sys_admin);
+        assert!(d.has_cap_bpf);
+        assert!(d.has_cap_perfmon);
+        assert!(!d.has_cap_sys_ptrace);
+        assert!(d.bpffs_mounted);
+        assert!(!d.bpffs_writable);
+        assert_eq!(d.readiness_tier, "OBSERVE_AND_USERSPACE_READY");
+        assert!(d.recommendations.iter().any(|r| r.contains("read-write")));
     }
 }

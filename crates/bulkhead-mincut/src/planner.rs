@@ -17,7 +17,7 @@
 //!    lineage sub-edges + emitting a signed [`KillSignalV1`] for `<50 ms` `CAPLOCK` Epoch-Tree
 //!    revocation rather than killing the shared daemon).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 use bulkhead_graph::{CausalGraph, EdgeId, GraphEdge, NodeId, NodeKind};
@@ -27,10 +27,11 @@ use bulkhead_protocol::{
     DEFAULT_CONTROL_FRESHNESS_MS, TAINT_I_UNTRUSTED, TAINT_I_VIOLATION,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::dinic::DinicNetwork;
+use crate::dinic::{DinicNetwork, DinicWorkspace};
 use crate::error::MincutError;
 use crate::{DEFAULT_MAX_COLLATERAL_RATIO, DEFAULT_MINCUT_SLA_MS, DEFAULT_SOFT_FENCE_SLA_MS};
 
@@ -344,7 +345,20 @@ impl AirlockPlanner {
         request: &ContainmentRequest,
         signing_key: Option<&SigningKey>,
     ) -> Result<ContainmentPlan, MincutError> {
-        self.plan_containment_verified(graph, request, signing_key, None)
+        let mut ws = DinicWorkspace::new();
+        self.plan_containment_verified_with_workspace(graph, request, signing_key, None, &mut ws)
+    }
+
+    /// Execute full **Two-Stage Fence-Then-Prune** containment planning reusing a caller-supplied
+    /// [`DinicWorkspace`] across Dinic and Split-Isolation iterations to minimize heap allocations.
+    pub fn plan_containment_with_workspace(
+        &self,
+        graph: &CausalGraph,
+        request: &ContainmentRequest,
+        signing_key: Option<&SigningKey>,
+        ws: &mut DinicWorkspace,
+    ) -> Result<ContainmentPlan, MincutError> {
+        self.plan_containment_verified_with_workspace(graph, request, signing_key, None, ws)
     }
 
     /// Execute full Two-Stage Fence-Then-Prune containment planning while cryptographically
@@ -356,6 +370,26 @@ impl AirlockPlanner {
         signing_key: Option<&SigningKey>,
         trigger_verifying_key: Option<&VerifyingKey>,
     ) -> Result<ContainmentPlan, MincutError> {
+        let mut ws = DinicWorkspace::new();
+        self.plan_containment_verified_with_workspace(
+            graph,
+            request,
+            signing_key,
+            trigger_verifying_key,
+            &mut ws,
+        )
+    }
+
+    /// Execute full Two-Stage Fence-Then-Prune containment planning with trigger verification and
+    /// reusable [`DinicWorkspace`] scratch buffers.
+    pub fn plan_containment_verified_with_workspace(
+        &self,
+        graph: &CausalGraph,
+        request: &ContainmentRequest,
+        signing_key: Option<&SigningKey>,
+        trigger_verifying_key: Option<&VerifyingKey>,
+        ws: &mut DinicWorkspace,
+    ) -> Result<ContainmentPlan, MincutError> {
         let total_start = Instant::now();
         let resolved = self.resolve_inputs(graph, request, trigger_verifying_key)?;
 
@@ -366,7 +400,7 @@ impl AirlockPlanner {
         let stage2_start = Instant::now();
         let causal_cut_id = Uuid::now_v7().to_string();
 
-        let total_healthy_edges = graph.edges().filter(|e| is_edge_healthy(e)).count();
+        let total_healthy_edges = graph.stats().healthy_edge_count;
         let mut max_healthy_cuts = if total_healthy_edges == 0 {
             0
         } else {
@@ -455,16 +489,18 @@ impl AirlockPlanner {
         let mut hard_cut_edge_ids: BTreeSet<EdgeId> = BTreeSet::new();
 
         if !effective_sources.is_empty() && !effective_sinks.is_empty() {
-            // Deterministic sorted vertex list and index lookup.
+            // Deterministic sorted vertex list and FxHashMap index lookup.
             let mut all_node_ids: Vec<NodeId> = graph.nodes().map(|n| n.id).collect();
             all_node_ids.sort_unstable();
-            let node_to_idx: HashMap<NodeId, usize> = all_node_ids
-                .iter()
-                .enumerate()
-                .map(|(idx, &nid)| (nid, idx))
-                .collect();
-            let mut overlap_out_idx: HashMap<NodeId, usize> =
-                HashMap::with_capacity(directly_isolated_overlap_sources.len());
+            let mut node_to_idx: FxHashMap<NodeId, usize> =
+                FxHashMap::with_capacity_and_hasher(all_node_ids.len(), Default::default());
+            for (idx, &nid) in all_node_ids.iter().enumerate() {
+                node_to_idx.insert(nid, idx);
+            }
+            let mut overlap_out_idx: FxHashMap<NodeId, usize> = FxHashMap::with_capacity_and_hasher(
+                directly_isolated_overlap_sources.len(),
+                Default::default(),
+            );
             let mut next_idx = all_node_ids.len();
             for &nid in &directly_isolated_overlap_sources {
                 overlap_out_idx.insert(nid, next_idx);
@@ -473,44 +509,53 @@ impl AirlockPlanner {
             let super_src = next_idx;
             let super_sink = super_src.saturating_add(1);
 
+            // Build the flat-CSR Dinic network ONCE before the Split-Isolation loop and mask out
+            // epoch-isolated edges in O(1) via `disabled_mask` + reusable `ws`.
+            let estimated_edges = effective_sources
+                .len()
+                .saturating_add(effective_sinks.len())
+                .saturating_add(all_edges.len());
+            let mut net: DinicNetwork<Option<EdgeId>> =
+                DinicNetwork::with_edge_capacity(super_sink + 1, estimated_edges);
+
+            for &src in &effective_sources {
+                if let Some(&out_idx) = overlap_out_idx.get(&src) {
+                    net.add_immutable_edge(super_src, out_idx, None)?;
+                } else if let Some(&idx) = node_to_idx.get(&src) {
+                    net.add_immutable_edge(super_src, idx, None)?;
+                }
+            }
+            for &sink in &effective_sinks {
+                if let Some(&idx) = node_to_idx.get(&sink) {
+                    net.add_immutable_edge(idx, super_sink, None)?;
+                }
+            }
+
+            let mut edge_id_to_net_idx: FxHashMap<EdgeId, usize> =
+                FxHashMap::with_capacity_and_hasher(all_edges.len(), Default::default());
+            for &edge in &all_edges {
+                let u_opt = overlap_out_idx
+                    .get(&edge.src)
+                    .copied()
+                    .or_else(|| node_to_idx.get(&edge.src).copied());
+                if let (Some(u), Some(&v)) = (u_opt, node_to_idx.get(&edge.dst)) {
+                    let cap = if edge.is_immutable_pool || edge.weight == f64::INFINITY {
+                        f64::INFINITY
+                    } else if edge.weight == 0.0 {
+                        zero_weight_proxy_cap
+                    } else {
+                        edge.weight
+                    };
+                    let net_idx = net.add_edge(u, v, cap, Some(edge.id))?;
+                    edge_id_to_net_idx.insert(edge.id, net_idx);
+                }
+            }
+
+            let mut disabled_mask = vec![false; net.edge_count()];
             let max_iters = all_edges.len().saturating_add(4);
             for _iter in 0..max_iters {
-                let mut net: DinicNetwork<Option<EdgeId>> = DinicNetwork::new(super_sink + 1);
-
-                for &src in &effective_sources {
-                    if let Some(&out_idx) = overlap_out_idx.get(&src) {
-                        net.add_immutable_edge(super_src, out_idx, None)?;
-                    } else if let Some(&idx) = node_to_idx.get(&src) {
-                        net.add_immutable_edge(super_src, idx, None)?;
-                    }
-                }
-                for &sink in &effective_sinks {
-                    if let Some(&idx) = node_to_idx.get(&sink) {
-                        net.add_immutable_edge(idx, super_sink, None)?;
-                    }
-                }
-
-                for &edge in &all_edges {
-                    if epoch_isolated_edges.contains(&edge.id) {
-                        continue;
-                    }
-                    let u_opt = overlap_out_idx
-                        .get(&edge.src)
-                        .copied()
-                        .or_else(|| node_to_idx.get(&edge.src).copied());
-                    if let (Some(u), Some(&v)) = (u_opt, node_to_idx.get(&edge.dst)) {
-                        let cap = if edge.is_immutable_pool || edge.weight == f64::INFINITY {
-                            f64::INFINITY
-                        } else if edge.weight == 0.0 {
-                            zero_weight_proxy_cap
-                        } else {
-                            edge.weight
-                        };
-                        net.add_edge(u, v, cap, Some(edge.id))?;
-                    }
-                }
-
-                let dinic_res = net.solve(super_src, super_sink)?;
+                let dinic_res =
+                    net.solve_with_disabled_mask(super_src, super_sink, &disabled_mask, ws)?;
 
                 if !dinic_res.has_finite_cut {
                     naive_cut_exceeded_cap = true;
@@ -518,6 +563,9 @@ impl AirlockPlanner {
                     for witness in &dinic_res.infinite_witness_edges {
                         if let Some(edge_id) = witness.tag {
                             if epoch_isolated_edges.insert(edge_id) {
+                                if let Some(&net_idx) = edge_id_to_net_idx.get(&edge_id) {
+                                    disabled_mask[net_idx] = true;
+                                }
                                 protected_any = true;
                                 if let Some(ge) = graph.edge(edge_id) {
                                     let daemon_id = select_split_daemon_node(graph, ge);
@@ -565,6 +613,9 @@ impl AirlockPlanner {
                     let mut moved = false;
                     for ge in shared_daemon_healthy {
                         if epoch_isolated_edges.insert(ge.id) {
+                            if let Some(&net_idx) = edge_id_to_net_idx.get(&ge.id) {
+                                disabled_mask[net_idx] = true;
+                            }
                             moved = true;
                             let b = split_builders.entry(ge.src).or_insert_with(|| {
                                 SplitBuilder::new(
@@ -607,6 +658,9 @@ impl AirlockPlanner {
                     let mut moved = false;
                     for ge in collateral_in_cut.into_iter().take(excess) {
                         if epoch_isolated_edges.insert(ge.id) {
+                            if let Some(&net_idx) = edge_id_to_net_idx.get(&ge.id) {
+                                disabled_mask[net_idx] = true;
+                            }
                             moved = true;
                             let daemon_id = select_split_daemon_node(graph, ge);
                             let b = split_builders.entry(daemon_id).or_insert_with(|| {
@@ -640,7 +694,7 @@ impl AirlockPlanner {
                         SplitBuilder::new(ge.dst, SplitIsolationReason::SharedDaemonContagion)
                     });
                     b.severed_client_edges.insert(edge_id);
-                    for out_edge in graph.outgoing_edges(ge.dst) {
+                    for out_edge in graph.outgoing_edges_iter(ge.dst) {
                         if out_edge.is_immutable_pool
                             || is_collateral_healthy_edge(out_edge, &resolved.epochs)
                         {
@@ -655,10 +709,11 @@ impl AirlockPlanner {
         // non-immutable client sub-edges while preserving all healthy & immutable pool edges.
         let split_daemon_ids: Vec<NodeId> = split_builders.keys().copied().collect();
         for daemon_id in split_daemon_ids {
-            let incoming = graph.incoming_edges(daemon_id);
-            let outgoing = graph.outgoing_edges(daemon_id);
             if let Some(b) = split_builders.get_mut(&daemon_id) {
-                for ge in incoming.into_iter().chain(outgoing) {
+                for ge in graph
+                    .incoming_edges_iter(daemon_id)
+                    .chain(graph.outgoing_edges_iter(daemon_id))
+                {
                     if ge.is_immutable_pool || ge.weight.is_infinite() {
                         b.preserved_pool_edges.insert(ge.id);
                     } else if !is_collateral_healthy_edge(ge, &resolved.epochs) {
@@ -744,8 +799,10 @@ impl AirlockPlanner {
         let split_isolation_triggered = !split_isolated_shared_daemons.is_empty();
 
         // Independent BFS proof that ZERO attacker exfiltration paths survive containment.
-        let mut blocked_for_attacker: HashSet<EdgeId> =
-            HashSet::with_capacity(hard_cut_edge_ids.len() + epoch_isolated_edges.len());
+        let mut blocked_for_attacker: FxHashSet<EdgeId> = FxHashSet::with_capacity_and_hasher(
+            hard_cut_edge_ids.len() + epoch_isolated_edges.len(),
+            Default::default(),
+        );
         blocked_for_attacker.extend(hard_cut_edge_ids.iter().copied());
         blocked_for_attacker.extend(epoch_isolated_edges.iter().copied());
 
@@ -951,7 +1008,7 @@ impl AirlockPlanner {
         let mut spared_shared_pids = BTreeSet::new();
 
         // Walk compromised sources + non-shared Fork/Exec descendants; strictly spare shared daemons.
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default();
         let mut queue = VecDeque::new();
         for &src in &resolved.sources {
             if visited.insert(src) {
@@ -975,7 +1032,7 @@ impl AirlockPlanner {
             }
 
             // Soft-fence spawned non-shared Fork/Exec child processes of compromised sources.
-            for edge in graph.outgoing_edges(curr) {
+            for edge in graph.outgoing_edges_iter(curr) {
                 if matches!(
                     CausalOpCode::try_from(edge.op_code),
                     Ok(CausalOpCode::Fork | CausalOpCode::Exec)
@@ -1121,9 +1178,8 @@ pub(crate) fn collect_compromised_epochs(
 ) {
     for &src in sources {
         for edge in graph
-            .incoming_edges(src)
-            .into_iter()
-            .chain(graph.outgoing_edges(src))
+            .incoming_edges_iter(src)
+            .chain(graph.outgoing_edges_iter(src))
         {
             if edge.lineage_epoch != 0
                 && (!is_edge_healthy(edge) || edge.matches_baseline == Some(false))
@@ -1145,9 +1201,8 @@ pub(crate) fn collect_compromised_epochs(
             if let Some(node) = graph.node(src) {
                 if node.is_shared_daemon && node.lineage_epoch != 0 {
                     let used_by_healthy = graph
-                        .incoming_edges(src)
-                        .into_iter()
-                        .chain(graph.outgoing_edges(src))
+                        .incoming_edges_iter(src)
+                        .chain(graph.outgoing_edges_iter(src))
                         .any(|e| e.lineage_epoch == node.lineage_epoch && is_edge_healthy(e));
                     if !used_by_healthy {
                         epochs.insert(node.lineage_epoch);
@@ -1164,15 +1219,15 @@ fn count_reachable_sinks_via_edges(
     graph: &CausalGraph,
     sources: &[NodeId],
     sinks: &BTreeSet<NodeId>,
-    blocked_edges: &HashSet<EdgeId>,
+    blocked_edges: &FxHashSet<EdgeId>,
 ) -> usize {
     if sources.is_empty() || sinks.is_empty() {
         return 0;
     }
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
     for &s in sources {
-        for edge in graph.outgoing_edges(s) {
+        for edge in graph.outgoing_edges_iter(s) {
             if blocked_edges.contains(&edge.id) {
                 continue;
             }
@@ -1187,7 +1242,7 @@ fn count_reachable_sinks_via_edges(
         if sinks.contains(&u) {
             reached_sinks = reached_sinks.saturating_add(1);
         }
-        for edge in graph.outgoing_edges(u) {
+        for edge in graph.outgoing_edges_iter(u) {
             if blocked_edges.contains(&edge.id) {
                 continue;
             }
@@ -1205,12 +1260,12 @@ pub(crate) fn count_reachable_sinks(
     graph: &CausalGraph,
     sources: &[NodeId],
     sinks: &BTreeSet<NodeId>,
-    blocked_edges: &HashSet<EdgeId>,
+    blocked_edges: &FxHashSet<EdgeId>,
 ) -> usize {
     if sources.is_empty() || sinks.is_empty() {
         return 0;
     }
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
     for &s in sources {
         if visited.insert(s) {
@@ -1223,7 +1278,7 @@ pub(crate) fn count_reachable_sinks(
         if sinks.contains(&u) {
             reached_sinks = reached_sinks.saturating_add(1);
         }
-        for edge in graph.outgoing_edges(u) {
+        for edge in graph.outgoing_edges_iter(u) {
             if blocked_edges.contains(&edge.id) {
                 continue;
             }

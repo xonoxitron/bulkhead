@@ -60,15 +60,19 @@ bulkhead ram-kev --all
 # Simulate collateral-capped Airlock Dinic min-cut vs Naive Process-Kill vs Host Quarantine
 bulkhead mincut-sim --builtin-27s-breakout --max-collateral 0.05
 
-# Run host readiness & capability diagnostics (Linux BTF, BPF LSM, cgroup v2)
-bulkhead doctor
+# Run built-in hot-path performance & RAM-KEV cache benchmarks
+bulkhead bench --json
+bulkhead bench --suite ram-kev --ram-kev-all --json
+
+# Run host readiness & capability diagnostics (Linux >=5.7/5.8/5.11, BTF, BPF LSM, bpffs, CapEff, cgroup v2)
+bulkhead doctor --json
 ```
 
 ---
 
-## 4. Kubernetes Helm Deployment
+## 4. Kubernetes Helm Deployment (with Probes & Prometheus `ServiceMonitor`)
 
-Install the least-privilege DaemonSet across EKS, AKS, GKE, or bare-metal Linux 5.7+ clusters:
+Install the least-privilege DaemonSet across EKS, AKS, GKE, or bare-metal Linux 5.7+ clusters (with built-in `/healthz` liveness, `/readyz` readiness, loopback `/metrics` on port `9464`, and optional Prometheus Operator `ServiceMonitor`):
 
 ```bash
 helm install bulkhead ./deploy/helm/bulkhead \
@@ -76,7 +80,9 @@ helm install bulkhead ./deploy/helm/bulkhead \
   --create-namespace \
   --set daemon.mode=observe \
   --set daemon.shadowSim=true \
-  --set daemon.ramKev=true
+  --set daemon.ramKev=true \
+  --set metrics.bindAddress=0.0.0.0 \
+  --set metrics.serviceMonitor.enabled=true
 ```
 
 ### Validating the Helm Chart Locally

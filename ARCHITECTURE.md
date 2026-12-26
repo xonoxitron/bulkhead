@@ -112,8 +112,8 @@ Defines zero-copy and canonical JSON types shared across the entire 3-tool stack
   3. Continuous supervision by an **Authenticated-Cohort-Aware `<10 ms` Local Watchdog** that excludes expected `.bee` security-denial codes from SLA counters so unauthenticated attackers cannot remotely trip shields off.
 
 ### 3.8 `bulkhead-daemon` (`bulkheadd`) & `bulkhead-cli` (`bulkhead`)
-- `bulkheadd` coordinates ringbuf polling, Unix domain sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`), enforcement updates, and cgroup v2 resource self-monitoring.
-- `bulkhead` provides the `<5-minute` operator CLI (`watch`, `ram-kev`, `mincut-sim`, `forensics-snap`, `forensics-verify`, `shield`, `serve`, `demo`, `doctor`) with global `--json` mode for zero-disruption observation, shadow simulation, and live UDS serving.
+- `bulkheadd` coordinates ringbuf polling, Unix domain sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`), enforcement updates, cgroup v2 resource self-monitoring, and a hardened zero-dependency HTTP/1.1 observability server (`--metrics-addr 127.0.0.1:9464`) exposing 12 Prometheus `/metrics` families (including a lock-free `bulkhead_mincut_solve_microseconds` histogram) plus Kubernetes `/healthz` and `/readyz` probes.
+- `bulkhead` provides the `<5-minute` operator CLI (`watch`, `ram-kev`, `mincut-sim`, `forensics-snap`, `forensics-verify`, `shield`, `serve`, `demo`, `bench`, `doctor`) with global `--json` mode for zero-disruption observation, shadow simulation, hot-path benchmarking, non-root eBPF pre-flight diagnostics, and live UDS serving.
 
 ---
 

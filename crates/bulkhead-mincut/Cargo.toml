@@ -11,11 +11,15 @@ repository.workspace = true
 bulkhead-graph.workspace = true
 bulkhead-protocol.workspace = true
 ed25519-dalek.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

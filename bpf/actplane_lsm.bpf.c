@@ -116,6 +116,9 @@ static __noinline int actplane_check_backpressure(__u64 cgroup_id,
 
 	*out_bp_flag = 0;
 	fill_pct = bulkhead_ringbuf_fill_pct();
+	/* Zero-lookup idle backpressure fast path: valid watermark is always 1..=100 */
+	if (fill_pct == 0U)
+		return 0;
 
 	cfg = bpf_map_lookup_elem(&bulkhead_cgroup_bp, &cgroup_id);
 	watermark = (cfg && cfg->fill_watermark_pct > 0U && cfg->fill_watermark_pct <= 100U)
@@ -251,7 +254,6 @@ int BPF_PROG(actplane_bprm_check_security, struct linux_binprm *bprm, int ret)
 	struct inode_taint_ctx *ictx;
 	__u64 cgroup_id;
 	__u64 obj_id = 0ULL;
-	__u64 pid_tgid;
 	__u64 parent_pid_tgid;
 	__u8 edge_flags = 0;
 	__u8 bp_flag = 0;
@@ -263,7 +265,6 @@ int BPF_PROG(actplane_bprm_check_security, struct linux_binprm *bprm, int ret)
 
 	cur = bpf_get_current_task_btf();
 	cgroup_id = bpf_get_current_cgroup_id();
-	pid_tgid = bpf_get_current_pid_tgid();
 	bprm_file = BPF_CORE_READ(bprm, file);
 	inode = bprm_file ? BPF_CORE_READ(bprm_file, f_inode) : NULL;
 
@@ -314,15 +315,11 @@ int BPF_PROG(actplane_bprm_check_security, struct linux_binprm *bprm, int ret)
 			edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
 	}
 
-	bulkhead_emit_edge(pid_tgid, parent_pid_tgid, obj_id,
-			   tctx ? tctx->lineage_epoch : 0ULL,
-			   tctx ? tctx->taint_c : 0U,
-			   tctx ? tctx->taint_i : 0U,
-			   (edge_flags & BULKHEAD_EDGE_FLAG_ANON_EXEC)
-				   ? BULKHEAD_OP_MEMFD
-				   : BULKHEAD_OP_EXEC,
-			   edge_flags,
-			   tctx ? tctx->lineage_flags : 0U);
+	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
+				(edge_flags & BULKHEAD_EDGE_FLAG_ANON_EXEC)
+					? BULKHEAD_OP_MEMFD
+					: BULKHEAD_OP_EXEC,
+				edge_flags);
 	return 0;
 }
 
@@ -336,7 +333,6 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 	__u32 *canary_tag;
 	__u64 cgroup_id;
 	__u64 obj_id;
-	__u64 pid_tgid;
 	__u64 parent_pid_tgid;
 	__u32 f_flags;
 	__u16 inode_scope_flags = 0;
@@ -353,15 +349,15 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 		return 0;
 
 	cur = bpf_get_current_task_btf();
-	cgroup_id = bpf_get_current_cgroup_id();
-	pid_tgid = bpf_get_current_pid_tgid();
 	obj_id = actplane_inode_obj_id(inode);
 	f_flags = BPF_CORE_READ(file, f_flags);
 	is_write = (f_flags & BULKHEAD_OPEN_WRITE_MASK) != 0U;
 
 	tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL, 0);
 
-	/* Passive 200-LoC CHeaT host canary tripwire: ALWAYS pinned & immediate */
+	/* Passive 200-LoC CHeaT host canary tripwire: ALWAYS pinned & immediate.
+	 * bpf_get_current_pid_tgid() is deferred into bulkhead_emit_edge_tctx() so
+	 * untainted, non-canary host file opens never pay for that helper call. */
 	canary_tag = bpf_map_lookup_elem(&bulkhead_canary_inodes, &obj_id);
 	if (canary_tag) {
 		if (!tctx)
@@ -373,17 +369,20 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 			tctx->ancestor_pinned = 1U;
 			if (tctx->fsm_state < BULKHEAD_FSM_EXFIL_ATTEMPT)
 				tctx->fsm_state = BULKHEAD_FSM_EXFIL_ATTEMPT;
+			parent_pid_tgid = tctx->parent_pid_tgid
+						  ? tctx->parent_pid_tgid
+						  : bulkhead_get_parent_pid_tgid(cur);
+			bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
+						BULKHEAD_OP_CANARY,
+						BULKHEAD_EDGE_FLAG_SOFT_FENCED);
+		} else {
+			parent_pid_tgid = bulkhead_get_parent_pid_tgid(cur);
+			bulkhead_emit_edge(bpf_get_current_pid_tgid(),
+					   parent_pid_tgid, obj_id,
+					   0ULL, 0U, BULKHEAD_TAINT_I_VIOLATION,
+					   BULKHEAD_OP_CANARY,
+					   BULKHEAD_EDGE_FLAG_SOFT_FENCED, 0U);
 		}
-		parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
-					  ? tctx->parent_pid_tgid
-					  : bulkhead_get_parent_pid_tgid(cur);
-		bulkhead_emit_edge(pid_tgid, parent_pid_tgid, obj_id,
-				   tctx ? tctx->lineage_epoch : 0ULL,
-				   tctx ? tctx->taint_c : 0U,
-				   tctx ? tctx->taint_i : BULKHEAD_TAINT_I_VIOLATION,
-				   BULKHEAD_OP_CANARY,
-				   BULKHEAD_EDGE_FLAG_SOFT_FENCED,
-				   tctx ? tctx->lineage_flags : 0U);
 		return 0;
 	}
 
@@ -397,7 +396,7 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 				if (ictx) {
 					if (ictx->lineage_epoch == 0ULL)
 						ictx->lineage_epoch = tctx->lineage_epoch;
-					ictx->writer_cgroup_id = cgroup_id;
+					ictx->writer_cgroup_id = bpf_get_current_cgroup_id();
 					ictx->taint_c |= tctx->taint_c;
 					ictx->taint_i |= tctx->taint_i;
 					ictx->flags |= inode_scope_flags;
@@ -406,20 +405,23 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 		}
 	} else {
 		ictx = bpf_inode_storage_get(&bulkhead_inode_taint, inode, NULL, 0);
-		if (ictx && (ictx->writer_cgroup_id == 0ULL ||
-			     ictx->writer_cgroup_id == cgroup_id)) {
-			if (!tctx)
-				tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL,
-							    BPF_LOCAL_STORAGE_GET_F_CREATE);
-			if (tctx) {
-				if (tctx->lineage_epoch == 0ULL)
-					tctx->lineage_epoch = ictx->lineage_epoch;
-				tctx->taint_c |= ictx->taint_c;
-				tctx->taint_i = bulkhead_apply_hard_split(
-					tctx->taint_c,
-					(__u16)(tctx->taint_i | ictx->taint_i));
-				tctx->ancestor_pinned = 1U;
-				tctx->last_stamp_ns = bpf_ktime_get_ns();
+		if (ictx) {
+			cgroup_id = bpf_get_current_cgroup_id();
+			if (ictx->writer_cgroup_id == 0ULL ||
+			    ictx->writer_cgroup_id == cgroup_id) {
+				if (!tctx)
+					tctx = bpf_task_storage_get(&bulkhead_task_taint, cur, NULL,
+								    BPF_LOCAL_STORAGE_GET_F_CREATE);
+				if (tctx) {
+					if (tctx->lineage_epoch == 0ULL)
+						tctx->lineage_epoch = ictx->lineage_epoch;
+					tctx->taint_c |= ictx->taint_c;
+					tctx->taint_i = bulkhead_apply_hard_split(
+						tctx->taint_c,
+						(__u16)(tctx->taint_i | ictx->taint_i));
+					tctx->ancestor_pinned = 1U;
+					tctx->last_stamp_ns = bpf_ktime_get_ns();
+				}
 			}
 		}
 	}
@@ -428,6 +430,7 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 		return 0;
 
 	/* High-volume OPEN edges obey 70% ringbuf fill-ratio per-cgroup backpressure */
+	cgroup_id = bpf_get_current_cgroup_id();
 	bp_rc = actplane_check_backpressure(cgroup_id, 0, &bp_flag);
 	if (bp_rc < 0)
 		return bp_rc;
@@ -443,13 +446,8 @@ int BPF_PROG(actplane_file_open, struct file *file, int ret)
 	parent_pid_tgid = tctx->parent_pid_tgid
 				  ? tctx->parent_pid_tgid
 				  : bulkhead_get_parent_pid_tgid(cur);
-	bulkhead_emit_edge(pid_tgid, parent_pid_tgid, obj_id,
-			   tctx->lineage_epoch,
-			   tctx->taint_c,
-			   tctx->taint_i,
-			   BULKHEAD_OP_OPEN,
-			   edge_flags,
-			   tctx->lineage_flags);
+	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
+				BULKHEAD_OP_OPEN, edge_flags);
 	return 0;
 }
 
@@ -461,7 +459,6 @@ int BPF_PROG(actplane_socket_connect, struct socket *sock,
 	struct task_taint_ctx *tctx;
 	struct sock *sk;
 	__u64 obj_id = 0ULL;
-	__u64 pid_tgid;
 	__u64 parent_pid_tgid;
 	__u16 family = 0;
 	__u8 edge_flags = 0;
@@ -500,18 +497,12 @@ int BPF_PROG(actplane_socket_connect, struct socket *sock,
 	if (tctx->fence_state != BULKHEAD_FENCE_STATE_OPEN)
 		edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
 
-	pid_tgid = bpf_get_current_pid_tgid();
 	parent_pid_tgid = tctx->parent_pid_tgid
 				  ? tctx->parent_pid_tgid
 				  : bulkhead_get_parent_pid_tgid(cur);
 
-	bulkhead_emit_edge(pid_tgid, parent_pid_tgid, obj_id,
-			   tctx->lineage_epoch,
-			   tctx->taint_c,
-			   tctx->taint_i,
-			   BULKHEAD_OP_CONNECT,
-			   edge_flags,
-			   tctx->lineage_flags);
+	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
+				BULKHEAD_OP_CONNECT, edge_flags);
 	return 0;
 }
 
@@ -523,7 +514,6 @@ int BPF_PROG(actplane_mmap_file, struct file *file, unsigned long reqprot,
 	struct task_taint_ctx *tctx;
 	struct inode *inode = NULL;
 	__u64 obj_id = 0ULL;
-	__u64 pid_tgid;
 	__u64 parent_pid_tgid;
 	__u8 edge_flags = 0;
 	__u8 bp_flag = 0;
@@ -557,18 +547,12 @@ int BPF_PROG(actplane_mmap_file, struct file *file, unsigned long reqprot,
 			edge_flags |= BULKHEAD_EDGE_FLAG_SOFT_FENCED;
 	}
 
-	pid_tgid = bpf_get_current_pid_tgid();
 	parent_pid_tgid = (tctx && tctx->parent_pid_tgid)
 				  ? tctx->parent_pid_tgid
 				  : bulkhead_get_parent_pid_tgid(cur);
 
-	bulkhead_emit_edge(pid_tgid, parent_pid_tgid, obj_id,
-			   tctx ? tctx->lineage_epoch : 0ULL,
-			   tctx ? tctx->taint_c : 0U,
-			   tctx ? tctx->taint_i : 0U,
-			   BULKHEAD_OP_MMAP_X,
-			   edge_flags,
-			   tctx ? tctx->lineage_flags : 0U);
+	bulkhead_emit_edge_tctx(tctx, obj_id, parent_pid_tgid,
+				BULKHEAD_OP_MMAP_X, edge_flags);
 	return 0;
 }
 

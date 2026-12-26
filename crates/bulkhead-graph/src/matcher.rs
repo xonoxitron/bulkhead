@@ -189,8 +189,12 @@ impl ExpectedEdgeMatcher {
     /// Returns `true` if `build_id` is in the verified `elf_build_ids` allowlist.
     #[must_use]
     pub fn is_trusted_elf_build_id(&self, build_id: &str) -> bool {
-        self.trusted_elf_build_ids
-            .contains(&build_id.to_ascii_lowercase())
+        if build_id.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.trusted_elf_build_ids.contains(build_id)
+        } else {
+            self.trusted_elf_build_ids
+                .contains(&build_id.to_ascii_lowercase())
+        }
     }
 
     /// Returns `true` if `sink_uri` is declared in `shared_daemon_profile.immutable_pools`.
@@ -630,5 +634,151 @@ mod tests {
         matcher.clear_observations();
         assert!(matcher.export_observed_edges(false).is_empty());
         assert!(matcher.is_trusted_elf_build_id("abcdef0123456789"));
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_path_seg() -> impl Strategy<Value = String> {
+            let ch = prop_oneof![
+                prop::char::range('a', 'z'),
+                prop::char::range('0', '9'),
+                Just('-'),
+                Just('_'),
+                Just('.'),
+            ];
+            proptest::collection::vec(ch, 1..10)
+                .prop_map(|v| v.into_iter().collect::<String>())
+                .prop_filter("segment must not be ..", |s| s != "..")
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_matcher_rejects_all_dotdot_path_traversal_variants(
+                prefix_segs in proptest::collection::vec(arb_path_seg(), 1..4),
+                before_segs in proptest::collection::vec(arb_path_seg(), 0..3),
+                after_segs in proptest::collection::vec(arb_path_seg(), 0..3),
+                use_backslash in any::<bool>(),
+            ) {
+                let sep = if use_backslash { "\\" } else { "/" };
+                let base_prefix = format!("file:/{}/", prefix_segs.join("/"));
+                let pattern = format!("{base_prefix}*");
+
+                let mut suffix_parts = before_segs;
+                suffix_parts.push("..".to_owned());
+                suffix_parts.extend(after_segs);
+                let traversal_uri = format!("{base_prefix}{}", suffix_parts.join(sep));
+
+                prop_assert!(!sink_matches_pattern(&traversal_uri, &pattern));
+
+                let mut matcher = ExpectedEdgeMatcher::new("spiffe://node");
+                matcher.load_handoff(&BulkheadHandoff {
+                    elf_build_ids: vec![],
+                    shared_daemon_profile: SharedDaemonProfile {
+                        is_multitenant: false,
+                        immutable_pools: vec![],
+                    },
+                    expected_service_edges: vec![ExpectedServiceEdge {
+                        proc: "/app/svc".to_owned(),
+                        allow_sinks: vec![pattern],
+                    }],
+                    kev_symbol_map: vec![],
+                    symbol_digest_map_oci: None,
+                });
+                let cls = matcher.classify("/app/svc", None, &traversal_uri, 0, TAINT_I_SIGNED, false);
+                let rejected_sink = matches!(
+                    cls,
+                    EdgeClassification::UnexpectedAnomalous {
+                        reason: AnomalyReason::UnexpectedSink { .. }
+                    }
+                );
+                prop_assert!(rejected_sink, "expected UnexpectedSink for traversal {}", traversal_uri);
+            }
+
+            #[test]
+            fn prop_matcher_wildcard_prefix_and_exact_semantics(
+                prefix_segs in proptest::collection::vec(arb_path_seg(), 1..4),
+                child_segs in proptest::collection::vec(arb_path_seg(), 1..4),
+            ) {
+                let base = format!("file:/{}/", prefix_segs.join("/"));
+                let pattern = format!("{base}*");
+                let safe_uri = format!("{base}{}", child_segs.join("/"));
+                prop_assert!(sink_matches_pattern(&safe_uri, &pattern));
+                prop_assert!(sink_matches_pattern(&safe_uri, &safe_uri));
+
+                // Unrelated sibling root must never match the wildcard rule
+                let other_uri = format!("file:/unrelated/{}", child_segs.join("/"));
+                if !other_uri.starts_with(&base) {
+                    prop_assert!(!sink_matches_pattern(&other_uri, &pattern));
+                }
+            }
+
+            #[test]
+            fn prop_matcher_taint_and_anon_exec_always_override_baseline(
+                taint_c in 1u32..=u32::MAX,
+                is_anon_exec in any::<bool>(),
+                has_violation_bit in any::<bool>(),
+                use_pool in any::<bool>(),
+            ) {
+                let mut matcher = ExpectedEdgeMatcher::new("spiffe://node");
+                matcher.load_handoff(&BulkheadHandoff {
+                    elf_build_ids: vec!["0123456789abcdef".to_owned()],
+                    shared_daemon_profile: SharedDaemonProfile {
+                        is_multitenant: true,
+                        immutable_pools: vec!["tcp://postgres:5432".to_owned()],
+                    },
+                    expected_service_edges: vec![ExpectedServiceEdge {
+                        proc: "/app/svc".to_owned(),
+                        allow_sinks: vec!["tls://allowed:443".to_owned()],
+                    }],
+                    kev_symbol_map: vec![],
+                    symbol_digest_map_oci: None,
+                });
+
+                let sink = if use_pool {
+                    "tcp://postgres:5432"
+                } else {
+                    "tls://allowed:443"
+                };
+                let taint_i = if has_violation_bit {
+                    TAINT_I_VIOLATION
+                } else {
+                    TAINT_I_UNTRUSTED
+                };
+                let cls = matcher.classify(
+                    "/app/svc",
+                    Some("0123456789abcdef"),
+                    sink,
+                    taint_c,
+                    taint_i,
+                    is_anon_exec,
+                );
+                if is_anon_exec {
+                    let is_anon = matches!(
+                        cls,
+                        EdgeClassification::UnexpectedAnomalous {
+                            reason: AnomalyReason::AnonymousExecution
+                        }
+                    );
+                    prop_assert!(is_anon, "expected AnonymousExecution");
+                } else {
+                    let is_taint = matches!(
+                        cls,
+                        EdgeClassification::UnexpectedAnomalous {
+                            reason: AnomalyReason::TaintViolation
+                        }
+                    );
+                    prop_assert!(is_taint, "expected TaintViolation");
+                }
+            }
+        }
     }
 }

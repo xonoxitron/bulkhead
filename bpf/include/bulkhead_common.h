@@ -609,7 +609,8 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } bulkhead_task_taint SEC(".maps");
 
-static __always_inline __u64 bulkhead_get_parent_pid_tgid(struct task_struct *task)
+static __noinline __attribute__((unused)) __u64
+bulkhead_get_parent_pid_tgid(struct task_struct *task)
 {
 	struct task_struct *parent = BPF_CORE_READ(task, real_parent);
 	if (!parent)
@@ -625,7 +626,54 @@ static __always_inline __u32 bulkhead_ringbuf_fill_pct(void)
 	return (__u32)((avail * 100ULL) / (__u64)BULKHEAD_RINGBUF_SIZE);
 }
 
-/* Strictly paired bpf_ringbuf_reserve / bpf_ringbuf_submit 64B edge emitter */
+/* 5-argument __noinline 64B causal_edge emitter (exact r1..r5 BPF ABI).
+ * Keeps bpf_ringbuf_reserve -> NULL check -> bpf_ringbuf_submit strictly
+ * paired in a single subprogram while eliminating repeated inline duplication
+ * and caller stack spills across all BULKHEAD eBPF CO-RE hooks. */
+static __noinline __attribute__((unused)) int bulkhead_emit_edge_tctx(
+	const struct task_taint_ctx *tctx,
+	__u64 obj_id,
+	__u64 parent_pid_tgid,
+	__u8  op_code,
+	__u8  flags)
+{
+	struct causal_edge *edge;
+
+	edge = bpf_ringbuf_reserve(&bulkhead_events, sizeof(*edge), 0);
+	if (!edge)
+		return -1;
+
+	edge->ts_ns = bpf_ktime_get_ns();
+	edge->cgroup_id = bpf_get_current_cgroup_id();
+	edge->pid_tgid = bpf_get_current_pid_tgid();
+	edge->parent_pid_tgid = parent_pid_tgid;
+	edge->obj_id = obj_id;
+	if (tctx) {
+		edge->lineage_epoch = tctx->lineage_epoch;
+		edge->taint_c = tctx->taint_c;
+		edge->taint_i = tctx->taint_i;
+		edge->lineage_flags = tctx->lineage_flags;
+	} else {
+		edge->lineage_epoch = 0ULL;
+		edge->taint_c = 0U;
+		edge->taint_i = 0U;
+		edge->lineage_flags = 0U;
+	}
+	edge->op_code = op_code;
+	edge->flags = flags;
+	edge->_reserved[0] = 0;
+	edge->_reserved[1] = 0;
+	edge->_reserved[2] = 0;
+	edge->_reserved[3] = 0;
+	edge->_reserved[4] = 0;
+	edge->_reserved[5] = 0;
+
+	bpf_ringbuf_submit(edge, 0);
+	return 0;
+}
+
+/* Strictly paired bpf_ringbuf_reserve / bpf_ringbuf_submit 64B edge emitter
+ * for explicit pid_tgid / custom taint override paths (e.g., fork child PID). */
 static __always_inline int bulkhead_emit_edge(
 	__u64 pid_tgid,
 	__u64 parent_pid_tgid,

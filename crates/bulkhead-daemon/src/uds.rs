@@ -207,11 +207,13 @@ pub fn spawn_trigger_server(
     sock_path: PathBuf,
 ) -> Result<TriggerServerHandle, DaemonError> {
     let listener = bind_unix_listener(&sock_path)?;
+    daemon.set_trigger_sock_ready(true);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let path_for_task = sock_path.clone();
 
     let join_handle = tokio::spawn(async move {
-        run_trigger_accept_loop(daemon, listener, path_for_task, shutdown_rx).await;
+        run_trigger_accept_loop(daemon.clone(), listener, path_for_task, shutdown_rx).await;
+        daemon.set_trigger_sock_ready(false);
     });
 
     Ok(TriggerServerHandle {

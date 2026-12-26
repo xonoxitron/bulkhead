@@ -5,8 +5,9 @@
 use std::path::PathBuf;
 
 use bulkhead_daemon::{
-    load_signing_key_from_arg_or_file, load_verifying_key_from_arg_or_file, parse_session_key_hex,
-    BulkheadDaemon, DaemonConfig, DaemonMode,
+    load_signing_key_from_arg_or_file, load_verifying_key_from_arg_or_file,
+    parse_optional_metrics_addr, parse_session_key_hex, BulkheadDaemon, DaemonConfig, DaemonMode,
+    DEFAULT_METRICS_ADDR,
 };
 use bulkhead_protocol::{ENV_BULKHEAD_TRIGGER_SOCK, ENV_CAPLOCK_CONTROL_SOCK};
 use clap::parser::ValueSource;
@@ -96,6 +97,16 @@ struct DaemonArgs {
     )]
     ram_kev: Option<bool>,
 
+    /// Optional Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` HTTP bind address
+    /// (pass `--metrics-addr` alone for `127.0.0.1:9464`, or `--metrics-addr <host:port>`).
+    #[arg(
+        long,
+        env = "BULKHEAD_METRICS_ADDR",
+        num_args = 0..=1,
+        default_missing_value = DEFAULT_METRICS_ADDR
+    )]
+    metrics_addr: Option<String>,
+
     /// Emit startup readiness banner as JSON.
     #[arg(long)]
     json: bool,
@@ -144,6 +155,11 @@ fn build_daemon_config(
     if !is_cli_arg(matches, "ram_kev") {
         if let Some(v) = args.ram_kev {
             cfg.ram_kev = v;
+        }
+    }
+    if !is_cli_arg(matches, "metrics_addr") {
+        if let Some(ref addr) = args.metrics_addr {
+            cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
         }
     }
 
@@ -213,6 +229,11 @@ fn build_daemon_config(
     if is_cli_arg(matches, "ram_kev") {
         if let Some(v) = args.ram_kev {
             cfg.ram_kev = v;
+        }
+    }
+    if is_cli_arg(matches, "metrics_addr") {
+        if let Some(ref addr) = args.metrics_addr {
+            cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
         }
     }
 
@@ -316,6 +337,7 @@ auth_cohort_watchdog_ms = 10
 [telemetry]
 ocsf_export_endpoint = "https://siem.acme.internal/ocsf"
 siem_compression_enabled = true
+metrics_addr = "127.0.0.1:9464"
 "#;
         fs::write(&cfg_path, helm_toml).expect("write toml");
 
@@ -345,6 +367,10 @@ siem_compression_enabled = true
             cfg.ocsf_export_endpoint.as_deref(),
             Some("https://siem.acme.internal/ocsf")
         );
+        assert_eq!(
+            cfg.metrics_addr,
+            Some("127.0.0.1:9464".parse().expect("addr"))
+        );
 
         // 2. Explicit CLI flags override `--config` cleanly while keeping unset fields from TOML.
         let matches2 = DaemonArgs::command()
@@ -355,6 +381,8 @@ siem_compression_enabled = true
                 "--mode",
                 "observe",
                 "--shadow-sim=false",
+                "--metrics-addr",
+                "127.0.0.1:19464",
             ])
             .expect("parse2");
         let args2 = DaemonArgs::from_arg_matches(&matches2).expect("from matches2");
@@ -362,6 +390,10 @@ siem_compression_enabled = true
         assert_eq!(cfg2.mode, DaemonMode::Observe);
         assert!(!cfg2.shadow_sim);
         assert!(cfg2.ram_kev); // preserved from TOML!
+        assert_eq!(
+            cfg2.metrics_addr,
+            Some("127.0.0.1:19464".parse().expect("addr"))
+        );
         assert_eq!(
             cfg2.trigger_sock,
             PathBuf::from("/tmp/helm-test-trigger.sock")

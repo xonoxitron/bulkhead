@@ -7,9 +7,11 @@
 //! - `bulkhead-kev`: Live ELF/proc RAM-KEV profiler + authenticated-cohort `<10 ms` `.bee` watchdog
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bulkhead_forensics::{
     BuiltForensicBundle, ForensicBundleBuilder, PersistenceBaseline, PersistenceHunter,
@@ -50,6 +52,10 @@ use crate::config::{
     LoadedBuildTrustBundle,
 };
 use crate::error::DaemonError;
+use crate::metrics::{
+    bind_metrics_listener, run_metrics_accept_loop, spawn_metrics_server, DaemonMetricsSnapshot,
+    MetricsServerHandle, MincutLatencyHistogram,
+};
 use crate::scenarios::{build_default_kev_catalog, pack_pid_tgid};
 use crate::uds::{
     bind_unix_listener, map_protocol_err_to_ack_code, run_trigger_accept_loop,
@@ -117,6 +123,9 @@ pub struct DaemonStatusSnapshot {
     pub trigger_sock: String,
     /// Configured outbound `CAPLOCK` control UDS path.
     pub caplock_sock: String,
+    /// Optional bound Prometheus/Kubernetes HTTP observability address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_addr: Option<String>,
     /// Loaded `BuildTrustBundle/v1` digest if present.
     pub bundle_digest: Option<String>,
     /// Whether the loaded bundle DSSE signature was verified against an `IRONFORGE` pubkey.
@@ -212,6 +221,10 @@ impl DaemonState {
 struct DaemonInner {
     config: DaemonConfig,
     state: Mutex<DaemonState>,
+    started_at: Instant,
+    trigger_sock_ready: AtomicBool,
+    shutting_down: AtomicBool,
+    mincut_histogram: MincutLatencyHistogram,
 }
 
 /// Async node-local **BULKHEAD** containment daemon orchestrating all 6 core crates.
@@ -317,8 +330,111 @@ impl BulkheadDaemon {
             inner: Arc::new(DaemonInner {
                 config,
                 state: Mutex::new(state),
+                started_at: Instant::now(),
+                trigger_sock_ready: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
+                mincut_histogram: MincutLatencyHistogram::new(),
             }),
         })
+    }
+
+    /// Return elapsed daemon uptime in seconds.
+    #[must_use]
+    pub fn uptime_seconds(&self) -> u64 {
+        self.inner.started_at.elapsed().as_secs()
+    }
+
+    /// Return `true` when the daemon's trigger UDS listener is bound and shutdown has not started.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.inner.trigger_sock_ready.load(Ordering::Acquire)
+            && !self.inner.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Update the trigger-socket readiness flag (primarily for embedded callers and tests).
+    pub fn set_trigger_sock_ready(&self, ready: bool) {
+        self.inner
+            .trigger_sock_ready
+            .store(ready, Ordering::Release);
+    }
+
+    /// Mark the daemon as shutting down so Kubernetes `/readyz` drains traffic immediately.
+    pub fn mark_shutting_down(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner
+            .trigger_sock_ready
+            .store(false, Ordering::Release);
+    }
+
+    /// Verify the daemon state lock is non-deadlocked within `timeout` (blocking variant).
+    #[must_use]
+    pub fn try_health_check(&self, timeout: Duration) -> bool {
+        self.inner.state.try_lock_for(timeout).is_some()
+    }
+
+    /// Async-safe non-blocking health probe that polls `try_lock()` with short `tokio::time::sleep`
+    /// yields up to `timeout` so concurrent `/healthz` probes never block Tokio worker threads.
+    pub async fn try_health_check_async(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.inner.state.try_lock().is_some() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
+        }
+    }
+
+    /// Record a single Airlock Dinic min-cut solve duration in microseconds into the lock-free
+    /// Prometheus histogram.
+    pub fn record_mincut_latency_us(&self, latency_us: u64) {
+        self.inner.mincut_histogram.observe_us(latency_us);
+    }
+
+    /// Capture a consistent telemetry snapshot for Prometheus `/metrics` scraping.
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> DaemonMetricsSnapshot {
+        let st = self.inner.state.lock();
+        let graph_stats = st.graph.stats();
+        let bp_metrics = st.backpressure.metrics();
+        let sniffer_stats = st.sniffer.stats();
+
+        let mut active_shields: u64 = 0;
+        let mut watchdog_disabled = false;
+        for wd in st.watchdogs.values() {
+            let h = wd.health_snapshot();
+            active_shields = active_shields.saturating_add(u64::from(h.active_shield_cnt));
+            if h.disabled {
+                watchdog_disabled = true;
+            }
+        }
+
+        let live_siem_ratio = st.compressor.current_compression_ratio();
+
+        DaemonMetricsSnapshot {
+            edges_ingested_total: graph_stats.raw_events_ingested,
+            graph_nodes: graph_stats.node_count,
+            graph_edges: graph_stats.edge_count,
+            graph_arena_bytes: graph_stats.estimated_memory_bytes,
+            ringbuf_fill_pct: bp_metrics.global_fill_pct,
+            backpressure_throttled_total: bp_metrics.total_throttled,
+            backpressure_pinned_bypassed_total: bp_metrics.total_pinned_accepted,
+            mincut_histogram: self.inner.mincut_histogram.snapshot(),
+            siem_compression_ratio: live_siem_ratio,
+            alerts_jit_llm_beacon: sniffer_stats.jit_llm_beacon_alerts,
+            alerts_jit_llm_exec_chain: sniffer_stats.jit_llm_exec_chain_alerts,
+            alerts_cheat_canary_trip: sniffer_stats.canary_trip_alerts,
+            alerts_actplane_taint_exfil: sniffer_stats.actplane_taint_alerts,
+            kill_signals_generated: st.total_kill_signals_generated,
+            kill_signals_delivered: st.kill_signals_delivered,
+            active_shields,
+            watchdog_disabled,
+            uptime_seconds: self.uptime_seconds(),
+        }
     }
 
     /// Borrow the immutable daemon configuration.
@@ -496,11 +612,16 @@ impl BulkheadDaemon {
                                         now_ms,
                                         ..Default::default()
                                     };
+                                    let solve_start = Instant::now();
                                     if let Ok(plan) = planner.plan_containment(
                                         graph,
                                         &req,
                                         Some(&self.inner.config.node_signing_key),
                                     ) {
+                                        let solve_us =
+                                            u64::try_from(solve_start.elapsed().as_micros())
+                                                .unwrap_or(u64::MAX);
+                                        self.inner.mincut_histogram.observe_us(solve_us);
                                         if self.inner.config.mode == DaemonMode::Enforce {
                                             new_fenced_pids
                                                 .extend(plan.soft_fenced_pids.iter().copied());
@@ -726,12 +847,17 @@ impl BulkheadDaemon {
                 ..Default::default()
             };
 
+            let solve_start = Instant::now();
             let plan = st.planner.plan_containment_verified(
                 &st.graph,
                 &req,
                 Some(&self.inner.config.node_signing_key),
                 Some(caplock_vk),
             );
+            if plan.is_ok() {
+                let solve_us = u64::try_from(solve_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.inner.mincut_histogram.observe_us(solve_us);
+            }
 
             match plan {
                 Ok(plan) => {
@@ -963,12 +1089,17 @@ impl BulkheadDaemon {
     pub fn run_shadow_mincut_sim(&self) -> Result<Option<ShadowSimulationReport>, DaemonError> {
         let st = self.inner.state.lock();
         let cfg = st.planner.config().clone();
+        let solve_start = Instant::now();
         let report = simulate_shadow_auto(
             &st.graph,
             &cfg,
             now_unix_ms(),
             Some(&self.inner.config.node_signing_key),
         )?;
+        if report.is_some() {
+            let solve_us = u64::try_from(solve_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.inner.mincut_histogram.observe_us(solve_us);
+        }
         Ok(report)
     }
 
@@ -979,12 +1110,12 @@ impl BulkheadDaemon {
     pub fn run_ram_kev_audit(&self, pids: Option<&[u32]>) -> Result<RamKevReport, DaemonError> {
         let st = self.inner.state.lock();
         let snapshots = match pids {
-            None => vec![st.ram_kev_profiler.inspect_self()?],
-            Some([]) => st.ram_kev_profiler.inspect_all_readable_pids()?,
+            None => vec![st.ram_kev_profiler.inspect_self_shared()?],
+            Some([]) => st.ram_kev_profiler.inspect_all_readable_pids_shared()?,
             Some(list) => {
                 let mut snaps = Vec::with_capacity(list.len());
                 for &pid in list {
-                    snaps.push(st.ram_kev_profiler.inspect_pid(pid)?);
+                    snaps.push(st.ram_kev_profiler.inspect_pid_shared(pid)?);
                 }
                 snaps
             }
@@ -995,7 +1126,7 @@ impl BulkheadDaemon {
             .map(|b| &b.statement.predicate.bulkhead_handoff);
         Ok(st
             .ram_kev_profiler
-            .evaluate_reachability(&snapshots, &st.kev_catalog, handoff))
+            .evaluate_reachability_shared(&snapshots, &st.kev_catalog, handoff))
     }
 
     /// Flush the daemon's streaming [`SiemCompressor`] into a signed OCSF [`CausalSubgraph`]
@@ -1199,6 +1330,7 @@ impl BulkheadDaemon {
             node_pubkey_hex: self.inner.config.node_pubkey_hex(),
             trigger_sock: self.inner.config.trigger_sock.display().to_string(),
             caplock_sock: self.inner.config.caplock_sock.display().to_string(),
+            metrics_addr: self.inner.config.metrics_addr.map(|a| a.to_string()),
             bundle_digest: st.loaded_bundle.as_ref().map(|b| b.bundle_digest.clone()),
             bundle_signature_verified: st
                 .loaded_bundle
@@ -1223,11 +1355,46 @@ impl BulkheadDaemon {
         spawn_trigger_server(self.clone(), self.inner.config.trigger_sock.clone())
     }
 
-    /// Run the live daemon UDS server in the foreground until `shutdown_rx` signals `true`.
+    /// Spawn the zero-dependency Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` HTTP
+    /// observability server in the background.
+    pub async fn spawn_metrics_server(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<MetricsServerHandle, DaemonError> {
+        spawn_metrics_server(self.clone(), bind_addr).await
+    }
+
+    /// Run the live daemon UDS server (and optional HTTP observability server when
+    /// `config.metrics_addr` is set) in the foreground until `shutdown_rx` signals `true`.
     pub async fn serve(&self, shutdown_rx: watch::Receiver<bool>) -> Result<(), DaemonError> {
+        // Bind optional TCP observability listener FIRST so a port conflict never leaves a stale
+        // Unix Domain Socket file behind at `trigger_sock`.
+        let http_listener = if let Some(bind_addr) = self.inner.config.metrics_addr {
+            Some(bind_metrics_listener(bind_addr).await?)
+        } else {
+            None
+        };
+
         let sock_path = self.inner.config.trigger_sock.clone();
         let listener = bind_unix_listener(&sock_path)?;
+
+        let metrics_task = http_listener.map(|tcp_listener| {
+            let daemon_clone = self.clone();
+            let rx_clone = shutdown_rx.clone();
+            tokio::spawn(async move {
+                run_metrics_accept_loop(daemon_clone, tcp_listener, rx_clone).await;
+            })
+        });
+
+        self.inner.shutting_down.store(false, Ordering::Release);
+        self.inner.trigger_sock_ready.store(true, Ordering::Release);
+
         run_trigger_accept_loop(self.clone(), listener, sock_path, shutdown_rx).await;
+
+        self.mark_shutting_down();
+        if let Some(handle) = metrics_task {
+            let _ = handle.await;
+        }
         Ok(())
     }
 }
