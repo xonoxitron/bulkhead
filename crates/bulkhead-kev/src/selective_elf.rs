@@ -277,6 +277,19 @@ pub fn inspect_elf_file_selective(
     logical_path: &str,
     force_full_file_hash: bool,
 ) -> Result<(SelectiveElfResult, Option<ElfCacheKey>), KevError> {
+    // Check file type via `stat` BEFORE `File::open` (resolving `.so` symlinks while
+    // preventing blocking-open deadlocks on FIFOs or device nodes).
+    let path_meta = std::fs::metadata(disk_path).map_err(|source| KevError::Io {
+        path: disk_path.display().to_string(),
+        source,
+    })?;
+    if !path_meta.is_file() {
+        return Err(KevError::ElfParse {
+            path: logical_path.to_owned(),
+            reason: "refusing to parse non-regular file".to_owned(),
+        });
+    }
+
     let mut file = File::open(disk_path).map_err(|source| KevError::Io {
         path: disk_path.display().to_string(),
         source,

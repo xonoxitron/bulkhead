@@ -5290,10 +5290,10 @@ mod tests {
             Err(KevError::CacheCorrupt { .. })
         ));
 
-        // 6. Non-regular file (directory) -> CacheCorrupt
+        // 6. Non-regular file (directory) -> hard KevError::Io (fail-closed, never CacheCorrupt fallback)
         assert!(matches!(
             profiler.load_cache_file(tmp.path()),
-            Err(KevError::CacheCorrupt { .. })
+            Err(KevError::Io { .. })
         ));
     }
 
@@ -5852,5 +5852,96 @@ mod tests {
         assert!(!drift.drift_detected);
         assert_eq!(drift.severity, DriftSeverity::None);
         assert!(drift.build_id_changes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v03_security_cache_baseline_and_elf_reject_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::process::Command;
+
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Symlink on cache file MUST return hard KevError::Io (NOT CacheCorrupt!) and leave target untouched.
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"DO NOT OVERWRITE").expect("write victim");
+        let cache_link = tmp.path().join("link.cache");
+        symlink(&victim, &cache_link).expect("symlink cache");
+
+        let profiler = RamKevProfiler::new();
+        let load_err = profiler
+            .load_cache_file(&cache_link)
+            .expect_err("symlink load must fail");
+        assert!(
+            matches!(load_err, KevError::Io { .. }),
+            "expected hard KevError::Io (fail-closed) on symlink cache load, got {load_err:?}"
+        );
+        let save_err = profiler
+            .save_cache_file(&cache_link)
+            .expect_err("symlink save must fail");
+        assert!(
+            matches!(save_err, KevError::Io { .. }),
+            "expected hard KevError::Io on symlink cache save, got {save_err:?}"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"DO NOT OVERWRITE",
+            "symlink target must never be modified"
+        );
+
+        // 2. Symlink on baseline load & save MUST fail closed and leave target untouched; regular save uses 0o600.
+        let base_link = tmp.path().join("link.baseline.json");
+        symlink(&victim, &base_link).expect("symlink baseline");
+        let empty_base = build_host_baseline_from_shared("self", &[], 1_798_000_000);
+        assert!(matches!(
+            load_host_baseline_file(&base_link),
+            Err(KevError::Io { .. })
+        ));
+        assert!(matches!(
+            save_host_baseline_file(&empty_base, &base_link),
+            Err(KevError::Io { .. })
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("victim intact"),
+            b"DO NOT OVERWRITE"
+        );
+
+        let regular_base = tmp.path().join("regular.baseline.json");
+        save_host_baseline_file(&empty_base, &regular_base).expect("save baseline");
+        let mode = fs::metadata(&regular_base)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "saved baseline must have 0o600 permissions");
+
+        // 3. Real FIFO MUST fail immediately without deadlocking across cache, baseline, and inspect_elf_file!
+        let fifo = tmp.path().join("blocking.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        assert!(matches!(
+            profiler.load_cache_file(&fifo),
+            Err(KevError::Io { .. })
+        ));
+        assert!(matches!(
+            profiler.save_cache_file(&fifo),
+            Err(KevError::Io { .. })
+        ));
+        assert!(matches!(
+            load_host_baseline_file(&fifo),
+            Err(KevError::Io { .. })
+        ));
+        assert!(matches!(
+            save_host_baseline_file(&empty_base, &fifo),
+            Err(KevError::Io { .. })
+        ));
+        assert!(matches!(
+            inspect_elf_file(&fifo),
+            Err(KevError::ElfParse { .. })
+        ));
     }
 }

@@ -141,6 +141,10 @@ pub struct SiemCompressor {
     nodes: Vec<CausalSubgraphNode>,
     /// Parallel numeric lineage epochs (`0` = unset), avoiding `ZERO_EPOCH_HEX` string comparisons.
     node_epochs: Vec<u64>,
+    /// Parallel flag recording whether `is_well_known_protected_sink` has already been evaluated
+    /// for this node as a destination (ensures zero extra scans on steady-state `dst` hits while
+    /// preserving promotion if a node first seen as `src` later appears as `dst`).
+    node_sink_checked: Vec<bool>,
     collapsed_edges: FxHashMap<EdgeCollapseKey, CausalSubgraphEdge>,
     root_pids: FxHashSet<u64>,
     lineage_epochs: FxHashSet<u64>,
@@ -161,6 +165,7 @@ impl SiemCompressor {
             node_hash_collisions: FxHashMap::default(),
             nodes: Vec::new(),
             node_epochs: Vec::new(),
+            node_sink_checked: Vec::new(),
             collapsed_edges: FxHashMap::default(),
             root_pids: FxHashSet::default(),
             lineage_epochs: FxHashSet::default(),
@@ -287,20 +292,32 @@ impl SiemCompressor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn update_existing_node(
         node: &mut CausalSubgraphNode,
         epoch_slot: Option<&mut u64>,
+        sink_checked_slot: Option<&mut bool>,
+        label: &str,
         lineage_epoch: u64,
         taint_c: u32,
         taint_i: u16,
         pinned_ancestor: bool,
         is_shared_daemon: bool,
+        check_protected_sink: bool,
     ) {
         if lineage_epoch != 0 {
             if let Some(slot) = epoch_slot.filter(|s| **s == 0) {
                 *slot = lineage_epoch;
                 node.epoch_prefix = format!("{lineage_epoch:016x}");
+            }
+        }
+        if check_protected_sink {
+            if let Some(checked) = sink_checked_slot.filter(|c| !**c) {
+                *checked = true;
+                if crate::dag::is_well_known_protected_sink(label) {
+                    node.is_protected_sink = true;
+                }
             }
         }
         node.taint_c |= taint_c;
@@ -360,11 +377,14 @@ impl SiemCompressor {
                     Self::update_existing_node(
                         node,
                         self.node_epochs.get_mut(primary_idx),
+                        self.node_sink_checked.get_mut(primary_idx),
+                        label,
                         lineage_epoch,
                         taint_c,
                         taint_i,
                         pinned_ancestor,
                         is_shared_daemon,
+                        check_protected_sink,
                     );
                     return primary_id;
                 }
@@ -378,11 +398,14 @@ impl SiemCompressor {
                             Self::update_existing_node(
                                 node,
                                 self.node_epochs.get_mut(c_idx),
+                                self.node_sink_checked.get_mut(c_idx),
+                                label,
                                 lineage_epoch,
                                 taint_c,
                                 taint_i,
                                 pinned_ancestor,
                                 is_shared_daemon,
+                                check_protected_sink,
                             );
                             return cid;
                         }
@@ -407,6 +430,7 @@ impl SiemCompressor {
             self.node_index.insert(hash, id);
         }
         self.node_epochs.push(lineage_epoch);
+        self.node_sink_checked.push(check_protected_sink);
         self.nodes.push(CausalSubgraphNode {
             node_id: id,
             kind: kind.to_owned(),
@@ -530,6 +554,7 @@ impl SiemCompressor {
         self.node_hash_collisions.clear();
         self.nodes.clear();
         self.node_epochs.clear();
+        self.node_sink_checked.clear();
         self.collapsed_edges.clear();
         self.root_pids.clear();
         self.lineage_epochs.clear();
@@ -1302,9 +1327,9 @@ mod tests {
                             0u64..100_000,
                             1u64..=5,
                             100u32..120,
-                            0usize..3,
-                            0usize..3,
-                            arb_sink_idx(),
+                            0usize..4,
+                            0usize..4,
+                            0usize..7,
                             0u8..=10,
                         ),
                         (
@@ -1323,8 +1348,13 @@ mod tests {
                     0..96,
                 ),
             ) {
-                let procs = ["/app/payments-api", "/app/worker", "/bin/sh"];
-                let dst_kinds = ["SOCKET", "FILE", "SINK"];
+                let procs = [
+                    "/app/payments-api",
+                    "/app/worker",
+                    "/bin/sh",
+                    "/app/kms.vault-proxy",
+                ];
+                let dst_kinds = ["SOCKET", "FILE", "SINK", "PROCESS"];
                 let sinks = [
                     "tls://postgres-ledger:5432",
                     "file:/etc/app/cfg.yaml",
@@ -1332,6 +1362,7 @@ mod tests {
                     "/var/run/secrets/kubernetes.io/serviceaccount/token",
                     "https://kms.us-east-1.amazonaws.com/",
                     "tls://exfil.invalid:443",
+                    "/app/kms.vault-proxy",
                 ];
 
                 let mut comp = SiemCompressor::new("spiffe://acme/ns/sec/sa/bh-diff");
@@ -1524,6 +1555,65 @@ mod tests {
                 prop_assert_eq!(sg1.root_pids, sg2.root_pids);
                 prop_assert_eq!(sg1.lineage_epochs, sg2.lineage_epochs);
             }
+        }
+
+        #[test]
+        fn src_first_then_dst_process_node_promotes_is_protected_sink_matching_oracle() {
+            let mut comp = SiemCompressor::new("spiffe://acme/ns/sec/sa/node-src-dst");
+            let mut oracle = ReferenceCompressorOracle::new();
+
+            // Event 1: PROCESS node with protected-sink substring (`kms.`) appears FIRST as `src`.
+            let e1 = sample_edge(1_000_000, 10, CausalOpCode::Tls, 0);
+            comp.record_edge(
+                &e1,
+                "/app/kms.vault-proxy",
+                "SOCKET",
+                "tls://healthy.internal:443",
+                Some(true),
+                false,
+            );
+            oracle.record_edge(
+                &e1,
+                "/app/kms.vault-proxy",
+                "SOCKET",
+                "tls://healthy.internal:443",
+                Some(true),
+                false,
+            );
+
+            // Event 2: Same PROCESS node later appears as `dst` (e.g., FORK/EXEC target).
+            let e2 = sample_edge(2_000_000, 11, CausalOpCode::Exec, 0xABCD);
+            comp.record_edge(
+                &e2,
+                "/bin/sh",
+                "PROCESS",
+                "/app/kms.vault-proxy",
+                Some(false),
+                true,
+            );
+            oracle.record_edge(
+                &e2,
+                "/bin/sh",
+                "PROCESS",
+                "/app/kms.vault-proxy",
+                Some(false),
+                true,
+            );
+
+            let (sg, _) = comp.flush_subgraph(None).expect("flush");
+            let (o_nodes, o_edges, _, _, _, _) = oracle.finish();
+
+            assert_eq!(sg.nodes, o_nodes);
+            assert_eq!(sg.edges, o_edges);
+            let promoted = sg
+                .nodes
+                .iter()
+                .find(|n| n.label == "/app/kms.vault-proxy")
+                .expect("target node present");
+            assert!(
+                promoted.is_protected_sink,
+                "node seen first as src then as dst must promote is_protected_sink"
+            );
         }
     }
 }

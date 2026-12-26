@@ -217,10 +217,57 @@ fn create_atomic_temp_file(target_path: &Path) -> Result<(PathBuf, File), KevErr
     })
 }
 
+/// Validate that `path` (if present) is a regular file and NOT a symlink, FIFO, socket, or
+/// directory, without calling `File::open` (preventing symlink following and FIFO open deadlocks).
+fn reject_symlink_or_non_regular_if_exists(
+    path: &Path,
+    purpose: &str,
+) -> Result<Option<fs::Metadata>, KevError> {
+    let path_str = path.display().to_string();
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(KevError::Io {
+                path: path_str,
+                source,
+            });
+        }
+    };
+    let ft = lmeta.file_type();
+    if ft.is_symlink() {
+        return Err(KevError::Io {
+            path: path_str,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink for {purpose}"),
+            ),
+        });
+    }
+    if !ft.is_file() {
+        return Err(KevError::Io {
+            path: path_str,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular file (FIFO/directory/device) for {purpose}"),
+            ),
+        });
+    }
+    Ok(Some(lmeta))
+}
+
 /// Read, validate, and decode a [`RamKevDiskCacheEnvelope`] from `path` with bounded I/O
 /// (`<= 32 MiB`) and BLAKE3 integrity verification. Returns `Ok(None)` when `path` does not exist.
+///
+/// Refuses symlinks and non-regular files (such as FIFOs or directories) with a hard
+/// [`KevError::Io`] (`InvalidInput`) error BEFORE opening, preventing symlink attacks and
+/// blocking-open DoS.
 pub fn read_cache_envelope(path: &Path) -> Result<Option<RamKevDiskCacheEnvelope>, KevError> {
     let path_str = path.display().to_string();
+    let Some(lmeta) = reject_symlink_or_non_regular_if_exists(path, "RAM-KEV cache file")? else {
+        return Ok(None);
+    };
+
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -237,11 +284,29 @@ pub fn read_cache_envelope(path: &Path) -> Result<Option<RamKevDiskCacheEnvelope
         source,
     })?;
     if !meta.is_file() {
-        return Err(KevError::CacheCorrupt {
+        return Err(KevError::Io {
             path: path_str,
-            reason: "cache path is not a regular file".to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "RAM-KEV cache path is not a regular file",
+            ),
         });
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
+            return Err(KevError::Io {
+                path: path_str,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "RAM-KEV cache path changed identity between lstat and open (possible TOCTOU symlink swap)",
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
     if meta.len() > MAX_DISK_CACHE_READ_BYTES {
         return Err(KevError::CacheCorrupt {
             path: path_str,
@@ -329,11 +394,12 @@ pub fn read_cache_envelope(path: &Path) -> Result<Option<RamKevDiskCacheEnvelope
 }
 
 /// Atomically persist `envelope` to `path` using a `0o600` sibling `.tmp.<pid>` file,
-/// `sync_all()`, and `fs::rename()`.
+/// `sync_all()`, and `fs::rename()`. Refuses to overwrite symlinks or non-regular files.
 pub fn write_cache_envelope_atomic(
     envelope: &RamKevDiskCacheEnvelope,
     path: &Path,
 ) -> Result<(), KevError> {
+    let _ = reject_symlink_or_non_regular_if_exists(path, "RAM-KEV cache destination")?;
     let (tmp_path, file) = create_atomic_temp_file(path)?;
     let write_res: Result<(), KevError> = (|| {
         let mut writer = BufWriter::new(&file);

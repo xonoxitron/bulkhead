@@ -403,6 +403,12 @@ pub async fn run_metrics_accept_loop(
 ) {
     let local_addr = listener.local_addr().ok();
     let conn_sem = Arc::new(Semaphore::new(MAX_METRICS_CONNECTIONS));
+    if local_addr.is_some_and(|addr| !addr.ip().is_loopback()) {
+        warn!(
+            metrics_addr = ?local_addr,
+            "bulkhead HTTP observability server bound to non-loopback address; unauthenticated /metrics, /readyz?detail=1, and /events are exposed off-host — restrict access via Kubernetes NetworkPolicy or host firewall"
+        );
+    }
     info!(
         metrics_addr = ?local_addr,
         max_conns = MAX_METRICS_CONNECTIONS,

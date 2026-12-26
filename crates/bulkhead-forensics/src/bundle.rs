@@ -978,6 +978,52 @@ pub struct VerifiedForensicBundle {
     pub verified_entry_count: usize,
 }
 
+/// Read a regular `.tar.gz` archive file from disk with pre-open non-regular rejection
+/// (preventing FIFO open deadlocks) and strict byte ceiling enforcement (`<= max_bytes`).
+pub(crate) fn read_regular_archive_bounded(
+    archive_path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ForensicsError> {
+    let path_str = archive_path.display().to_string();
+    let path_meta =
+        fs::metadata(archive_path).map_err(|e| ForensicsError::io_path(path_str.clone(), e))?;
+    if !path_meta.is_file() {
+        return Err(ForensicsError::IntegrityViolation(format!(
+            "archive path `{path_str}` is not a regular file"
+        )));
+    }
+    if path_meta.len() > max_bytes {
+        return Err(ForensicsError::SizeLimitExceeded {
+            actual: path_meta.len(),
+            limit: max_bytes,
+        });
+    }
+
+    let file =
+        File::open(archive_path).map_err(|e| ForensicsError::io_path(path_str.clone(), e))?;
+    let open_meta = file
+        .metadata()
+        .map_err(|e| ForensicsError::io_path(path_str.clone(), e))?;
+    if !open_meta.is_file() {
+        return Err(ForensicsError::IntegrityViolation(format!(
+            "archive path `{path_str}` is not a regular file"
+        )));
+    }
+
+    let cap = usize::try_from(open_meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| ForensicsError::io_path(path_str, e))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(ForensicsError::SizeLimitExceeded {
+            actual: bytes.len() as u64,
+            limit: max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
 /// Verify a `.tar.gz` forensic bundle file on disk against `verifying_key`, proving zero
 /// post-capture tampering across the manifest, BLAKE3 Merkle root, EU CRA bundle, OCSF DSSE
 /// envelope, causal subgraph, and all captured evidence blobs.
@@ -985,8 +1031,7 @@ pub fn verify_forensic_bundle(
     archive_path: &Path,
     verifying_key: &VerifyingKey,
 ) -> Result<VerifiedForensicBundle, ForensicsError> {
-    let bytes = fs::read(archive_path)
-        .map_err(|e| ForensicsError::io_path(archive_path.display().to_string(), e))?;
+    let bytes = read_regular_archive_bounded(archive_path, DEFAULT_MAX_VERIFY_DECOMPRESSED_BYTES)?;
     verify_forensic_bundle_bytes(&bytes, verifying_key)
 }
 
@@ -1088,8 +1133,7 @@ pub fn extract_and_verify_forensic_bundle(
     dest_dir: &Path,
     verifying_key: &VerifyingKey,
 ) -> Result<VerifiedForensicBundle, ForensicsError> {
-    let bytes = fs::read(archive_path)
-        .map_err(|e| ForensicsError::io_path(archive_path.display().to_string(), e))?;
+    let bytes = read_regular_archive_bounded(archive_path, DEFAULT_MAX_VERIFY_DECOMPRESSED_BYTES)?;
     let entry_map = read_tar_gz_bounded(&bytes, DEFAULT_MAX_VERIFY_DECOMPRESSED_BYTES)?;
     let verified = verify_entry_map(&entry_map, verifying_key)?;
 

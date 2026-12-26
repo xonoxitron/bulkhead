@@ -121,7 +121,7 @@ pub fn load_forensic_bundle_for_analysis(
             Some(vk) => verify_forensic_snapshot_dir(path, vk).map(LoadedForensicBundle::from),
             None => load_snapshot_dir_unverified(path, DEFAULT_MAX_VERIFY_DECOMPRESSED_BYTES),
         }
-    } else {
+    } else if meta.is_file() {
         match verifying_key {
             Some(vk) => verify_forensic_bundle(path, vk).map(LoadedForensicBundle::from),
             None => {
@@ -133,6 +133,11 @@ pub fn load_forensic_bundle_for_analysis(
                 )
             }
         }
+    } else {
+        Err(ForensicsError::IntegrityViolation(format!(
+            "forensic bundle path `{}` is neither a regular file nor a snapshot directory",
+            path.display()
+        )))
     }
 }
 
@@ -168,19 +173,7 @@ pub fn load_forensic_bundle_bytes_for_analysis_with_limit(
 }
 
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ForensicsError> {
-    let file =
-        File::open(path).map_err(|e| ForensicsError::io_path(path.display().to_string(), e))?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| ForensicsError::io_path(path.display().to_string(), e))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(ForensicsError::SizeLimitExceeded {
-            actual: bytes.len() as u64,
-            limit: max_bytes,
-        });
-    }
-    Ok(bytes)
+    crate::bundle::read_regular_archive_bounded(path, max_bytes)
 }
 
 fn load_snapshot_dir_unverified(
@@ -3618,5 +3611,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    // =========================================================================
+    // Test 18: FIFO non-blocking rejection & pre-read archive size bound
+    // =========================================================================
+    #[cfg(unix)]
+    #[test]
+    fn forensics_bundle_loaders_reject_fifo_without_blocking_and_enforce_size_limit() {
+        use std::process::Command;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let fifo = tmp.path().join("hang.tar.gz");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let vk = SigningKey::from_bytes(&[0x44; 32]).verifying_key();
+        let extract_dir = tmp.path().join("extract");
+
+        assert!(matches!(
+            load_forensic_bundle_for_analysis(&fifo, None),
+            Err(ForensicsError::IntegrityViolation(_))
+        ));
+        assert!(matches!(
+            load_forensic_bundle_for_analysis(&fifo, Some(&vk)),
+            Err(ForensicsError::IntegrityViolation(_))
+        ));
+        assert!(matches!(
+            verify_forensic_bundle(&fifo, &vk),
+            Err(ForensicsError::IntegrityViolation(_))
+        ));
+        assert!(matches!(
+            crate::extract_and_verify_forensic_bundle(&fifo, &extract_dir, &vk),
+            Err(ForensicsError::IntegrityViolation(_))
+        ));
+
+        // Bounded archive reader enforces strict byte cap before reading full file into memory.
+        let oversized = tmp.path().join("oversized.tar.gz");
+        fs::write(&oversized, vec![0u8; 256]).expect("write oversized");
+        let err = crate::bundle::read_regular_archive_bounded(&oversized, 64)
+            .expect_err("must reject > limit");
+        assert!(matches!(
+            err,
+            ForensicsError::SizeLimitExceeded {
+                actual: 256,
+                limit: 64
+            }
+        ));
     }
 }

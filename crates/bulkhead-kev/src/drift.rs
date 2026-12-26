@@ -561,11 +561,58 @@ pub fn load_host_baseline_json(
     })
 }
 
+/// Reject symlinks and non-regular files before opening or overwriting a baseline path.
+fn check_baseline_path_regular_if_exists(
+    path: &Path,
+    purpose: &str,
+) -> Result<Option<fs::Metadata>, KevError> {
+    let path_str = path.display().to_string();
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(KevError::Io {
+                path: path_str,
+                source,
+            });
+        }
+    };
+    let ft = lmeta.file_type();
+    if ft.is_symlink() {
+        return Err(KevError::Io {
+            path: path_str,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink for {purpose}"),
+            ),
+        });
+    }
+    if !ft.is_file() {
+        return Err(KevError::Io {
+            path: path_str,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular file (FIFO/directory/device) for {purpose}"),
+            ),
+        });
+    }
+    Ok(Some(lmeta))
+}
+
 /// Load a [`HostLibraryBaseline`] from `path` (bounded to [`MAX_BASELINE_FILE_BYTES`]), accepting
 /// either a native baseline file or saved `bulkhead ram-kev --json` output containing
-/// `host_inventory`.
+/// `host_inventory`. Refuses symlinks and non-regular files (e.g., FIFOs) before opening.
 pub fn load_host_baseline_file(path: &Path) -> Result<HostLibraryBaseline, KevError> {
     let path_str = path.display().to_string();
+    let Some(lmeta) = check_baseline_path_regular_if_exists(path, "host library baseline")? else {
+        return Err(KevError::Io {
+            path: path_str,
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "host library baseline file not found",
+            ),
+        });
+    };
     let file = File::open(path).map_err(|source| KevError::Io {
         path: path_str.clone(),
         source,
@@ -575,11 +622,29 @@ pub fn load_host_baseline_file(path: &Path) -> Result<HostLibraryBaseline, KevEr
         source,
     })?;
     if !meta.is_file() {
-        return Err(KevError::InvalidBaseline {
+        return Err(KevError::Io {
             path: path_str,
-            reason: "baseline path is not a regular file".to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "baseline path is not a regular file",
+            ),
         });
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
+            return Err(KevError::Io {
+                path: path_str,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "baseline file changed identity between lstat and open (possible TOCTOU symlink swap)",
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
     if meta.len() > MAX_BASELINE_FILE_BYTES {
         return Err(KevError::InvalidBaseline {
             path: path_str,
@@ -615,12 +680,13 @@ pub fn load_host_baseline_file(path: &Path) -> Result<HostLibraryBaseline, KevEr
     load_host_baseline_json(&text, &path_str)
 }
 
-/// Atomically persist `baseline` as pretty-printed JSON via sibling temp file, `sync_all()`, and
-/// `fs::rename()`.
+/// Atomically persist `baseline` as pretty-printed JSON via `0o600` sibling temp file,
+/// `sync_all()`, and `fs::rename()`. Refuses to overwrite symlinks or non-regular files.
 pub fn save_host_baseline_file(
     baseline: &HostLibraryBaseline,
     path: &Path,
 ) -> Result<(), KevError> {
+    let _ = check_baseline_path_regular_if_exists(path, "host library baseline destination")?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -647,11 +713,14 @@ pub fn save_host_baseline_file(
             format!(".{base_name}.tmp.{pid}.{seq}")
         };
         let tmp_path = parent.join(tmp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
             Ok(file) => {
                 tmp_pair = Some((tmp_path, file));
                 break;

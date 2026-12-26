@@ -798,3 +798,43 @@ fn cli_v03_serve_ebpf_mode_strict_fails_closed_and_userspace_succeeds() {
     assert_eq!(json["ebpf_mode"], "userspace");
     assert_eq!(json["ebpf_effective_tier"], "USERSPACE_ONLY");
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_v03_security_ram_kev_and_forensics_reject_symlinks_and_fifos_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Symlinked `--cache-file` MUST fail closed (non-zero exit) and NEVER overwrite victim!
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"PROTECTED_TARGET").expect("write victim");
+    let link_cache = tmp.path().join("link.cache");
+    symlink(&victim, &link_cache).expect("symlink");
+
+    assert_fails(&[
+        "ram-kev",
+        "--self",
+        "--cache-file",
+        link_cache.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(
+        fs::read(&victim).expect("read victim"),
+        b"PROTECTED_TARGET",
+        "symlink target must remain intact"
+    );
+
+    // 2. FIFOs passed to `--cache-file`, `--diff`, and `forensics timeline` MUST fail immediately (no hang!).
+    let fifo = tmp.path().join("test.fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo")
+        .success());
+    let fifo_s = fifo.to_str().expect("utf8");
+
+    assert_fails(&["ram-kev", "--self", "--cache-file", fifo_s, "--json"]);
+    assert_fails(&["ram-kev", "--self", "--diff", fifo_s, "--json"]);
+    assert_fails(&["forensics", "timeline", fifo_s, "--format", "json"]);
+}
