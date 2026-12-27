@@ -12,7 +12,7 @@
 | **Zero Ring-0 SPOF** | Runs strictly through the Linux kernel eBPF verifier (`CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`) with read-only rootfs. Zero out-of-tree `.ko` kernel drivers. |
 | **Zero Runtime LLMs** | Every detection, causal graph update, Dinic min-cut solve, shadow-replay verification, and watchdog decision runs in deterministic Rust/eBPF (`<5 ms` fence, `~180 ms` cut, `0%` token cost). |
 | **Zero Attacker-Controllable Outage Levers** | Hard collateral blast cap ($B_{\max}$), immutable shared-daemon pools ($w = \infty$), 70%-watermark per-cgroup ringbuf backpressure, and authenticated-cohort-only `.bee` watchdogs. |
-| **Open Cross-Plane Composition** | Interoperates natively across the 5-tool `xonoxitron` Sovereign Cyberdefense Suite: **BORESIGHT** (offline KEV catalogs & OCSF enrichment), **IRONFORGE** (`BuildTrustBundle/v1`, `ObservedEdgeV1`), **CAISSON** (signed `EnvoyWasm` `.bee` shields & `EuCraIncidentBundleV1` reproducers), and **CAPLOCK** (16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`). |
+| **Open Cross-Plane Composition** | Interoperates natively across the Unified 7-Tool `xonoxitron` Cybersecurity Suite: **ASMIE** & **METAMORPH** (strictly outside the zero-LLM defense TCB; local inference & authorized purple-team chains/Stage H detections), **BORESIGHT** (offline KEV catalogs & OCSF enrichment), **IRONFORGE** (`BuildTrustBundle/v1`, `ObservedEdgeV1`), **CAISSON** (signed `EnvoyWasm` `.bee` shields & `EuCraIncidentBundleV1` reproducers), and **CAPLOCK** (16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`). |
 
 ---
 
@@ -67,14 +67,18 @@ flowchart TB
     F -->|"Signed EuCraIncidentBundleV1"| CS
 ```
 
-### 2.1 Unified 5-Tool `xonoxitron` Sovereign Cyberdefense Suite
+### 2.1 Unified 7-Tool `xonoxitron` Cybersecurity Suite
 
 ```mermaid
 flowchart TB
-    BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, 15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM Enricher"]
+    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
+        AS["ASMIE (v0.4.1, MIT) - Bare-Metal Assembly/C99 LLM Substrate (2.9KB MCU to 671B MoE, :11434 Sidecar)"]
+        BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Recon, Int8 Vectors & SARIF/SBOM/OCSF Enricher"]
+        MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research, Variant Hunting & PoV Factory"]
+    end
 
-    subgraph BUILD["Pre-Deploy & Out-of-Band Synthesis Planes (0% Runtime Tax, 0 Runtime LLMs)"]
-        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1"]
+    subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog SBM/v1, ProofLock, BuildTrustBundle/v1"]
         CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
     end
 
@@ -85,10 +89,18 @@ flowchart TB
 
     OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
 
+    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA)"| BS
+    AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
+    BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
     BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
     BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
     BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
     BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
+    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
+    CL -.->|"Zero-Trust L7 Broker & FIDES Sandboxing"| AS
+    CL -.->|"L7 Broker & FIDES Sandboxing"| MM
+    MM -.->|"Authorized Purple-Team Chains & Stage H Detections"| BH
 
     OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
     OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
@@ -116,7 +128,7 @@ flowchart TB
 - **Kernel Compatibility & Fallback:** Primary enforcement targets Linux `5.7+` with `CONFIG_BPF_LSM=y` and BTF CO-RE (verified via `46/46` `bpf/verifier_audit.py` checks across `no-vmlinux` & `vmlinux.h` builds, including `.BTF.ext` relocation audits). Controlled via `--ebpf-mode auto|strict|userspace` (`strict` fails closed on missing kernel prerequisites; `auto` degrades cleanly to userspace `/proc` + UDS).
 
 ### 3.2 `bulkhead-protocol` — Canonical Open Wire Contracts
-Defines zero-copy and canonical JSON types shared across the entire 5-tool suite:
+Defines zero-copy and canonical JSON types shared across the Unified 7-Tool suite:
 - Fixed **64-byte `#[repr(C, align(8))] CausalEdge`** mapping 1:1 to kernel ringbuf output and `X-Caplock-Lineage` bytes `0..13`.
 - **16-byte `X-Caplock-Lineage` (`LineageTaint/v1`)** parser/serializer with SipHash-2-4 `MAC12` tag validation (`flags[b4..15]`).
 - **`KillSignal/v1`** (`BULKHEAD` → `CAPLOCK` over `/run/caplock/control.sock` + mTLS gRPC, `<50 ms` global subtree revocation).
