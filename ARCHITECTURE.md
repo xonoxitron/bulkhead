@@ -12,7 +12,7 @@
 | **Zero Ring-0 SPOF** | Runs strictly through the Linux kernel eBPF verifier (`CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`) with read-only rootfs. Zero out-of-tree `.ko` kernel drivers. |
 | **Zero Runtime LLMs** | Every detection, causal graph update, Dinic min-cut solve, shadow-replay verification, and watchdog decision runs in deterministic Rust/eBPF (`<5 ms` fence, `~180 ms` cut, `0%` token cost). |
 | **Zero Attacker-Controllable Outage Levers** | Hard collateral blast cap ($B_{\max}$), immutable shared-daemon pools ($w = \infty$), 70%-watermark per-cgroup ringbuf backpressure, and authenticated-cohort-only `.bee` watchdogs. |
-| **Open Cross-Plane Composition** | Interoperates natively with **IRONFORGE** (`BuildTrustBundle/v1`, `ObservedEdge`) and **CAPLOCK** (16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`) over Apache-2.0 wire contracts. |
+| **Open Cross-Plane Composition** | Interoperates natively across the 5-tool `xonoxitron` Sovereign Cyberdefense Suite: **BORESIGHT** (offline KEV catalogs & OCSF enrichment), **IRONFORGE** (`BuildTrustBundle/v1`, `ObservedEdgeV1`), **CAISSON** (signed `EnvoyWasm` `.bee` shields & `EuCraIncidentBundleV1` reproducers), and **CAPLOCK** (16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`). |
 
 ---
 
@@ -49,17 +49,61 @@ flowchart TB
     end
 
     subgraph Mesh["Peer Planes & Telemetry"]
+        BS["BORESIGHT\nOffline KEV Catalog & OCSF Enrich"]
         IF["IRONFORGE\nBuildTrustBundle/v1"]
+        CS["CAISSON\nSigned EnvoyWasm .bee Capsules"]
         CL["CAPLOCK\nKillSignal/v1 · ContainmentTrigger/v1"]
         SIEM["SIEM / OTel / DFIR Vault"]
     end
 
+    BS -->|"KevCatalog JSON"| K
     IF -->|"expected_service_edges + shared_daemon_profile"| G
     IF -->|"kev_symbol_map + elf_build_ids"| K
+    CS -->|"EnvoyWasm .bee (ttl<=14d)"| K
     CL -->|"ContainmentTrigger/v1 (/run/bulkhead/trigger.sock)"| C
     C -->|"KillSignal/v1 (/run/caplock/control.sock)"| CL
     G -->|"Signed OCSF CausalSubgraph"| SIEM
     F -->|"OCSF ObservedEdge + Reproducer"| IF
+    F -->|"Signed EuCraIncidentBundleV1"| CS
+```
+
+### 2.1 Unified 5-Tool `xonoxitron` Sovereign Cyberdefense Suite
+
+```mermaid
+flowchart TB
+    BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, 15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM Enricher"]
+
+    subgraph BUILD["Pre-Deploy & Out-of-Band Synthesis Planes (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1"]
+        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+    end
+
+    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
+        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    end
+
+    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+
+    BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
+    BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
+    BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
+    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+
+    OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
+    OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
+    OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
+    IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
+    CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
+    CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
+
+    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
+    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
+    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
 ```
 
 ---
@@ -72,7 +116,7 @@ flowchart TB
 - **Kernel Compatibility & Fallback:** Primary enforcement targets Linux `5.7+` with `CONFIG_BPF_LSM=y` and BTF CO-RE (verified via `46/46` `bpf/verifier_audit.py` checks across `no-vmlinux` & `vmlinux.h` builds, including `.BTF.ext` relocation audits). Controlled via `--ebpf-mode auto|strict|userspace` (`strict` fails closed on missing kernel prerequisites; `auto` degrades cleanly to userspace `/proc` + UDS).
 
 ### 3.2 `bulkhead-protocol` — Canonical Open Wire Contracts
-Defines zero-copy and canonical JSON types shared across the entire 3-tool stack:
+Defines zero-copy and canonical JSON types shared across the entire 5-tool suite:
 - Fixed **64-byte `#[repr(C, align(8))] CausalEdge`** mapping 1:1 to kernel ringbuf output and `X-Caplock-Lineage` bytes `0..13`.
 - **16-byte `X-Caplock-Lineage` (`LineageTaint/v1`)** parser/serializer with SipHash-2-4 `MAC12` tag validation (`flags[b4..15]`).
 - **`KillSignal/v1`** (`BULKHEAD` → `CAPLOCK` over `/run/caplock/control.sock` + mTLS gRPC, `<50 ms` global subtree revocation).
@@ -105,9 +149,9 @@ Defines zero-copy and canonical JSON types shared across the entire 3-tool stack
   - Packages signed OCSF + `<24h` **EU CRA (Reg. 2024/2847)** evidence bundles, reconstructs chronological timelines + injection-safe Mermaid blast-radius diagrams (`bulkhead forensics timeline`), computes deterministic bundle diffs (`bulkhead forensics diff`), and emits sanitized `ObservedEdge` / reproducer artifacts back to `IRONFORGE`.
 
 ### 3.7 `bulkhead-kev` — Selective-Read Live RAM-KEV Profiler, Host Drift & Opt-In `.bee` Loader
-- **Selective-Read RAM-KEV Reachability & Drift:** Uses a pure safe Rust (`#![forbid(unsafe_code)]`) bounded `Seek+Read` ELF64/32 parser (`98.4%` disk I/O reduction, supporting binaries up to `2 GiB`), parallel zero-alloc byte `/proc/<pid>/maps` scanning, atomic BLAKE3-verified `--cache-file` persistence, and `--save-baseline` / `--diff` host library drift detection (`NT_GNU_BUILD_ID`, `DT_NEEDED`, `(deleted)` & `/memfd:` execs) to prove live RAM reachability and eliminate **80%–100%** of static CVE noise.
-- **Opt-In Post-Disclosure `.bee` Shield Loader:** Loads signed OCI shields (`application/vnd.bulkhead.bee.v1+tar`, strictly public CVE/KEV, `ttl_days <= 14`) only after passing:
-  1. Cryptographic signature & TPM 2.0 keyring policy verification;
+- **Selective-Read RAM-KEV Reachability, `BORESIGHT` KEV Catalog Interop & Drift:** Uses a pure safe Rust (`#![forbid(unsafe_code)]`) bounded `Seek+Read` ELF64/32 parser (`98.4%` disk I/O reduction, supporting binaries up to `2 GiB`), parallel zero-alloc byte `/proc/<pid>/maps` scanning, atomic BLAKE3-verified `--cache-file` persistence, optional `BORESIGHT` `KevCatalog` provenance (`schema` / `source_engine`), and `--save-baseline` / `--diff` host library drift detection (`NT_GNU_BUILD_ID`, `DT_NEEDED`, `(deleted)` & `/memfd:` execs) to prove live RAM reachability and eliminate **80%–100%** of static CVE noise.
+- **Opt-In Post-Disclosure `.bee` Shield Loader (Static eBPF Templates + `CAISSON` `EnvoyWasm`):** Loads signed OCI shields (`application/vnd.bulkhead.bee.v1+tar`, strictly public CVE/KEV, `ttl_days <= 14`) while keeping RT-10 static-template-only eBPF admission 100% fail-closed by default (unconditionally rejecting raw `\x7fELF` / `\x00asm` on kernel backends). When explicitly opted in (`allow_verified_envoy_wasm = true` / `bulkhead shield verify --capsule <PATH> --allow-envoy-wasm`), verifies exact 2-entry regular-file `CAISSON` `EnvoyWasm` `.bee` tarballs (`manifest.json` + `shield.wasm`) through a pure-Rust zero-dependency Wasm MVP pre-admission validator (`\x00asm\x01\x00\x00\x00`, `<= 64 KiB`, zero `wasi_snapshot_preview1`/arbitrary host imports, allowlisted `env.proxy_*`/`env.memory` only, `<= 16` pages linear memory, no `start` section, no exception-handling `tag` section `id=13`). Admitted shields always begin in `Shadow` mode and still require:
+  1. Cryptographic signature (`verify_strict` over `b"bulkhead.bee.manifest/v1\0" || JCS(manifest)`) & BLAKE3 artifact commitment;
   2. **Authenticated-Cohort Shadow Replay** (`10k–50k` baseline requests from authenticated internal SPIFFE cohorts requiring `0.00%` benign divergence and `<5%` CPU);
   3. Continuous supervision by an **Authenticated-Cohort-Aware `<10 ms` Local Watchdog** that excludes expected `.bee` security-denial codes from SLA counters so unauthenticated attackers cannot remotely trip shields off.
 

@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bulkhead-daemon",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-forensics"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "bulkhead-graph",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-graph"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "bulkhead-protocol",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-kev"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "bulkhead-protocol",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-mincut"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bulkhead-graph",
  "bulkhead-protocol",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "bitflags",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-sniffer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "base64",

@@ -1311,7 +1311,10 @@ pub fn cmd_bench(opts: BenchOptions) -> Result<()> {
         ),
     );
 
-    print_section("RESULTS", "Measured v0.3.0 Performance");
+    print_section(
+        "RESULTS",
+        &format!("Measured v{} Performance", env!("CARGO_PKG_VERSION")),
+    );
     if let Some(ref g) = out.benchmarks.causal_graph_ingest {
         print_kv_ok(
             "CausalGraph Ingest",

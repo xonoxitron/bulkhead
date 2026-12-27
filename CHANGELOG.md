@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Opt-In `CAISSON` `EnvoyWasm` `.bee` Capsule Admission & Pure-Rust Wasm MVP Gate (`bulkhead-kev`, `bulkhead-cli`):**
+  - Preserved RT-10 default `reject_dynamic_bytecode` (unconditionally rejecting `\x7fELF`, `\x00asm`, `#!`, and Mach-O payloads on Linux kernel/static-template backends) 100% intact by default.
+  - Added strictly opt-in `BeeAdmissionConfig::{allow_verified_envoy_wasm, max_envoy_wasm_bytes}`, `BeeAdmissionVerifier::{verify_envoy_wasm_and_admit, verify_envoy_wasm_capsule_tar}`, `AdmittedEnvoyWasmShield`, `VerifiedWasmSummary`, and zero-dependency `#![forbid(unsafe_code)]` Wasm MVP pre-admission validator (`validate_envoy_wasm_mvp` / `validate_envoy_wasm_mvp_bytes`).
+  - Enforces exact Wasm v1 preamble (`\x00asm\x01\x00\x00\x00`), bounded checked-arithmetic LEB128 section walk (`<= 64 KiB`), zero `wasi_snapshot_preview1` / `wasi_unstable` / arbitrary host imports (ONLY allowlisted `env.proxy_*` and bounded `env.memory` `<= 16` pages), NO `start` section (`id == 8`), NO exception-handling `tag` section (`id == 13`), valid Proxy-Wasm/`CAISSON` ABI exports, exact 2-entry regular-file `.bee` tar (`manifest.json` + `shield.wasm` rejecting symlinks, directories, duplicates, extra entries, and path traversal), `BeeBackend::EnvoyWasm`, `1 <= ttl_days <= 14`, `max_cpu_overhead_pct <= 5.0`, `watchdog_detach_ms <= 10`, Ed25519 `verify_strict` over `b"bulkhead.bee.manifest/v1\0" || JCS(manifest)`, and `blake3(shield.wasm) == manifest.artifact_blake3`.
+  - Exposed `bulkhead shield verify --capsule <PATH> --pubkey <HEX> [--allow-envoy-wasm] [--now <UNIX_S>] [--json]` (failing closed without `--allow-envoy-wasm`, with symlink/FIFO/TOCTOU-safe bounded file reads, while keeping `<MANIFEST> --payload <PAYLOAD>` 100% backward-compatible).
+- **`BORESIGHT` Offline KEV Catalog Provenance Interop (`bulkhead-kev`, `bulkhead-cli`):** Added strictly optional `#[serde(default, skip_serializing_if = "Option::is_none")]` `schema` and `source_engine` fields (plus `#[serde(default)]` on `trusted_elf_build_ids`) on `KevCatalog` so `boresight export --target bulkhead-kev-catalog` loads cleanly into `bulkhead ram-kev --catalog` and surfaces `catalog_schema`/`catalog_source_engine` in `--json` without breaking any existing `v0.1`–`v0.3` catalog JSON.
+- **Unified 5-Tool Suite Alignment & Helm `v0.4.0`:** Bumped workspace crates (`Cargo.toml` / `Cargo.lock`, zero new external dependencies) and Kubernetes Helm chart (`deploy/helm/bulkhead/{Chart.yaml,values.yaml}`) to `0.4.0`, switched `bulkhead bench` section heading to dynamic `env!("CARGO_PKG_VERSION")`, and harmonized `README.md`, `ARCHITECTURE.md`, `docs/GETTING_STARTED.md`, and `llms.txt` with the 5-repository `xonoxitron` Sovereign Cyberdefense Suite (`BORESIGHT`, `IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`).
+- **Expanded Verification Suite (`412 -> 417` Tests, `46/46` eBPF CO-RE Checks):** Added comprehensive unit, CLI, and adversarial security tests covering valid 0-import and `env.proxy_*` `CAISSON` `EnvoyWasm` `.bee` capsules, fail-closed defaults, WASI/`start`/`tag`/`>64 KiB`/tampered/symlink/duplicate/extra-entry/path-traversal/`ttl_days > 14` rejections, RT-10 eBPF `\x00asm` rejection invariance, and `BORESIGHT` `KevCatalog` round-trips.
+
 ## [0.3.0] - 2026-12-26
 
 ### Performance
@@ -64,7 +76,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Hardened
 - Pass 2 deep corner-case hardening across all 8 crates and eBPF CO-RE templates: strict JCS non-finite float rejection, multi-`baggage`/duplicate-header smuggling defense, wildcard `..` path-traversal rejection, `u128` overflow-safe ringbuf backpressure, Dinic residual backflow & vertex-splitting `source ∩ sink` handling, Base64/UTF-8-safe JIT-LLM & `CHeaT` canary detection, canonical rootfs symlink confinement & `.bee` capsule tar deduplication, IEEE-754 exact watchdog/shadow-gate boundary checks, and POSIX-safe Docker BPF builds.
 
-[Unreleased]: https://github.com/xonoxitron/bulkhead/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/xonoxitron/bulkhead/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/xonoxitron/bulkhead/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/xonoxitron/bulkhead/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xonoxitron/bulkhead/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xonoxitron/bulkhead/releases/tag/v0.1.0

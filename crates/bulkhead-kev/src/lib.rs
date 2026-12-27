@@ -66,11 +66,14 @@ pub use shadow_gate::{
     ShadowTrafficSample, TrafficCohort,
 };
 pub use shield::{
-    build_bee_capsule_tar, compute_shield_id_hash, AdmittedBeeShield, BeeAdmissionConfig,
+    build_bee_capsule_tar, compute_shield_id_hash, validate_envoy_wasm_mvp,
+    validate_envoy_wasm_mvp_bytes, AdmittedBeeShield, AdmittedEnvoyWasmShield, BeeAdmissionConfig,
     BeeAdmissionVerifier, BeeEvalVerdict, BeeEvaluationInput, BeePredicateEvaluator,
     BeePredicateKind, BeeShieldLifecycle, BeeShieldParam, BeeStaticPredicateRule,
-    BeeStaticTemplateSpec, AF_INET6_U8, AF_INET_U8, BEE_MAX_CAPSULE_BYTES, BEE_MAX_MAP_ENTRIES,
-    BEE_SCAN_SLOTS, BEE_TEMPLATE_VERSION_V1, DEFAULT_BEE_DENY_STATUS_CODE,
+    BeeStaticTemplateSpec, VerifiedWasmSummary, AF_INET6_U8, AF_INET_U8,
+    ALLOWED_ENVOY_WASM_ENV_IMPORTS, BEE_MAX_CAPSULE_BYTES, BEE_MAX_ENVOY_WASM_BYTES,
+    BEE_MAX_ENVOY_WASM_MEMORY_PAGES, BEE_MAX_MAP_ENTRIES, BEE_SCAN_SLOTS, BEE_TEMPLATE_VERSION_V1,
+    DEFAULT_BEE_DENY_STATUS_CODE, REQUIRED_ENVOY_WASM_ABI_EXPORTS,
 };
 pub use watchdog::{
     AuthCohortWatchdog, BeeWatchdogCtrl, WatchdogConfig, WatchdogDetachEvent, WatchdogDetachReason,
@@ -1997,6 +2000,7 @@ mod tests {
         let strict_verifier = BeeAdmissionVerifier::with_config(BeeAdmissionConfig {
             require_kev_catalog_entry: true,
             max_clock_skew_secs: 60,
+            ..BeeAdmissionConfig::default()
         });
         assert!(matches!(
             strict_verifier.verify_and_compile(&non_kev, &artifact_bytes, &vk, now),
@@ -5943,5 +5947,742 @@ mod tests {
             inspect_elf_file(&fifo),
             Err(KevError::ElfParse { .. })
         ));
+    }
+
+    // =========================================================================
+    // v0.4.0 CAISSON EnvoyWasm .bee Admission, Wasm MVP Gate & BORESIGHT KEV Tests
+    // =========================================================================
+
+    fn push_leb_u32(out: &mut Vec<u8>, mut val: u32) {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_wasm_name(out: &mut Vec<u8>, name: &str) {
+        push_leb_u32(out, name.len() as u32);
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    fn push_wasm_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_leb_u32(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    /// Build a spec-compliant Wasm v1 MVP module with explicit imports, memory, exports,
+    /// optional `start` section, and optional `tag` (EH) section for deterministic testing.
+    fn build_synthetic_envoy_wasm(
+        imports: &[(&str, &str, u8)],
+        mem_limits: Option<(u8, u32, Option<u32>)>,
+        exports: &[(&str, u8, u32)],
+        include_start: bool,
+        include_tag: bool,
+        extra_custom_pad: usize,
+    ) -> Vec<u8> {
+        let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
+
+        // Section 1: Type — 1 empty function signature `() -> ()`
+        let type_sec = [0x01, 0x60, 0x00, 0x00];
+        push_wasm_section(&mut wasm, 1, &type_sec);
+
+        // Section 2: Import (optional)
+        if !imports.is_empty() {
+            let mut imp = Vec::new();
+            push_leb_u32(&mut imp, imports.len() as u32);
+            for &(module, field, kind) in imports {
+                push_wasm_name(&mut imp, module);
+                push_wasm_name(&mut imp, field);
+                imp.push(kind);
+                match kind {
+                    0x00 => push_leb_u32(&mut imp, 0), // type_idx 0
+                    0x02 => {
+                        // memory limits: min=1, max=8 pages
+                        imp.push(0x01);
+                        push_leb_u32(&mut imp, 1);
+                        push_leb_u32(&mut imp, 8);
+                    }
+                    0x03 => {
+                        imp.push(0x7f); // i32
+                        imp.push(0x00); // const
+                    }
+                    _ => push_leb_u32(&mut imp, 0),
+                }
+            }
+            push_wasm_section(&mut wasm, 2, &imp);
+        }
+
+        // Section 3: Function — 1 local function using type 0
+        let func_sec = [0x01, 0x00];
+        push_wasm_section(&mut wasm, 3, &func_sec);
+
+        // Section 5: Memory (optional)
+        if let Some((flags, min_p, max_p)) = mem_limits {
+            let mut mem = Vec::new();
+            push_leb_u32(&mut mem, 1);
+            mem.push(flags);
+            push_leb_u32(&mut mem, min_p);
+            if let Some(mx) = max_p {
+                push_leb_u32(&mut mem, mx);
+            }
+            push_wasm_section(&mut wasm, 5, &mem);
+        }
+
+        // Section 13: Tag / Exception Handling (optional adversarial injection)
+        if include_tag {
+            let tag_sec = [0x01, 0x00, 0x00];
+            push_wasm_section(&mut wasm, 13, &tag_sec);
+        }
+
+        // Section 7: Export (optional)
+        if !exports.is_empty() {
+            let mut exp = Vec::new();
+            push_leb_u32(&mut exp, exports.len() as u32);
+            for &(name, kind, idx) in exports {
+                push_wasm_name(&mut exp, name);
+                exp.push(kind);
+                push_leb_u32(&mut exp, idx);
+            }
+            push_wasm_section(&mut wasm, 7, &exp);
+        }
+
+        // Section 8: Start (optional adversarial injection)
+        if include_start {
+            let start_sec = [0x00];
+            push_wasm_section(&mut wasm, 8, &start_sec);
+        }
+
+        // Section 10: Code — 1 trivial function body `end`
+        let code_sec = [0x01, 0x02, 0x00, 0x0b];
+        push_wasm_section(&mut wasm, 10, &code_sec);
+
+        // Optional Custom section (id=0) for size-cap testing
+        if extra_custom_pad > 0 {
+            let mut custom = Vec::with_capacity(extra_custom_pad + 8);
+            push_wasm_name(&mut custom, "pad");
+            custom.resize(custom.len() + extra_custom_pad, 0x00);
+            push_wasm_section(&mut wasm, 0, &custom);
+        }
+
+        wasm
+    }
+
+    fn build_valid_caisson_envoy_wasm() -> Vec<u8> {
+        build_synthetic_envoy_wasm(
+            &[
+                ("env", "proxy_get_buffer_bytes", 0x00),
+                ("env", "proxy_get_header_map_value", 0x00),
+                ("env", "proxy_send_local_response", 0x00),
+                ("env", "proxy_continue_stream", 0x00),
+                ("env", "proxy_log", 0x00),
+            ],
+            Some((0x01, 1, Some(16))),
+            &[
+                ("proxy_abi_version_0_2_1", 0x00, 5),
+                ("proxy_on_request_headers", 0x00, 5),
+                ("memory", 0x02, 0),
+            ],
+            false,
+            false,
+            0,
+        )
+    }
+
+    fn build_signed_envoy_wasm_manifest(
+        sk: &SigningKey,
+        wasm_bytes: &[u8],
+        now: u64,
+    ) -> BeeShieldManifest {
+        let mut m = BeeShieldManifest {
+            schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+            shield_id: "bee-cve-2026-41022-caisson-envoy-v1".to_owned(),
+            cve_id: "CVE-2026-41022".to_owned(),
+            kev_catalog_entry: true,
+            disclosure_date: "2026-12-18".to_owned(),
+            target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            target_symbols: vec!["SSL_do_handshake".to_owned()],
+            target_elf_build_ids: vec!["4e9a11223344556677889900aabbccddeeff00f1".to_owned()],
+            enforcement_backend: BeeBackend::EnvoyWasm,
+            artifact_path: "shield.wasm".to_owned(),
+            artifact_blake3: bulkhead_protocol::blake3_digest_str(wasm_bytes),
+            predicate_summary: "CAISSON LangSec EnvoyWasm TLS ClientHello bound (<=4096B)"
+                .to_owned(),
+            expected_deny_status_codes: vec![400, 403],
+            shadow_gate_policy: BeeShadowPolicy {
+                min_auth_cohort_samples: 10_000,
+                max_benign_divergence_pct: 0.0,
+                max_cpu_overhead_pct: 1.5,
+                watchdog_detach_ms: 10,
+            },
+            issued_at: now.saturating_sub(60),
+            expires_at: now + 14 * 86_400 - 60,
+            ttl_days: 14,
+            publisher_id: "https://caisson.xonoxitron.dev/foundry".to_owned(),
+            sig: String::new(),
+        };
+        m.sign(sk).expect("sign EnvoyWasm manifest");
+        m
+    }
+
+    #[test]
+    fn v04_envoy_wasm_mvp_validator_accepts_valid_and_rejects_adversarial_modules() {
+        // 1. Valid CAISSON EnvoyWasm shield with allowlisted env.proxy_* + 16-page cap
+        let valid = build_valid_caisson_envoy_wasm();
+        let summary = validate_envoy_wasm_mvp(&valid).expect("valid EnvoyWasm MVP");
+        assert_eq!(summary.byte_len, valid.len());
+        assert_eq!(
+            summary.wasm_blake3,
+            bulkhead_protocol::blake3_digest_str(&valid)
+        );
+        assert_eq!(summary.imports.len(), 5);
+        assert!(summary
+            .imports
+            .contains(&"env.proxy_send_local_response".to_owned()));
+        assert!(summary
+            .exports
+            .contains(&"proxy_abi_version_0_2_1".to_owned()));
+        assert_eq!(summary.initial_memory_pages, Some(1));
+        assert_eq!(summary.max_memory_pages, Some(16));
+
+        // 2. Valid zero-import CAISSON EnvoyWasm shield (`caisson_inspect_frame` + `proxy_abi_version_0_2_1`)
+        let zero_import_caisson = build_synthetic_envoy_wasm(
+            &[],
+            Some((0x01, 1, Some(16))),
+            &[
+                ("memory", 0x02, 0),
+                ("caisson_inspect_frame", 0x00, 0),
+                ("proxy_abi_version_0_2_1", 0x00, 0),
+            ],
+            false,
+            false,
+            0,
+        );
+        let z_sum = validate_envoy_wasm_mvp(&zero_import_caisson)
+            .expect("zero-import CAISSON EnvoyWasm MVP valid");
+        assert!(z_sum.imports.is_empty());
+        assert!(z_sum.exports.contains(&"caisson_inspect_frame".to_owned()));
+        assert!(z_sum
+            .exports
+            .contains(&"proxy_abi_version_0_2_1".to_owned()));
+
+        // 3. Valid module importing bounded env.memory (1..=8 pages) + caisson_abi_v1 export
+        let imported_mem = build_synthetic_envoy_wasm(
+            &[("env", "memory", 0x02), ("env", "proxy_get_property", 0x00)],
+            None,
+            &[("caisson_abi_v1", 0x00, 1)],
+            false,
+            false,
+            0,
+        );
+        let imp_sum = validate_envoy_wasm_mvp(&imported_mem).expect("imported memory valid");
+        assert_eq!(imp_sum.initial_memory_pages, Some(1));
+        assert_eq!(imp_sum.max_memory_pages, Some(8));
+
+        // 3. Reject empty, short, and non-v1 preamble
+        assert!(validate_envoy_wasm_mvp(&[]).is_err());
+        assert!(validate_envoy_wasm_mvp(b"\x00asm\x01\x00").is_err());
+        assert!(validate_envoy_wasm_mvp(b"\x00asm\x02\x00\x00\x00").is_err());
+        assert!(validate_envoy_wasm_mvp(b"\x7fELF\x02\x01\x01\x00").is_err());
+
+        // 4. Reject > 64 KiB binary (65,536 bytes exact limit enforced)
+        let huge = build_synthetic_envoy_wasm(
+            &[],
+            Some((0x01, 1, Some(4))),
+            &[("proxy_abi_version_0_2_1", 0x00, 0)],
+            false,
+            false,
+            BEE_MAX_ENVOY_WASM_BYTES,
+        );
+        assert!(huge.len() > BEE_MAX_ENVOY_WASM_BYTES);
+        assert!(matches!(
+            validate_envoy_wasm_mvp(&huge),
+            Err(KevError::ShieldRejected(_))
+        ));
+        // Even if caller passes a bigger max_bytes, validator hard-clamps to 64 KiB!
+        assert!(matches!(
+            validate_envoy_wasm_mvp_bytes(&huge, BEE_MAX_ENVOY_WASM_BYTES * 2),
+            Err(KevError::ShieldRejected(_))
+        ));
+        assert!(validate_envoy_wasm_mvp_bytes(&valid, 0).is_err());
+
+        // 5. Reject WASI imports (`wasi_snapshot_preview1`, `wasi_unstable`) and arbitrary host imports
+        for (mod_name, field_name) in [
+            ("wasi_snapshot_preview1", "fd_write"),
+            ("wasi_snapshot_preview1", "proc_exit"),
+            ("wasi_unstable", "path_open"),
+            ("host", "execve"),
+            ("env", "proxy_http_call"),
+            ("env", "proxy_grpc_call"),
+            ("env", "system"),
+        ] {
+            let bad_imp = build_synthetic_envoy_wasm(
+                &[(mod_name, field_name, 0x00)],
+                Some((0x01, 1, Some(4))),
+                &[("proxy_abi_version_0_2_1", 0x00, 1)],
+                false,
+                false,
+                0,
+            );
+            assert!(
+                matches!(
+                    validate_envoy_wasm_mvp(&bad_imp),
+                    Err(KevError::ShieldRejected(_))
+                ),
+                "expected `{mod_name}.{field_name}` import to be rejected"
+            );
+        }
+
+        // 6. Reject wrong import kind (`env.proxy_log` as global 0x03, `env.memory` as func 0x00)
+        let bad_kind_fn = build_synthetic_envoy_wasm(
+            &[("env", "proxy_log", 0x03)],
+            None,
+            &[("proxy_abi_version_0_2_1", 0x00, 0)],
+            false,
+            false,
+            0,
+        );
+        assert!(validate_envoy_wasm_mvp(&bad_kind_fn).is_err());
+        let bad_kind_mem = build_synthetic_envoy_wasm(
+            &[("env", "memory", 0x00)],
+            None,
+            &[("proxy_abi_version_0_2_1", 0x00, 0)],
+            false,
+            false,
+            0,
+        );
+        assert!(validate_envoy_wasm_mvp(&bad_kind_mem).is_err());
+
+        // 7. Reject `start` section (id=8) and exception-handling `tag` section (id=13)
+        let with_start = build_synthetic_envoy_wasm(
+            &[],
+            Some((0x01, 1, Some(4))),
+            &[("proxy_abi_version_0_2_1", 0x00, 0)],
+            true,
+            false,
+            0,
+        );
+        assert!(matches!(
+            validate_envoy_wasm_mvp(&with_start),
+            Err(KevError::ShieldRejected(_))
+        ));
+        let with_tag = build_synthetic_envoy_wasm(
+            &[],
+            Some((0x01, 1, Some(4))),
+            &[("proxy_abi_version_0_2_1", 0x00, 0)],
+            false,
+            true,
+            0,
+        );
+        assert!(matches!(
+            validate_envoy_wasm_mvp(&with_tag),
+            Err(KevError::ShieldRejected(_))
+        ));
+
+        // 8. Reject linear memory exceeding 16 pages (1 MiB), min > max, threads (0x03), memory64 (0x04),
+        //    and importing + defining a second linear memory
+        for bad_mem in [
+            (0x00, 17, None),
+            (0x01, 1, Some(17)),
+            (0x01, 8, Some(4)),
+            (0x03, 1, Some(4)),
+            (0x04, 1, None),
+        ] {
+            let m = build_synthetic_envoy_wasm(
+                &[],
+                Some(bad_mem),
+                &[("proxy_abi_version_0_2_1", 0x00, 0)],
+                false,
+                false,
+                0,
+            );
+            assert!(
+                validate_envoy_wasm_mvp(&m).is_err(),
+                "expected bad memory limits {bad_mem:?} to be rejected"
+            );
+        }
+        let dual_mem = build_synthetic_envoy_wasm(
+            &[("env", "memory", 0x02)],
+            Some((0x01, 1, Some(4))),
+            &[("proxy_abi_version_0_2_1", 0x00, 0)],
+            false,
+            false,
+            0,
+        );
+        assert!(validate_envoy_wasm_mvp(&dual_mem).is_err());
+
+        // 9. Reject missing Proxy-Wasm/CAISSON ABI export, duplicate export, and tag export (0x04)
+        let no_abi_export = build_synthetic_envoy_wasm(
+            &[],
+            Some((0x01, 1, Some(4))),
+            &[("unrelated_fn", 0x00, 0)],
+            false,
+            false,
+            0,
+        );
+        assert!(validate_envoy_wasm_mvp(&no_abi_export).is_err());
+
+        let dup_export = build_synthetic_envoy_wasm(
+            &[],
+            None,
+            &[
+                ("proxy_abi_version_0_2_1", 0x00, 0),
+                ("proxy_abi_version_0_2_1", 0x00, 0),
+            ],
+            false,
+            false,
+            0,
+        );
+        assert!(validate_envoy_wasm_mvp(&dup_export).is_err());
+
+        let tag_export = build_synthetic_envoy_wasm(
+            &[],
+            None,
+            &[("proxy_abi_version_0_2_1", 0x00, 0), ("eh_tag", 0x04, 0)],
+            false,
+            false,
+            0,
+        );
+        assert!(validate_envoy_wasm_mvp(&tag_export).is_err());
+
+        // 10. Reject duplicate Import section, unknown section id=14, truncated section, and LEB overflow
+        let mut dup_imp_sec = b"\x00asm\x01\x00\x00\x00".to_vec();
+        push_wasm_section(&mut dup_imp_sec, 2, &[0x00]);
+        push_wasm_section(&mut dup_imp_sec, 2, &[0x00]);
+        push_wasm_section(
+            &mut dup_imp_sec,
+            7,
+            &[
+                0x01, 0x0e, b'c', b'a', b'i', b's', b's', b'o', b'n', b'_', b'a', b'b', b'i', b'_',
+                b'v', b'1', 0x00, 0x00,
+            ],
+        );
+        assert!(validate_envoy_wasm_mvp(&dup_imp_sec).is_err());
+
+        let mut unknown_sec = valid.clone();
+        push_wasm_section(&mut unknown_sec, 14, &[0x00]);
+        assert!(validate_envoy_wasm_mvp(&unknown_sec).is_err());
+
+        let truncated = &valid[..valid.len() - 2];
+        assert!(validate_envoy_wasm_mvp(truncated).is_err());
+
+        let leb_overflow = b"\x00asm\x01\x00\x00\x00\x00\x80\x80\x80\x80\x10";
+        assert!(validate_envoy_wasm_mvp(leb_overflow).is_err());
+    }
+
+    #[test]
+    fn v04_envoy_wasm_bee_capsule_admission_and_fail_closed_guardrails() {
+        let sk = signing_key(0x66);
+        let vk = sk.verifying_key();
+        let wrong_vk = signing_key(0x77).verifying_key();
+        let now = 1_798_234_900;
+
+        let wasm = build_valid_caisson_envoy_wasm();
+        let manifest = build_signed_envoy_wasm_manifest(&sk, &wasm, now);
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json");
+        let valid_tar = build_bee_capsule_tar(&manifest, &wasm).expect("build EnvoyWasm .bee tar");
+
+        // 1. Default verifier (allow_verified_envoy_wasm == false) MUST FAIL CLOSED everywhere!
+        let default_verifier = BeeAdmissionVerifier::new();
+        assert!(matches!(
+            default_verifier.verify_envoy_wasm_capsule_tar(&valid_tar, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+        assert!(matches!(
+            default_verifier.verify_envoy_wasm_and_admit(&manifest, &wasm, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+        // Default RT-10 static-template tar/compile paths ALSO unconditionally reject `\x00asm`!
+        assert!(matches!(
+            default_verifier.verify_capsule_tar(&valid_tar, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+        assert!(matches!(
+            default_verifier.verify_and_compile(&manifest, &wasm, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+
+        // 2. Opt-in EnvoyWasm verifier ADMITS valid 2-entry CAISSON capsule in `Shadow` mode!
+        let opt_in_verifier = BeeAdmissionVerifier::with_config(BeeAdmissionConfig {
+            allow_verified_envoy_wasm: true,
+            ..BeeAdmissionConfig::default()
+        });
+        let mut admitted = opt_in_verifier
+            .verify_envoy_wasm_capsule_tar(&valid_tar, &vk, now)
+            .expect("valid EnvoyWasm .bee tar admitted with opt-in");
+        assert_eq!(admitted.lifecycle, BeeShieldLifecycle::Shadow);
+        assert_eq!(admitted.manifest.enforcement_backend, BeeBackend::EnvoyWasm);
+        assert_eq!(admitted.wasm_summary.byte_len, wasm.len());
+        assert_eq!(
+            admitted.shield_id_hash,
+            compute_shield_id_hash(&manifest.shield_id)
+        );
+        admitted.promote_to_enforcing();
+        assert_eq!(admitted.lifecycle, BeeShieldLifecycle::Enforcing);
+        admitted.detach();
+        assert_eq!(admitted.lifecycle, BeeShieldLifecycle::Detached);
+        admitted.mark_rejected();
+        assert_eq!(admitted.lifecycle, BeeShieldLifecycle::Rejected);
+
+        // 3. RT-10 INVARIANT: Even with `allow_verified_envoy_wasm = true`, eBPF backends NEVER
+        //    accept `\x00asm` Wasm bytecode!
+        let mut ebpf_with_wasm = manifest.clone();
+        ebpf_with_wasm.enforcement_backend = BeeBackend::EbpfLsm;
+        ebpf_with_wasm.sign(&sk).expect("re-sign");
+        let ebpf_wasm_tar = build_bee_capsule_tar(&ebpf_with_wasm, &wasm).expect("tar");
+        assert!(matches!(
+            opt_in_verifier.verify_and_compile(&ebpf_with_wasm, &wasm, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+        assert!(matches!(
+            opt_in_verifier.verify_capsule_tar(&ebpf_wasm_tar, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&ebpf_wasm_tar, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+
+        // 4. Reject EnvoyWasm manifest carrying JSON static-template in default verify_and_compile
+        let (_spec, json_spec_bytes) = build_valid_openssl_spec();
+        let mut envoy_json_manifest = build_signed_envoy_wasm_manifest(&sk, &json_spec_bytes, now);
+        envoy_json_manifest.artifact_path = "shield.template.json".to_owned();
+        envoy_json_manifest.sign(&sk).expect("re-sign");
+        assert!(matches!(
+            default_verifier.verify_and_compile(&envoy_json_manifest, &json_spec_bytes, &vk, now),
+            Err(KevError::ShieldRejected(_))
+        ));
+
+        // 5. Reject tampered shield.wasm (BLAKE3 mismatch), wrong key, expired, and ttl_days > 14
+        let mut tampered_wasm = wasm.clone();
+        if let Some(last) = tampered_wasm.last_mut() {
+            *last ^= 0xff;
+        }
+        let tampered_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "shield.wasm",
+                b'0',
+                tampered_wasm.len() as u64,
+                &tampered_wasm,
+            ),
+        ]);
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&tampered_tar, &vk, now),
+            Err(KevError::ArtifactDigestMismatch { .. })
+        ));
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&valid_tar, &wrong_vk, now),
+            Err(KevError::Protocol(ProtocolError::InvalidSignature))
+        ));
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&valid_tar, &vk, manifest.expires_at + 1),
+            Err(KevError::Protocol(ProtocolError::BeePolicyViolation(_)))
+        ));
+
+        let mut bad_ttl = manifest.clone();
+        bad_ttl.ttl_days = 15;
+        let bad_ttl_tar = build_bee_capsule_tar(&bad_ttl, &wasm).expect("tar");
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&bad_ttl_tar, &vk, now),
+            Err(KevError::Protocol(ProtocolError::BeePolicyViolation(_)))
+        ));
+
+        // 6. Reject extra tar entry, directory entry, symlink entry, duplicate entry, path traversal
+        let extra_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            ("shield.wasm", b'0', wasm.len() as u64, &wasm),
+            ("bonus.txt", b'0', 4, b"evil"),
+        ]);
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&extra_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        let dir_tar = build_raw_tar_capsule(&[
+            ("subdir/", b'5', 0, b""),
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            ("shield.wasm", b'0', wasm.len() as u64, &wasm),
+        ]);
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&dir_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        let symlink_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            ("shield.wasm", b'2', 0, b""),
+        ]);
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&symlink_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        let dup_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            (
+                "./manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+        ]);
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&dup_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        let trav_tar = build_raw_tar_capsule(&[
+            (
+                "manifest.json",
+                b'0',
+                manifest_bytes.len() as u64,
+                &manifest_bytes,
+            ),
+            ("../shield.wasm", b'0', wasm.len() as u64, &wasm),
+        ]);
+        assert!(matches!(
+            opt_in_verifier.verify_envoy_wasm_capsule_tar(&trav_tar, &vk, now),
+            Err(KevError::InvalidCapsule(_))
+        ));
+
+        // 7. Reject WASI import, start section, and >64 KiB Wasm even when validly Ed25519-signed!
+        for hostile_wasm in [
+            build_synthetic_envoy_wasm(
+                &[("wasi_snapshot_preview1", "fd_write", 0x00)],
+                Some((0x01, 1, Some(4))),
+                &[("proxy_abi_version_0_2_1", 0x00, 1)],
+                false,
+                false,
+                0,
+            ),
+            build_synthetic_envoy_wasm(
+                &[],
+                Some((0x01, 1, Some(4))),
+                &[("proxy_abi_version_0_2_1", 0x00, 0)],
+                true,
+                false,
+                0,
+            ),
+            build_synthetic_envoy_wasm(
+                &[],
+                Some((0x01, 1, Some(4))),
+                &[("proxy_abi_version_0_2_1", 0x00, 0)],
+                false,
+                true,
+                0,
+            ),
+            build_synthetic_envoy_wasm(
+                &[],
+                Some((0x01, 1, Some(4))),
+                &[("proxy_abi_version_0_2_1", 0x00, 0)],
+                false,
+                false,
+                BEE_MAX_ENVOY_WASM_BYTES,
+            ),
+        ] {
+            let hm = build_signed_envoy_wasm_manifest(&sk, &hostile_wasm, now);
+            let htar = build_bee_capsule_tar(&hm, &hostile_wasm).expect("tar");
+            assert!(matches!(
+                opt_in_verifier.verify_envoy_wasm_capsule_tar(&htar, &vk, now),
+                Err(KevError::ShieldRejected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn v04_boresight_kev_catalog_interop_and_v03_backwards_compat() {
+        // 1. Exact BORESIGHT `bulkhead-kev-catalog` export payload (including extra metadata fields)
+        let boresight_json = r#"{
+            "schema": "xonoxitron.bulkhead.kev-catalog.v1",
+            "source_engine": "boresight/0.6.0",
+            "offline": true,
+            "generated_at": "2026-12-27T00:00:00Z",
+            "advisories": [
+                {
+                    "cve_id": "CVE-2024-2961",
+                    "kev_catalog_entry": true,
+                    "purl": "pkg:deb/ubuntu/glibc@2.39",
+                    "library_patterns": ["libc.so"],
+                    "vulnerable_symbols": ["iconv_open", "iconv"],
+                    "affected_build_ids": []
+                }
+            ],
+            "trusted_elf_build_ids": []
+        }"#;
+        let cat: KevCatalog =
+            serde_json::from_str(boresight_json).expect("parse BORESIGHT KevCatalog");
+        assert_eq!(
+            cat.schema.as_deref(),
+            Some("xonoxitron.bulkhead.kev-catalog.v1")
+        );
+        assert_eq!(cat.source_engine.as_deref(), Some("boresight/0.6.0"));
+        assert_eq!(cat.advisories.len(), 1);
+        assert_eq!(cat.advisories[0].cve_id, "CVE-2024-2961");
+
+        let roundtrip_str = serde_json::to_string(&cat).expect("serialize BORESIGHT catalog");
+        let roundtrip: KevCatalog = serde_json::from_str(&roundtrip_str).expect("re-parse");
+        assert_eq!(roundtrip, cat);
+
+        // Live evaluation on /proc/self works seamlessly with the BORESIGHT catalog
+        let profiler = RamKevProfiler::new();
+        let snap = profiler.inspect_self().expect("inspect_self");
+        let report = profiler.evaluate_reachability(&[snap], &cat, None);
+        assert_eq!(report.total_advisories_evaluated, 1);
+        assert!(report.finding_for_cve("CVE-2024-2961").is_some());
+
+        // 2. Existing v0.3.0 KevCatalog JSON (no schema / source_engine) loads cleanly and omits
+        //    the optional fields on re-serialization (zero wire breakage!)
+        let v03_json = r#"{
+            "advisories": [
+                {
+                    "cve_id": "CVE-2026-41022",
+                    "kev_catalog_entry": true,
+                    "purl": "pkg:deb/debian/openssl@3.0.11",
+                    "library_patterns": ["libssl.so"],
+                    "vulnerable_symbols": ["SSL_do_handshake"],
+                    "affected_build_ids": []
+                }
+            ],
+            "trusted_elf_build_ids": []
+        }"#;
+        let legacy: KevCatalog = serde_json::from_str(v03_json).expect("parse v0.3.0 catalog");
+        assert_eq!(legacy.schema, None);
+        assert_eq!(legacy.source_engine, None);
+        let legacy_out = serde_json::to_value(&legacy).expect("to_value");
+        assert!(legacy_out.get("schema").is_none());
+        assert!(legacy_out.get("source_engine").is_none());
     }
 }

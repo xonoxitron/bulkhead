@@ -14,12 +14,12 @@
 //!   compiles ONLY typed static-template specifications into bounded (`<= 8` slots) deterministic
 //!   [`BeePredicateEvaluator`] mirroring `bpf/bpfence_fsm.bpf.c`'s `struct bee_shield_param` ABI!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::net::Ipv4Addr;
 
 use bulkhead_protocol::{
-    blake3_digest_str, BeeShieldManifest, BEE_MAX_CPU_OVERHEAD_PCT, BEE_MAX_TTL_DAYS,
+    blake3_digest_str, BeeBackend, BeeShieldManifest, BEE_MAX_CPU_OVERHEAD_PCT, BEE_MAX_TTL_DAYS,
     BEE_MAX_WATCHDOG_DETACH_MS,
 };
 use ed25519_dalek::VerifyingKey;
@@ -39,6 +39,36 @@ pub const BEE_SCAN_SLOTS: usize = 8;
 
 /// Hard upper bound on `.bee` OCI tar capsule size (1 MiB) to prevent tar-bomb OOM.
 pub const BEE_MAX_CAPSULE_BYTES: usize = 1024 * 1024;
+
+/// Hard size ceiling (`64 KiB`) for opt-in `CAISSON`-compiled `EnvoyWasm` `.bee` shield binaries.
+pub const BEE_MAX_ENVOY_WASM_BYTES: usize = 65_536;
+
+/// Hard linear memory ceiling (`16` Wasm pages = `1 MiB`) for admitted `EnvoyWasm` `.bee` shields.
+pub const BEE_MAX_ENVOY_WASM_MEMORY_PAGES: u32 = 16;
+
+/// Allowlisted `env.*` host imports permitted inside `CAISSON`-compiled `EnvoyWasm` `.bee` shields.
+///
+/// Every `wasi_snapshot_preview1`, `wasi_unstable`, non-`env`, and outbound-network Proxy-Wasm
+/// host import (e.g., `proxy_http_call`) is unconditionally rejected.
+pub const ALLOWED_ENVOY_WASM_ENV_IMPORTS: &[&str] = &[
+    "proxy_get_buffer_bytes",
+    "proxy_get_header_map_value",
+    "proxy_send_local_response",
+    "proxy_continue_stream",
+    "proxy_log",
+    "proxy_get_property",
+    "memory",
+];
+
+/// Recognized Proxy-Wasm / `CAISSON` ABI export names (at least one must be exported by an
+/// admitted `EnvoyWasm` `.bee` shield).
+pub const REQUIRED_ENVOY_WASM_ABI_EXPORTS: &[&str] = &[
+    "proxy_abi_version_0_2_1",
+    "caisson_abi_v1",
+    "proxy_on_request_headers",
+    "proxy_on_downstream_data",
+    "proxy_on_request_body",
+];
 
 /// Default HTTP/RPC status code returned on a `.bee` shield denial when manifest leaves
 /// `expected_deny_status_codes` empty.
@@ -245,6 +275,14 @@ pub struct BeeAdmissionConfig {
     pub require_kev_catalog_entry: bool,
     /// Maximum tolerated forward clock skew (seconds) between `issued_at` and `now_unix_sec`.
     pub max_clock_skew_secs: u64,
+    /// Strictly opt-in gate enabling admission of `CAISSON`-compiled `EnvoyWasm` `.bee` shields.
+    ///
+    /// Defaults to `false` (fail-closed). Enabling this never relaxes RT-10 static-template-only
+    /// enforcement for Linux kernel backends (`EbpfLsm`, `EbpfXdp`, `JvmAgent`, `PythonPep669`).
+    pub allow_verified_envoy_wasm: bool,
+    /// Maximum permitted byte size of an `EnvoyWasm` `.bee` shield binary (defaults to
+    /// [`BEE_MAX_ENVOY_WASM_BYTES`] = `64 KiB`, and is hard-clamped to `<= 64 KiB`).
+    pub max_envoy_wasm_bytes: usize,
 }
 
 impl Default for BeeAdmissionConfig {
@@ -252,7 +290,60 @@ impl Default for BeeAdmissionConfig {
         Self {
             require_kev_catalog_entry: false,
             max_clock_skew_secs: 60,
+            allow_verified_envoy_wasm: false,
+            max_envoy_wasm_bytes: BEE_MAX_ENVOY_WASM_BYTES,
         }
+    }
+}
+
+/// Structural validation summary produced by [`validate_envoy_wasm_mvp_bytes`] for an
+/// `EnvoyWasm` `.bee` shield binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedWasmSummary {
+    /// Exact Wasm binary length in bytes (`8..=65_536`).
+    pub byte_len: usize,
+    /// Canonical `"blake3:<64-lowercase-hex>"` digest of the validated Wasm binary.
+    pub wasm_blake3: String,
+    /// Total number of Wasm sections parsed (including custom sections).
+    pub section_count: usize,
+    /// Allowlisted `env.<name>` host imports declared by the module.
+    pub imports: Vec<String>,
+    /// Exported symbol names declared by the module.
+    pub exports: Vec<String>,
+    /// Declared initial linear memory size in 64 KiB Wasm pages (if present).
+    pub initial_memory_pages: Option<u32>,
+    /// Declared maximum linear memory size in 64 KiB Wasm pages (if bounded).
+    pub max_memory_pages: Option<u32>,
+}
+
+/// Cryptographically and structurally admitted post-disclosure `EnvoyWasm` `.bee` shield
+/// (initialized in [`BeeShieldLifecycle::Shadow`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmittedEnvoyWasmShield {
+    /// Cryptographically verified manifest (`enforcement_backend == BeeBackend::EnvoyWasm`).
+    pub manifest: BeeShieldManifest,
+    /// Pre-admission pure-Rust Wasm MVP structural validation summary.
+    pub wasm_summary: VerifiedWasmSummary,
+    /// Current lifecycle state (`Shadow` immediately after admission).
+    pub lifecycle: BeeShieldLifecycle,
+    /// Truncated 64-bit BLAKE3 shield ID hash (`compute_shield_id_hash(&manifest.shield_id)`).
+    pub shield_id_hash: u64,
+}
+
+impl AdmittedEnvoyWasmShield {
+    /// Promote this `EnvoyWasm` shield into active `Enforcing` mode after passing shadow gating.
+    pub fn promote_to_enforcing(&mut self) {
+        self.lifecycle = BeeShieldLifecycle::Enforcing;
+    }
+
+    /// Reject this `EnvoyWasm` shield after a failed shadow-gate evaluation.
+    pub fn mark_rejected(&mut self) {
+        self.lifecycle = BeeShieldLifecycle::Rejected;
+    }
+
+    /// Detach this `EnvoyWasm` shield immediately via watchdog or operator kill switch.
+    pub fn detach(&mut self) {
+        self.lifecycle = BeeShieldLifecycle::Detached;
     }
 }
 
@@ -275,15 +366,12 @@ impl BeeAdmissionVerifier {
         Self { config }
     }
 
-    /// Verify a signed [`BeeShieldManifest`] and its raw artifact payload, then compile it into
-    /// an [`AdmittedBeeShield`] in `Shadow` mode (`enforce_deny = 0`).
-    pub fn verify_and_compile(
+    fn verify_manifest_policy_and_sig(
         &self,
         manifest: &BeeShieldManifest,
-        artifact_bytes: &[u8],
         verifying_key: &VerifyingKey,
         now_unix_sec: u64,
-    ) -> Result<AdmittedBeeShield, KevError> {
+    ) -> Result<(), KevError> {
         // 1. Cryptographic signature & core post-disclosure policy guardrails via bulkhead-protocol.
         //    Rejects: invalid Ed25519 sig, non-CVE 0-day IDs, future disclosure_date,
         //    ttl_days == 0 || > 14, expired shield, lifetime > 14d,
@@ -322,9 +410,34 @@ impl BeeAdmissionVerifier {
                 manifest.issued_at
             )));
         }
+        Ok(())
+    }
 
-        // 3. Reject non-static / dynamic executable bytecode payloads BEFORE parsing.
+    /// Verify a signed [`BeeShieldManifest`] and its raw artifact payload, then compile it into
+    /// an [`AdmittedBeeShield`] in `Shadow` mode (`enforce_deny = 0`).
+    ///
+    /// Enforces RT-10 static-template-only admission: unconditionally rejects raw ELF, Wasm
+    /// (`\x00asm`), script, and Mach-O payloads as well as `BeeBackend::EnvoyWasm` manifests
+    /// (which must use the strictly opt-in [`Self::verify_envoy_wasm_and_admit`] or
+    /// [`Self::verify_envoy_wasm_capsule_tar`] entrypoints).
+    pub fn verify_and_compile(
+        &self,
+        manifest: &BeeShieldManifest,
+        artifact_bytes: &[u8],
+        verifying_key: &VerifyingKey,
+        now_unix_sec: u64,
+    ) -> Result<AdmittedBeeShield, KevError> {
+        self.verify_manifest_policy_and_sig(manifest, verifying_key, now_unix_sec)?;
+
+        // 3. Reject non-static / dynamic executable bytecode payloads BEFORE parsing (RT-10).
         reject_dynamic_bytecode(artifact_bytes)?;
+
+        if manifest.enforcement_backend == BeeBackend::EnvoyWasm {
+            return Err(KevError::ShieldRejected(
+                "ENVOY_WASM shields require explicit opt-in EnvoyWasm admission (`allow_verified_envoy_wasm = true` / `--allow-envoy-wasm`)"
+                    .to_owned(),
+            ));
+        }
 
         // 4. Verify payload BLAKE3 digest against signed manifest commitment.
         let computed_digest = blake3_digest_str(artifact_bytes);
@@ -351,6 +464,201 @@ impl BeeAdmissionVerifier {
             lifecycle: BeeShieldLifecycle::Shadow,
             evaluator,
         })
+    }
+
+    /// Opt-in cryptographic and structural Wasm MVP admission for a `CAISSON`-compiled
+    /// `EnvoyWasm` `.bee` shield (`enforcement_backend == BeeBackend::EnvoyWasm`).
+    ///
+    /// Fails closed unless [`BeeAdmissionConfig::allow_verified_envoy_wasm`] is `true`.
+    /// Admitted shields always begin in [`BeeShieldLifecycle::Shadow`] and still require
+    /// authenticated-cohort shadow gating and `<10 ms` local watchdog supervision before enforcing.
+    pub fn verify_envoy_wasm_and_admit(
+        &self,
+        manifest: &BeeShieldManifest,
+        wasm_bytes: &[u8],
+        verifying_key: &VerifyingKey,
+        now_unix_sec: u64,
+    ) -> Result<AdmittedEnvoyWasmShield, KevError> {
+        if !self.config.allow_verified_envoy_wasm {
+            return Err(KevError::ShieldRejected(
+                "EnvoyWasm .bee shield admission is disabled by default (enable `allow_verified_envoy_wasm` / `--allow-envoy-wasm`)"
+                    .to_owned(),
+            ));
+        }
+        if manifest.enforcement_backend != BeeBackend::EnvoyWasm {
+            return Err(KevError::ShieldRejected(format!(
+                "EnvoyWasm admission requires enforcement_backend `ENVOY_WASM`, got `{:?}`",
+                manifest.enforcement_backend
+            )));
+        }
+
+        self.verify_manifest_policy_and_sig(manifest, verifying_key, now_unix_sec)?;
+
+        if self.config.max_envoy_wasm_bytes == 0 {
+            return Err(KevError::ShieldRejected(
+                "max_envoy_wasm_bytes must be >= 1".to_owned(),
+            ));
+        }
+        let max_bytes = self
+            .config
+            .max_envoy_wasm_bytes
+            .min(BEE_MAX_ENVOY_WASM_BYTES);
+
+        // Verify BLAKE3 digest commitment over the exact Wasm bytes before structural validation.
+        let computed_digest = blake3_digest_str(wasm_bytes);
+        if computed_digest != manifest.artifact_blake3 {
+            return Err(KevError::ArtifactDigestMismatch {
+                expected: manifest.artifact_blake3.clone(),
+                actual: computed_digest,
+            });
+        }
+
+        let wasm_summary = validate_envoy_wasm_mvp_bytes(wasm_bytes, max_bytes)?;
+
+        Ok(AdmittedEnvoyWasmShield {
+            manifest: manifest.clone(),
+            wasm_summary,
+            lifecycle: BeeShieldLifecycle::Shadow,
+            shield_id_hash: compute_shield_id_hash(&manifest.shield_id),
+        })
+    }
+
+    /// Opt-in verification of a `CAISSON`-produced `EnvoyWasm` `.bee` OCI tar capsule
+    /// (`application/vnd.bulkhead.bee.v1+tar`) containing strictly **two** regular-file entries:
+    /// `manifest.json` and `<manifest.artifact_path>` (e.g., `shield.wasm`).
+    ///
+    /// Fails closed unless [`BeeAdmissionConfig::allow_verified_envoy_wasm`] is `true`.
+    /// Rejects symlinks, hardlinks, directories, FIFOs, duplicate entries, extra/unmanifested
+    /// entries, path traversal, non-`EnvoyWasm` manifests, digest/signature mismatches, policy
+    /// violations, and non-MVP / WASI / `start` / exception-handling Wasm binaries.
+    pub fn verify_envoy_wasm_capsule_tar(
+        &self,
+        tar_bytes: &[u8],
+        verifying_key: &VerifyingKey,
+        now_unix_sec: u64,
+    ) -> Result<AdmittedEnvoyWasmShield, KevError> {
+        if !self.config.allow_verified_envoy_wasm {
+            return Err(KevError::ShieldRejected(
+                "EnvoyWasm .bee capsule admission is disabled by default (enable `allow_verified_envoy_wasm` / `--allow-envoy-wasm`)"
+                    .to_owned(),
+            ));
+        }
+        if tar_bytes.is_empty() {
+            return Err(KevError::InvalidCapsule("empty tar archive".to_owned()));
+        }
+        if tar_bytes.len() > BEE_MAX_CAPSULE_BYTES {
+            return Err(KevError::InvalidCapsule(format!(
+                "capsule size {} exceeds hard limit {BEE_MAX_CAPSULE_BYTES} bytes",
+                tar_bytes.len()
+            )));
+        }
+
+        let mut archive = Archive::new(tar_bytes);
+        let entries = archive
+            .entries()
+            .map_err(|e| KevError::InvalidCapsule(format!("failed to read tar entries: {e}")))?;
+
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut total_unpacked = 0usize;
+        let mut entry_count = 0usize;
+
+        for entry_res in entries {
+            entry_count = entry_count.saturating_add(1);
+            if entry_count > 2 {
+                return Err(KevError::InvalidCapsule(
+                    "EnvoyWasm .bee capsule must contain exactly 2 regular-file entries (`manifest.json` + `shield.wasm`)"
+                        .to_owned(),
+                ));
+            }
+            let mut entry = entry_res
+                .map_err(|e| KevError::InvalidCapsule(format!("corrupt tar entry: {e}")))?;
+            let entry_type = entry.header().entry_type();
+            let raw_path_cow = entry
+                .path()
+                .map_err(|e| KevError::InvalidCapsule(format!("invalid tar entry path: {e}")))?;
+            let raw_path = raw_path_cow
+                .to_str()
+                .ok_or_else(|| {
+                    KevError::InvalidCapsule("non-UTF-8 tar entry path rejected".to_owned())
+                })?
+                .to_owned();
+
+            if entry_type != EntryType::Regular {
+                return Err(KevError::InvalidCapsule(format!(
+                    "disallowed non-regular tar entry type {entry_type:?} for `{raw_path}` in EnvoyWasm .bee capsule"
+                )));
+            }
+
+            let norm_path = sanitize_capsule_path(&raw_path)?;
+            let declared_size = entry.header().size().map_err(|e| {
+                KevError::InvalidCapsule(format!("invalid tar size header for `{norm_path}`: {e}"))
+            })?;
+            if declared_size > BEE_MAX_CAPSULE_BYTES as u64 {
+                return Err(KevError::InvalidCapsule(format!(
+                    "entry `{norm_path}` declared size {declared_size} exceeds {BEE_MAX_CAPSULE_BYTES} byte limit"
+                )));
+            }
+
+            let mut buf = Vec::new();
+            let limit = (BEE_MAX_CAPSULE_BYTES.saturating_sub(total_unpacked) + 1) as u64;
+            entry
+                .by_ref()
+                .take(limit)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    KevError::InvalidCapsule(format!("failed reading `{norm_path}`: {e}"))
+                })?;
+            total_unpacked = total_unpacked.saturating_add(buf.len());
+            if total_unpacked > BEE_MAX_CAPSULE_BYTES {
+                return Err(KevError::InvalidCapsule(format!(
+                    "unpacked capsule contents exceed {BEE_MAX_CAPSULE_BYTES} byte limit"
+                )));
+            }
+            if files.insert(norm_path.clone(), buf).is_some() {
+                return Err(KevError::InvalidCapsule(format!(
+                    "duplicate entry `{norm_path}` in .bee capsule"
+                )));
+            }
+        }
+
+        if entry_count != 2 || files.len() != 2 {
+            return Err(KevError::InvalidCapsule(format!(
+                "EnvoyWasm .bee capsule must contain exactly 2 regular-file entries, found {entry_count}"
+            )));
+        }
+
+        let manifest_bytes = files.get("manifest.json").ok_or_else(|| {
+            KevError::InvalidCapsule("missing required `manifest.json` in .bee capsule".to_owned())
+        })?;
+        let manifest: BeeShieldManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+            KevError::InvalidCapsule(format!("invalid `manifest.json` inside .bee capsule: {e}"))
+        })?;
+
+        if manifest.enforcement_backend != BeeBackend::EnvoyWasm {
+            return Err(KevError::ShieldRejected(format!(
+                "EnvoyWasm .bee capsule requires enforcement_backend `ENVOY_WASM`, got `{:?}`",
+                manifest.enforcement_backend
+            )));
+        }
+
+        let artifact_key = sanitize_capsule_path(&manifest.artifact_path)?;
+        if artifact_key == "manifest.json" {
+            return Err(KevError::InvalidCapsule(
+                "manifest artifact_path cannot equal `manifest.json`".to_owned(),
+            ));
+        }
+        if artifact_key.contains('/') || !artifact_key.ends_with(".wasm") {
+            return Err(KevError::InvalidCapsule(format!(
+                "EnvoyWasm .bee artifact_path `{artifact_key}` must be a flat `.wasm` filename (e.g., `shield.wasm`)"
+            )));
+        }
+        let wasm_bytes = files.get(&artifact_key).ok_or_else(|| {
+            KevError::InvalidCapsule(format!(
+                "missing declared Wasm artifact `{artifact_key}` in .bee capsule"
+            ))
+        })?;
+
+        self.verify_envoy_wasm_and_admit(&manifest, wasm_bytes, verifying_key, now_unix_sec)
     }
 
     /// Verify and unpack a `.bee` OCI tar capsule (`application/vnd.bulkhead.bee.v1+tar`)
@@ -1240,4 +1548,416 @@ fn sanitize_capsule_path(raw: &str) -> Result<String, KevError> {
         )));
     }
     Ok(trimmed.to_owned())
+}
+
+// =============================================================================
+// Pure-Rust Zero-Dependency Wasm MVP Pre-Admission Validator (`EnvoyWasm` .bee)
+// =============================================================================
+
+const WASM_V1_PREAMBLE: &[u8; 8] = b"\x00asm\x01\x00\x00\x00";
+const MAX_WASM_SECTIONS: usize = 128;
+const MAX_WASM_IMPORTS_OR_EXPORTS: u32 = 256;
+
+/// Pure-Rust, zero-dependency, `#![forbid(unsafe_code)]` Wasm MVP pre-admission validator for
+/// `CAISSON`-compiled `EnvoyWasm` `.bee` shields using the default `64 KiB` ceiling
+/// ([`BEE_MAX_ENVOY_WASM_BYTES`]).
+pub fn validate_envoy_wasm_mvp(bytes: &[u8]) -> Result<VerifiedWasmSummary, KevError> {
+    validate_envoy_wasm_mvp_bytes(bytes, BEE_MAX_ENVOY_WASM_BYTES)
+}
+
+/// Pure-Rust, zero-dependency, `#![forbid(unsafe_code)]` Wasm MVP pre-admission validator for
+/// `CAISSON`-compiled `EnvoyWasm` `.bee` shields with an explicit byte-length ceiling
+/// (hard-clamped to `<= BEE_MAX_ENVOY_WASM_BYTES` = `64 KiB`).
+///
+/// Enforces:
+/// 1. Exact 8-byte Wasm v1 preamble (`\x00asm\x01\x00\x00\x00`) and `len <= max_bytes <= 64 KiB`
+/// 2. Bounded checked-arithmetic section walk with canonical section ordering & zero duplicates
+/// 3. Hard rejection of `start` section (`id == 8`), exception-handling `tag` section (`id == 13`),
+///    and any unknown section ID (`> 12`)
+/// 4. Strict `Import` section (`id == 2`) allowlist: ZERO `wasi_snapshot_preview1` /
+///    `wasi_unstable` / non-`env` imports — ONLY allowlisted `env.proxy_*` functions and
+///    bounded `env.memory` (`<= 16` pages)
+/// 5. Bounded `Memory` section (`id == 5`): single MVP linear memory, no threads/memory64,
+///    `initial <= 16` pages and bounded `max <= 16` pages (`1 MiB`)
+/// 6. Valid `Export` section (`id == 7`) declaring at least one recognized Proxy-Wasm / `CAISSON`
+///    ABI entrypoint (`proxy_abi_version_0_2_1`, `caisson_abi_v1`, `proxy_on_request_headers`,
+///    `proxy_on_downstream_data`, or `proxy_on_request_body`)
+pub fn validate_envoy_wasm_mvp_bytes(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<VerifiedWasmSummary, KevError> {
+    if max_bytes == 0 {
+        return Err(KevError::ShieldRejected(
+            "max_bytes ceiling for EnvoyWasm validation must be >= 1".to_owned(),
+        ));
+    }
+    let effective_max = max_bytes.min(BEE_MAX_ENVOY_WASM_BYTES);
+    if bytes.is_empty() {
+        return Err(KevError::ShieldRejected(
+            "empty EnvoyWasm .bee artifact payload".to_owned(),
+        ));
+    }
+    if bytes.len() > effective_max {
+        return Err(KevError::ShieldRejected(format!(
+            "EnvoyWasm binary size {} bytes exceeds hard ceiling {effective_max} bytes",
+            bytes.len()
+        )));
+    }
+    if bytes.len() < WASM_V1_PREAMBLE.len() || &bytes[..8] != WASM_V1_PREAMBLE {
+        return Err(KevError::ShieldRejected(
+            "invalid Wasm v1 preamble (expected `\\x00asm\\x01\\x00\\x00\\x00`)".to_owned(),
+        ));
+    }
+
+    let mut pos = WASM_V1_PREAMBLE.len();
+    let mut section_count = 0usize;
+    let mut seen_standard_mask: u16 = 0;
+    let mut last_ordered_section: u8 = 0;
+    let mut imports: Vec<String> = Vec::new();
+    let mut exports: Vec<String> = Vec::new();
+    let mut has_imported_memory = false;
+    let mut initial_memory_pages: Option<u32> = None;
+    let mut max_memory_pages: Option<u32> = None;
+
+    while pos < bytes.len() {
+        section_count = section_count.saturating_add(1);
+        if section_count > MAX_WASM_SECTIONS {
+            return Err(KevError::ShieldRejected(format!(
+                "Wasm module exceeds maximum allowed section count ({MAX_WASM_SECTIONS})"
+            )));
+        }
+
+        let section_id = read_wasm_u8(bytes, &mut pos)?;
+        let section_size = read_wasm_leb_u32(bytes, &mut pos)? as usize;
+        let section_end = pos.checked_add(section_size).ok_or_else(|| {
+            KevError::ShieldRejected("Wasm section length arithmetic overflow".to_owned())
+        })?;
+        if section_end > bytes.len() {
+            return Err(KevError::ShieldRejected(format!(
+                "truncated Wasm section id={section_id} (declared end {section_end} > {} bytes)",
+                bytes.len()
+            )));
+        }
+        let sec = &bytes[pos..section_end];
+        pos = section_end;
+
+        match section_id {
+            0 => {
+                // Custom section: must begin with a valid UTF-8 section name within bounds.
+                let mut c = 0usize;
+                let _name = read_wasm_name(sec, &mut c)?;
+            }
+            8 => {
+                return Err(KevError::ShieldRejected(
+                    "Wasm `start` section (id=8) is forbidden in EnvoyWasm .bee shields (no hidden init state)"
+                        .to_owned(),
+                ));
+            }
+            13 => {
+                return Err(KevError::ShieldRejected(
+                    "Wasm exception-handling `tag` section (id=13) is forbidden in EnvoyWasm .bee shields"
+                        .to_owned(),
+                ));
+            }
+            1..=7 | 9..=12 => {
+                let bit = 1u16 << section_id;
+                if (seen_standard_mask & bit) != 0 {
+                    return Err(KevError::ShieldRejected(format!(
+                        "duplicate Wasm standard section id={section_id}"
+                    )));
+                }
+                if section_id == 12 {
+                    // Per Wasm spec, DataCount (12) must appear before Code (10) and Data (11).
+                    let code_or_data = (1u16 << 10) | (1u16 << 11);
+                    if (seen_standard_mask & code_or_data) != 0 {
+                        return Err(KevError::ShieldRejected(
+                            "out-of-order Wasm DataCount section (id=12 after Code/Data)"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    if section_id <= last_ordered_section {
+                        return Err(KevError::ShieldRejected(format!(
+                            "out-of-order Wasm section id={section_id} after id={last_ordered_section}"
+                        )));
+                    }
+                    last_ordered_section = section_id;
+                }
+                seen_standard_mask |= bit;
+
+                match section_id {
+                    2 => {
+                        parse_and_validate_import_section(
+                            sec,
+                            &mut imports,
+                            &mut has_imported_memory,
+                            &mut initial_memory_pages,
+                            &mut max_memory_pages,
+                        )?;
+                    }
+                    5 => {
+                        parse_and_validate_memory_section(
+                            sec,
+                            has_imported_memory,
+                            &mut initial_memory_pages,
+                            &mut max_memory_pages,
+                        )?;
+                    }
+                    7 => {
+                        parse_and_validate_export_section(sec, &mut exports)?;
+                    }
+                    _ => {}
+                }
+            }
+            other => {
+                return Err(KevError::ShieldRejected(format!(
+                    "unknown or unsupported Wasm section id={other}"
+                )));
+            }
+        }
+    }
+
+    let has_abi_export = exports
+        .iter()
+        .any(|name| REQUIRED_ENVOY_WASM_ABI_EXPORTS.contains(&name.as_str()));
+    if !has_abi_export {
+        return Err(KevError::ShieldRejected(format!(
+            "EnvoyWasm module missing required Proxy-Wasm/CAISSON ABI export (expected one of: {})",
+            REQUIRED_ENVOY_WASM_ABI_EXPORTS.join(", ")
+        )));
+    }
+
+    Ok(VerifiedWasmSummary {
+        byte_len: bytes.len(),
+        wasm_blake3: blake3_digest_str(bytes),
+        section_count,
+        imports,
+        exports,
+        initial_memory_pages,
+        max_memory_pages,
+    })
+}
+
+fn parse_and_validate_import_section(
+    sec: &[u8],
+    imports: &mut Vec<String>,
+    has_imported_memory: &mut bool,
+    initial_memory_pages: &mut Option<u32>,
+    max_memory_pages: &mut Option<u32>,
+) -> Result<(), KevError> {
+    let mut c = 0usize;
+    let count = read_wasm_leb_u32(sec, &mut c)?;
+    if count > MAX_WASM_IMPORTS_OR_EXPORTS {
+        return Err(KevError::ShieldRejected(format!(
+            "Wasm import count {count} exceeds cap {MAX_WASM_IMPORTS_OR_EXPORTS}"
+        )));
+    }
+
+    for _ in 0..count {
+        let module = read_wasm_name(sec, &mut c)?;
+        let field = read_wasm_name(sec, &mut c)?;
+        let kind = read_wasm_u8(sec, &mut c)?;
+
+        if module != "env" {
+            return Err(KevError::ShieldRejected(format!(
+                "disallowed Wasm host import `{module}.{field}`: only allowlisted `env.proxy_*` and `env.memory` imports are permitted"
+            )));
+        }
+        if !ALLOWED_ENVOY_WASM_ENV_IMPORTS.contains(&field) {
+            return Err(KevError::ShieldRejected(format!(
+                "disallowed Wasm `env` host import `env.{field}`: only allowlisted `env.proxy_*` and `env.memory` imports are permitted"
+            )));
+        }
+
+        if field == "memory" {
+            if kind != 0x02 {
+                return Err(KevError::ShieldRejected(format!(
+                    "Wasm import `env.memory` must have memory import kind 0x02, got 0x{kind:02x}"
+                )));
+            }
+            if *has_imported_memory {
+                return Err(KevError::ShieldRejected(
+                    "Wasm MVP forbids importing multiple linear memories".to_owned(),
+                ));
+            }
+            let (min_pages, max_pages) = read_wasm_memory_limits(sec, &mut c)?;
+            *has_imported_memory = true;
+            *initial_memory_pages = Some(min_pages);
+            *max_memory_pages = max_pages;
+        } else {
+            if kind != 0x00 {
+                return Err(KevError::ShieldRejected(format!(
+                    "Wasm import `env.{field}` must be a function import (kind 0x00), got 0x{kind:02x}"
+                )));
+            }
+            let _type_idx = read_wasm_leb_u32(sec, &mut c)?;
+        }
+
+        imports.push(format!("{module}.{field}"));
+    }
+
+    if c != sec.len() {
+        return Err(KevError::ShieldRejected(
+            "trailing unparsed bytes inside Wasm Import section".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_and_validate_memory_section(
+    sec: &[u8],
+    has_imported_memory: bool,
+    initial_memory_pages: &mut Option<u32>,
+    max_memory_pages: &mut Option<u32>,
+) -> Result<(), KevError> {
+    let mut c = 0usize;
+    let count = read_wasm_leb_u32(sec, &mut c)?;
+    if count > 1 || (count == 1 && has_imported_memory) {
+        return Err(KevError::ShieldRejected(
+            "Wasm MVP allows at most one linear memory".to_owned(),
+        ));
+    }
+    if count == 1 {
+        let (min_pages, max_pages) = read_wasm_memory_limits(sec, &mut c)?;
+        *initial_memory_pages = Some(min_pages);
+        *max_memory_pages = max_pages;
+    }
+    if c != sec.len() {
+        return Err(KevError::ShieldRejected(
+            "trailing unparsed bytes inside Wasm Memory section".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_and_validate_export_section(
+    sec: &[u8],
+    exports: &mut Vec<String>,
+) -> Result<(), KevError> {
+    let mut c = 0usize;
+    let count = read_wasm_leb_u32(sec, &mut c)?;
+    if count > MAX_WASM_IMPORTS_OR_EXPORTS {
+        return Err(KevError::ShieldRejected(format!(
+            "Wasm export count {count} exceeds cap {MAX_WASM_IMPORTS_OR_EXPORTS}"
+        )));
+    }
+    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    for _ in 0..count {
+        let name = read_wasm_name(sec, &mut c)?;
+        let kind = read_wasm_u8(sec, &mut c)?;
+        match kind {
+            0x00..=0x03 => {}
+            0x04 => {
+                return Err(KevError::ShieldRejected(
+                    "Wasm exception-handling tag export (kind 0x04) is forbidden".to_owned(),
+                ));
+            }
+            other => {
+                return Err(KevError::ShieldRejected(format!(
+                    "unsupported Wasm export kind 0x{other:02x}"
+                )));
+            }
+        }
+        let _idx = read_wasm_leb_u32(sec, &mut c)?;
+        if !seen_names.insert(name) {
+            return Err(KevError::ShieldRejected(format!(
+                "duplicate Wasm export name `{name}`"
+            )));
+        }
+        exports.push(name.to_owned());
+    }
+    if c != sec.len() {
+        return Err(KevError::ShieldRejected(
+            "trailing unparsed bytes inside Wasm Export section".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_wasm_memory_limits(sec: &[u8], pos: &mut usize) -> Result<(u32, Option<u32>), KevError> {
+    let flags = read_wasm_u8(sec, pos)?;
+    match flags {
+        0x00 => {
+            let min_pages = read_wasm_leb_u32(sec, pos)?;
+            if min_pages > BEE_MAX_ENVOY_WASM_MEMORY_PAGES {
+                return Err(KevError::ShieldRejected(format!(
+                    "Wasm initial linear memory ({min_pages} pages) exceeds max {BEE_MAX_ENVOY_WASM_MEMORY_PAGES} pages (1 MiB)"
+                )));
+            }
+            Ok((min_pages, None))
+        }
+        0x01 => {
+            let min_pages = read_wasm_leb_u32(sec, pos)?;
+            let max_pages = read_wasm_leb_u32(sec, pos)?;
+            if min_pages > max_pages {
+                return Err(KevError::ShieldRejected(format!(
+                    "invalid Wasm memory limits: min ({min_pages}) > max ({max_pages})"
+                )));
+            }
+            if min_pages > BEE_MAX_ENVOY_WASM_MEMORY_PAGES
+                || max_pages > BEE_MAX_ENVOY_WASM_MEMORY_PAGES
+            {
+                return Err(KevError::ShieldRejected(format!(
+                    "Wasm linear memory limit (min={min_pages}, max={max_pages}) exceeds max {BEE_MAX_ENVOY_WASM_MEMORY_PAGES} pages (1 MiB)"
+                )));
+            }
+            Ok((min_pages, Some(max_pages)))
+        }
+        0x02 | 0x03 => Err(KevError::ShieldRejected(
+            "Wasm shared/threads linear memory is forbidden in EnvoyWasm MVP shields".to_owned(),
+        )),
+        0x04 | 0x05 => Err(KevError::ShieldRejected(
+            "Wasm memory64 linear memory is forbidden in EnvoyWasm MVP shields".to_owned(),
+        )),
+        other => Err(KevError::ShieldRejected(format!(
+            "unsupported Wasm memory limit flags 0x{other:02x}"
+        ))),
+    }
+}
+
+fn read_wasm_u8(buf: &[u8], pos: &mut usize) -> Result<u8, KevError> {
+    let Some(&byte) = buf.get(*pos) else {
+        return Err(KevError::ShieldRejected(
+            "unexpected EOF while parsing Wasm binary".to_owned(),
+        ));
+    };
+    *pos += 1;
+    Ok(byte)
+}
+
+fn read_wasm_leb_u32(buf: &[u8], pos: &mut usize) -> Result<u32, KevError> {
+    let mut result: u32 = 0;
+    let mut shift: u32 = 0;
+    for byte_idx in 0..5u8 {
+        let byte = read_wasm_u8(buf, pos)?;
+        if byte_idx == 4 && (byte & 0xf0) != 0 {
+            return Err(KevError::ShieldRejected(
+                "overflow or malformed u32 LEB128 in Wasm binary".to_owned(),
+            ));
+        }
+        result |= u32::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(KevError::ShieldRejected(
+        "unterminated u32 LEB128 in Wasm binary".to_owned(),
+    ))
+}
+
+fn read_wasm_name<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, KevError> {
+    let len = read_wasm_leb_u32(buf, pos)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| KevError::ShieldRejected("Wasm name length overflow".to_owned()))?;
+    if end > buf.len() {
+        return Err(KevError::ShieldRejected(
+            "truncated UTF-8 identifier inside Wasm section".to_owned(),
+        ));
+    }
+    let slice = &buf[*pos..end];
+    *pos = end;
+    std::str::from_utf8(slice)
+        .map_err(|_| KevError::ShieldRejected("invalid UTF-8 identifier in Wasm binary".to_owned()))
 }

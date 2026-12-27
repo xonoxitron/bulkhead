@@ -543,9 +543,17 @@ pub struct KevAdvisory {
 /// Catalog of KEV/CVE advisories plus optional `BuildTrustBundle/v1` trusted Build-ID allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KevCatalog {
+    /// Optional schema URI identifying external catalog producers
+    /// (e.g., `"xonoxitron.bulkhead.kev-catalog.v1"` exported by `BORESIGHT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Optional producer engine identifier (e.g., `"boresight/0.6.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_engine: Option<String>,
     /// Advisory records to evaluate against live RAM snapshots.
     pub advisories: Vec<KevAdvisory>,
     /// Optional allowlist of trusted ELF `NT_GNU_BUILD_ID` lowercase hex strings.
+    #[serde(default)]
     pub trusted_elf_build_ids: BTreeSet<String>,
 }
 

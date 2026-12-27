@@ -1,6 +1,9 @@
 //! Enterprise subcommand implementations for the `bulkhead` operator CLI.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -20,11 +23,12 @@ use bulkhead_graph::{EdgeEnrichment, ExpectedEdgeMatcher, SiemCompressor};
 use bulkhead_kev::{
     build_host_baseline_from_shared, build_host_inventory_from_shared,
     compute_drift_report_from_shared, load_host_baseline_file, save_host_baseline_file,
-    AuthCohortWatchdog, BeeAdmissionVerifier, BeeEvaluationInput, BeeStaticPredicateRule,
-    BeeStaticTemplateSpec, DriftSeverity, ElfCacheStats, ExploitSample, HostLibraryEntry,
-    KevAdvisory, KevCatalog, KevError, KevReachabilityStatus, RamKevDriftReport, RamKevProfiler,
-    ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort, WatchdogConfig, WatchdogObservation,
-    WatchdogVerdict, BEE_TEMPLATE_VERSION_V1,
+    AuthCohortWatchdog, BeeAdmissionConfig, BeeAdmissionVerifier, BeeEvaluationInput,
+    BeeStaticPredicateRule, BeeStaticTemplateSpec, DriftSeverity, ElfCacheStats, ExploitSample,
+    HostLibraryEntry, KevAdvisory, KevCatalog, KevError, KevReachabilityStatus, RamKevDriftReport,
+    RamKevProfiler, ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort, VerifiedWasmSummary,
+    WatchdogConfig, WatchdogObservation, WatchdogVerdict, BEE_MAX_CAPSULE_BYTES,
+    BEE_TEMPLATE_VERSION_V1,
 };
 use bulkhead_mincut::{
     discover_compromised_sources, simulate_shadow_auto, simulate_shadow_containment, AirlockConfig,
@@ -473,6 +477,10 @@ pub struct RamKevOptions {
 struct RamKevCliOutput {
     target_scope: String,
     bundle_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_schema: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_source_engine: Option<String>,
     scanned_pids: Vec<u32>,
     mapped_elf_preview: Vec<MappedElfPreview>,
     report: bulkhead_kev::RamKevReport,
@@ -605,6 +613,8 @@ pub fn cmd_ram_kev(opts: RamKevOptions) -> Result<()> {
     let output = RamKevCliOutput {
         target_scope: scope,
         bundle_digest: loaded_bundle.as_ref().map(|b| b.bundle_digest.clone()),
+        catalog_schema: catalog.schema.clone(),
+        catalog_source_engine: catalog.source_engine.clone(),
         scanned_pids,
         mapped_elf_preview: preview,
         report,
@@ -1363,9 +1373,11 @@ pub fn cmd_forensics_diff(opts: ForensicsDiffOptions) -> Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct ShieldVerifyOptions {
-    pub manifest: PathBuf,
-    pub payload: PathBuf,
+    pub manifest: Option<PathBuf>,
+    pub payload: Option<PathBuf>,
+    pub capsule: Option<PathBuf>,
     pub pubkey: String,
+    pub allow_envoy_wasm: bool,
     pub now: Option<u64>,
     pub json: bool,
 }
@@ -1379,36 +1391,171 @@ struct ShieldVerifyOutput {
     disclosure_date: String,
     ttl_days: u8,
     lifecycle: String,
+    enforcement_backend: BeeBackend,
     compiled_rule_count: usize,
     kernel_bpf_slots: usize,
     shield_id_hash_hex: String,
     artifact_blake3: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm_summary: Option<VerifiedWasmSummary>,
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64, purpose: &str) -> Result<Vec<u8>> {
+    let lmeta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed reading metadata for {purpose} `{}`", path.display()))?;
+    let ft = lmeta.file_type();
+    if ft.is_symlink() {
+        bail!(
+            "refusing to follow symlink for {purpose} `{}`",
+            path.display()
+        );
+    }
+    if !ft.is_file() {
+        bail!(
+            "refusing to read non-regular file for {purpose} `{}`",
+            path.display()
+        );
+    }
+    if lmeta.len() > max_bytes {
+        bail!(
+            "{purpose} `{}` size {} exceeds hard limit {max_bytes} bytes",
+            path.display(),
+            lmeta.len()
+        );
+    }
+    let file = File::open(path)
+        .with_context(|| format!("failed opening {purpose} `{}`", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("failed inspecting {purpose} `{}`", path.display()))?;
+    if !fmeta.is_file() {
+        bail!(
+            "{purpose} `{}` changed to non-regular file between lstat and open",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    if (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+        bail!(
+            "{purpose} `{}` changed identity between lstat and open (possible TOCTOU symlink swap)",
+            path.display()
+        );
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {purpose} `{}`", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        bail!(
+            "{purpose} `{}` exceeded hard limit {max_bytes} bytes during read",
+            path.display()
+        );
+    }
+    Ok(buf)
 }
 
 pub fn cmd_shield_verify(opts: ShieldVerifyOptions) -> Result<()> {
-    let manifest_raw = fs::read_to_string(&opts.manifest)
-        .with_context(|| format!("failed reading manifest `{}`", opts.manifest.display()))?;
-    let manifest: BeeShieldManifest = serde_json::from_str(&manifest_raw)?;
-    let payload_bytes = fs::read(&opts.payload)
-        .with_context(|| format!("failed reading payload `{}`", opts.payload.display()))?;
     let vk = load_verifying_key_from_arg_or_file(&opts.pubkey, "pubkey")?;
     let now_sec = opts.now.unwrap_or_else(now_unix_secs);
+    let max_bytes = BEE_MAX_CAPSULE_BYTES as u64;
 
-    let verifier = BeeAdmissionVerifier::new();
-    let admitted = verifier.verify_and_compile(&manifest, &payload_bytes, &vk, now_sec)?;
+    let out = if let Some(ref capsule_path) = opts.capsule {
+        if opts.manifest.is_some() || opts.payload.is_some() {
+            bail!("--capsule is mutually exclusive with <MANIFEST> and --payload");
+        }
+        let tar_bytes = read_regular_file_bounded(capsule_path, max_bytes, ".bee capsule")?;
+        if opts.allow_envoy_wasm {
+            let verifier = BeeAdmissionVerifier::with_config(BeeAdmissionConfig {
+                allow_verified_envoy_wasm: true,
+                ..BeeAdmissionConfig::default()
+            });
+            let admitted = verifier.verify_envoy_wasm_capsule_tar(&tar_bytes, &vk, now_sec)?;
+            ShieldVerifyOutput {
+                verified: true,
+                shield_id: admitted.manifest.shield_id.clone(),
+                cve_id: admitted.manifest.cve_id.clone(),
+                kev_catalog_entry: admitted.manifest.kev_catalog_entry,
+                disclosure_date: admitted.manifest.disclosure_date.clone(),
+                ttl_days: admitted.manifest.ttl_days,
+                lifecycle: format!("{:?}", admitted.lifecycle),
+                enforcement_backend: admitted.manifest.enforcement_backend,
+                compiled_rule_count: 0,
+                kernel_bpf_slots: 0,
+                shield_id_hash_hex: format!("0x{:016x}", admitted.shield_id_hash),
+                artifact_blake3: admitted.manifest.artifact_blake3.clone(),
+                wasm_summary: Some(admitted.wasm_summary),
+            }
+        } else {
+            let verifier = BeeAdmissionVerifier::new();
+            let admitted = verifier.verify_capsule_tar(&tar_bytes, &vk, now_sec)?;
+            ShieldVerifyOutput {
+                verified: true,
+                shield_id: admitted.manifest.shield_id.clone(),
+                cve_id: admitted.manifest.cve_id.clone(),
+                kev_catalog_entry: admitted.manifest.kev_catalog_entry,
+                disclosure_date: admitted.manifest.disclosure_date.clone(),
+                ttl_days: admitted.manifest.ttl_days,
+                lifecycle: format!("{:?}", admitted.lifecycle),
+                enforcement_backend: admitted.manifest.enforcement_backend,
+                compiled_rule_count: admitted.evaluator.rule_count(),
+                kernel_bpf_slots: admitted.kernel_slots().len(),
+                shield_id_hash_hex: format!("0x{:016x}", admitted.evaluator.shield_id_hash()),
+                artifact_blake3: admitted.manifest.artifact_blake3.clone(),
+                wasm_summary: None,
+            }
+        }
+    } else {
+        let (Some(ref manifest_path), Some(ref payload_path)) = (opts.manifest, opts.payload)
+        else {
+            bail!("provide either `--capsule <PATH>` or `<MANIFEST> --payload <PAYLOAD>`");
+        };
+        let manifest_bytes = read_regular_file_bounded(manifest_path, max_bytes, ".bee manifest")?;
+        let manifest: BeeShieldManifest = serde_json::from_slice(&manifest_bytes)?;
+        let payload_bytes = read_regular_file_bounded(payload_path, max_bytes, ".bee payload")?;
 
-    let out = ShieldVerifyOutput {
-        verified: true,
-        shield_id: admitted.manifest.shield_id.clone(),
-        cve_id: admitted.manifest.cve_id.clone(),
-        kev_catalog_entry: admitted.manifest.kev_catalog_entry,
-        disclosure_date: admitted.manifest.disclosure_date.clone(),
-        ttl_days: admitted.manifest.ttl_days,
-        lifecycle: format!("{:?}", admitted.lifecycle),
-        compiled_rule_count: admitted.evaluator.rule_count(),
-        kernel_bpf_slots: admitted.kernel_slots().len(),
-        shield_id_hash_hex: format!("0x{:016x}", admitted.evaluator.shield_id_hash()),
-        artifact_blake3: admitted.manifest.artifact_blake3.clone(),
+        if manifest.enforcement_backend == BeeBackend::EnvoyWasm {
+            let verifier = BeeAdmissionVerifier::with_config(BeeAdmissionConfig {
+                allow_verified_envoy_wasm: opts.allow_envoy_wasm,
+                ..BeeAdmissionConfig::default()
+            });
+            let admitted =
+                verifier.verify_envoy_wasm_and_admit(&manifest, &payload_bytes, &vk, now_sec)?;
+            ShieldVerifyOutput {
+                verified: true,
+                shield_id: admitted.manifest.shield_id.clone(),
+                cve_id: admitted.manifest.cve_id.clone(),
+                kev_catalog_entry: admitted.manifest.kev_catalog_entry,
+                disclosure_date: admitted.manifest.disclosure_date.clone(),
+                ttl_days: admitted.manifest.ttl_days,
+                lifecycle: format!("{:?}", admitted.lifecycle),
+                enforcement_backend: admitted.manifest.enforcement_backend,
+                compiled_rule_count: 0,
+                kernel_bpf_slots: 0,
+                shield_id_hash_hex: format!("0x{:016x}", admitted.shield_id_hash),
+                artifact_blake3: admitted.manifest.artifact_blake3.clone(),
+                wasm_summary: Some(admitted.wasm_summary),
+            }
+        } else {
+            // RT-10 invariant: kernel / non-EnvoyWasm backends ALWAYS run static-template admission
+            // rejecting raw ELF / Wasm (`\x00asm`) bytecode even if `--allow-envoy-wasm` is passed.
+            let verifier = BeeAdmissionVerifier::new();
+            let admitted = verifier.verify_and_compile(&manifest, &payload_bytes, &vk, now_sec)?;
+            ShieldVerifyOutput {
+                verified: true,
+                shield_id: admitted.manifest.shield_id.clone(),
+                cve_id: admitted.manifest.cve_id.clone(),
+                kev_catalog_entry: admitted.manifest.kev_catalog_entry,
+                disclosure_date: admitted.manifest.disclosure_date.clone(),
+                ttl_days: admitted.manifest.ttl_days,
+                lifecycle: format!("{:?}", admitted.lifecycle),
+                enforcement_backend: admitted.manifest.enforcement_backend,
+                compiled_rule_count: admitted.evaluator.rule_count(),
+                kernel_bpf_slots: admitted.kernel_slots().len(),
+                shield_id_hash_hex: format!("0x{:016x}", admitted.evaluator.shield_id_hash()),
+                artifact_blake3: admitted.manifest.artifact_blake3.clone(),
+                wasm_summary: None,
+            }
+        }
     };
 
     if opts.json {
@@ -1417,33 +1564,68 @@ pub fn cmd_shield_verify(opts: ShieldVerifyOptions) -> Result<()> {
     }
 
     print_masthead("POST-DISCLOSURE .bee SHIELD ADMISSION & POLICY VERIFIER");
-    print_section(
-        "ADMITTED",
-        "Static-Template Post-Disclosure Guardrails Passed",
-    );
-    print_kv_ok(
-        "Admission Status",
-        &format!(
-            "{} Ed25519 + BLAKE3 + Public CVE + TTL<=14d + Static-Template-Only",
-            badge_ok("ADMITTED:SHADOW")
-        ),
-    );
-    print_kv_cyan("Shield ID", &out.shield_id);
-    print_kv_amber(
-        "Public CVE / KEV",
-        &format!(
-            "{} (disclosed {}, KEV={}, TTL={}d)",
-            out.cve_id, out.disclosure_date, out.kev_catalog_entry, out.ttl_days
-        ),
-    );
-    print_kv(
-        "Compiled Static Rules",
-        &format!(
-            "{} predicate(s) · {} BPF LSM slot(s) (cap <= 8)",
-            out.compiled_rule_count, out.kernel_bpf_slots
-        ),
-    );
-    print_kv_cyan("Artifact BLAKE3", &short_digest(&out.artifact_blake3));
+    if let Some(ref wasm) = out.wasm_summary {
+        print_section(
+            "ADMITTED",
+            "Opt-In CAISSON EnvoyWasm Post-Disclosure Guardrails Passed",
+        );
+        print_kv_ok(
+            "Admission Status",
+            &format!(
+                "{} Ed25519 + BLAKE3 + Public CVE + TTL<=14d + Wasm MVP Gate (0 WASI)",
+                badge_ok("ADMITTED:SHADOW")
+            ),
+        );
+        print_kv_cyan("Shield ID", &out.shield_id);
+        print_kv_amber(
+            "Public CVE / KEV",
+            &format!(
+                "{} (disclosed {}, KEV={}, TTL={}d)",
+                out.cve_id, out.disclosure_date, out.kev_catalog_entry, out.ttl_days
+            ),
+        );
+        print_kv(
+            "EnvoyWasm MVP Binary",
+            &format!(
+                "{} bytes (<=64 KiB) · {} sections · {} env import(s) · {} export(s) · mem={:?}/{:?} pages",
+                wasm.byte_len,
+                wasm.section_count,
+                wasm.imports.len(),
+                wasm.exports.len(),
+                wasm.initial_memory_pages,
+                wasm.max_memory_pages
+            ),
+        );
+        print_kv_cyan("Artifact BLAKE3", &short_digest(&out.artifact_blake3));
+    } else {
+        print_section(
+            "ADMITTED",
+            "Static-Template Post-Disclosure Guardrails Passed",
+        );
+        print_kv_ok(
+            "Admission Status",
+            &format!(
+                "{} Ed25519 + BLAKE3 + Public CVE + TTL<=14d + Static-Template-Only",
+                badge_ok("ADMITTED:SHADOW")
+            ),
+        );
+        print_kv_cyan("Shield ID", &out.shield_id);
+        print_kv_amber(
+            "Public CVE / KEV",
+            &format!(
+                "{} (disclosed {}, KEV={}, TTL={}d)",
+                out.cve_id, out.disclosure_date, out.kev_catalog_entry, out.ttl_days
+            ),
+        );
+        print_kv(
+            "Compiled Static Rules",
+            &format!(
+                "{} predicate(s) · {} BPF LSM slot(s) (cap <= 8)",
+                out.compiled_rule_count, out.kernel_bpf_slots
+            ),
+        );
+        print_kv_cyan("Artifact BLAKE3", &short_digest(&out.artifact_blake3));
+    }
     Ok(())
 }
 

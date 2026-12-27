@@ -838,3 +838,368 @@ fn cli_v03_security_ram_kev_and_forensics_reject_symlinks_and_fifos_fail_closed(
     assert_fails(&["ram-kev", "--self", "--diff", fifo_s, "--json"]);
     assert_fails(&["forensics", "timeline", fifo_s, "--format", "json"]);
 }
+
+// =============================================================================
+// v0.4.0 CAISSON EnvoyWasm .bee Capsule & BORESIGHT KEV Catalog CLI Tests
+// =============================================================================
+
+fn build_cli_test_wasm(
+    include_wasi_import: bool,
+    include_start: bool,
+    include_tag: bool,
+) -> Vec<u8> {
+    let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
+    // Section 1: Type — 1 empty signature `() -> ()`
+    wasm.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+
+    // Section 2: Import
+    let mut imp = Vec::new();
+    imp.push(1); // 1 import
+    let (module, field) = if include_wasi_import {
+        ("wasi_snapshot_preview1", "fd_write")
+    } else {
+        ("env", "proxy_send_local_response")
+    };
+    imp.push(module.len() as u8);
+    imp.extend_from_slice(module.as_bytes());
+    imp.push(field.len() as u8);
+    imp.extend_from_slice(field.as_bytes());
+    imp.push(0x00); // func
+    imp.push(0x00); // type 0
+    wasm.push(2);
+    wasm.push(imp.len() as u8);
+    wasm.extend_from_slice(&imp);
+
+    // Section 3: Function — 1 local func
+    wasm.extend_from_slice(&[3, 2, 1, 0]);
+    // Section 5: Memory — 1 memory, bounded [1..=8] pages
+    wasm.extend_from_slice(&[5, 4, 1, 1, 1, 8]);
+    // Optional Section 13: Tag (EH)
+    if include_tag {
+        wasm.extend_from_slice(&[13, 3, 1, 0, 0]);
+    }
+    // Section 7: Export — `proxy_abi_version_0_2_1`
+    let exp_name = b"proxy_abi_version_0_2_1";
+    wasm.push(7);
+    wasm.push((1 + 1 + exp_name.len() + 2) as u8);
+    wasm.push(1);
+    wasm.push(exp_name.len() as u8);
+    wasm.extend_from_slice(exp_name);
+    wasm.push(0x00); // func
+    wasm.push(1); // func idx 1
+                  // Optional Section 8: Start
+    if include_start {
+        wasm.extend_from_slice(&[8, 1, 1]);
+    }
+    // Section 10: Code — 1 empty function body
+    wasm.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]);
+    wasm
+}
+
+fn sign_cli_envoy_manifest(
+    sk: &SigningKey,
+    wasm: &[u8],
+    backend: BeeBackend,
+    now: u64,
+    ttl_days: u8,
+) -> BeeShieldManifest {
+    let mut m = BeeShieldManifest {
+        schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+        shield_id: "bee-cve-2026-41022-caisson-cli".to_owned(),
+        cve_id: "CVE-2026-41022".to_owned(),
+        kev_catalog_entry: true,
+        disclosure_date: "2026-12-18".to_owned(),
+        target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+        target_symbols: vec!["SSL_do_handshake".to_owned()],
+        target_elf_build_ids: vec![],
+        enforcement_backend: backend,
+        artifact_path: "shield.wasm".to_owned(),
+        artifact_blake3: bulkhead_protocol::blake3_digest_str(wasm),
+        predicate_summary: "CAISSON EnvoyWasm ClientHello bound".to_owned(),
+        expected_deny_status_codes: vec![400, 403],
+        shadow_gate_policy: BeeShadowPolicy {
+            min_auth_cohort_samples: 10_000,
+            max_benign_divergence_pct: 0.0,
+            max_cpu_overhead_pct: 1.5,
+            watchdog_detach_ms: 10,
+        },
+        issued_at: now.saturating_sub(60),
+        expires_at: now + u64::from(ttl_days.min(14)) * 86_400 - 60,
+        ttl_days,
+        publisher_id: "https://caisson.xonoxitron.dev/foundry".to_owned(),
+        sig: String::new(),
+    };
+    if ttl_days <= 14 {
+        m.sign(sk).expect("sign valid manifest");
+    }
+    m
+}
+
+#[test]
+fn cli_v04_envoy_wasm_capsule_opt_in_fail_closed_and_adversarial_rejection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sk = SigningKey::from_bytes(&[0x66; 32]);
+    let vk_hex = hex::encode(sk.verifying_key().as_bytes());
+    let now = now_unix_secs();
+    let now_s = now.to_string();
+
+    // 1. Valid 2-entry CAISSON EnvoyWasm `.bee` tar
+    let valid_wasm = build_cli_test_wasm(false, false, false);
+    let valid_manifest = sign_cli_envoy_manifest(&sk, &valid_wasm, BeeBackend::EnvoyWasm, now, 14);
+    let valid_tar =
+        bulkhead_kev::build_bee_capsule_tar(&valid_manifest, &valid_wasm).expect("build bee tar");
+    let valid_tar_path = tmp.path().join("bee-envoy.tar");
+    fs::write(&valid_tar_path, &valid_tar).expect("write bee tar");
+    let valid_tar_s = valid_tar_path.to_str().expect("utf8");
+
+    // MUST fail closed WITHOUT `--allow-envoy-wasm`!
+    assert_fails(&[
+        "shield",
+        "verify",
+        "--capsule",
+        valid_tar_s,
+        "--pubkey",
+        &vk_hex,
+        "--now",
+        &now_s,
+        "--json",
+    ]);
+
+    // MUST pass WITH `--allow-envoy-wasm`!
+    let verified = run_json(&[
+        "shield",
+        "verify",
+        "--capsule",
+        valid_tar_s,
+        "--pubkey",
+        &vk_hex,
+        "--allow-envoy-wasm",
+        "--now",
+        &now_s,
+        "--json",
+    ]);
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["enforcement_backend"], "ENVOY_WASM");
+    assert_eq!(verified["lifecycle"], "Shadow");
+    assert_eq!(
+        verified["wasm_summary"]["exports"][0],
+        "proxy_abi_version_0_2_1"
+    );
+    assert_eq!(
+        verified["wasm_summary"]["imports"][0],
+        "env.proxy_send_local_response"
+    );
+
+    // 2. Valid static-template EbpfLsm `.bee` tar passes WITHOUT `--allow-envoy-wasm`
+    let spec = BeeStaticTemplateSpec {
+        template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+        is_static_template: true,
+        rules: vec![BeeStaticPredicateRule::PayloadMaxLen {
+            symbol: "SSL_do_handshake".to_owned(),
+            max_bytes: 4096,
+        }],
+    };
+    let spec_bytes = spec.to_bytes().expect("spec bytes");
+    let mut ebpf_manifest = BeeShieldManifest {
+        schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+        shield_id: "bee-cve-2026-41022-ebpf-tar".to_owned(),
+        cve_id: "CVE-2026-41022".to_owned(),
+        kev_catalog_entry: true,
+        disclosure_date: "2026-12-18".to_owned(),
+        target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+        target_symbols: vec!["SSL_do_handshake".to_owned()],
+        target_elf_build_ids: vec![],
+        enforcement_backend: BeeBackend::EbpfLsm,
+        artifact_path: "shield.template.json".to_owned(),
+        artifact_blake3: bulkhead_protocol::blake3_digest_str(&spec_bytes),
+        predicate_summary: "Static eBPF template".to_owned(),
+        expected_deny_status_codes: vec![403],
+        shadow_gate_policy: BeeShadowPolicy {
+            min_auth_cohort_samples: 10_000,
+            max_benign_divergence_pct: 0.0,
+            max_cpu_overhead_pct: 5.0,
+            watchdog_detach_ms: 10,
+        },
+        issued_at: now.saturating_sub(60),
+        expires_at: now + 14 * 86_400 - 60,
+        ttl_days: 14,
+        publisher_id: "https://shields.bulkhead.dev/kev".to_owned(),
+        sig: String::new(),
+    };
+    ebpf_manifest.sign(&sk).expect("sign ebpf");
+    let ebpf_tar =
+        bulkhead_kev::build_bee_capsule_tar(&ebpf_manifest, &spec_bytes).expect("ebpf tar");
+    let ebpf_tar_path = tmp.path().join("bee-ebpf.tar");
+    fs::write(&ebpf_tar_path, &ebpf_tar).expect("write ebpf tar");
+    let ebpf_ver = run_json(&[
+        "shield",
+        "verify",
+        "--capsule",
+        ebpf_tar_path.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--now",
+        &now_s,
+        "--json",
+    ]);
+    assert_eq!(ebpf_ver["verified"], true);
+    assert_eq!(ebpf_ver["enforcement_backend"], "EBPF_LSM");
+    assert!(ebpf_ver.get("wasm_summary").is_none());
+
+    // 3. Adversarial EnvoyWasm capsules MUST fail even WITH `--allow-envoy-wasm`!
+    for (label, bad_wasm) in [
+        ("wasi", build_cli_test_wasm(true, false, false)),
+        ("start", build_cli_test_wasm(false, true, false)),
+        ("tag", build_cli_test_wasm(false, false, true)),
+    ] {
+        let bm = sign_cli_envoy_manifest(&sk, &bad_wasm, BeeBackend::EnvoyWasm, now, 14);
+        let btar = bulkhead_kev::build_bee_capsule_tar(&bm, &bad_wasm).expect("tar");
+        let p = tmp.path().join(format!("bad-{label}.tar"));
+        fs::write(&p, &btar).expect("write");
+        assert_fails(&[
+            "shield",
+            "verify",
+            "--capsule",
+            p.to_str().expect("utf8"),
+            "--pubkey",
+            &vk_hex,
+            "--allow-envoy-wasm",
+            "--now",
+            &now_s,
+            "--json",
+        ]);
+    }
+
+    // 4. RT-10: EbpfLsm manifest + `\x00asm` payload fails even WITH `--allow-envoy-wasm`!
+    let ebpf_wasm_m = sign_cli_envoy_manifest(&sk, &valid_wasm, BeeBackend::EbpfLsm, now, 14);
+    let ebpf_wasm_tar =
+        bulkhead_kev::build_bee_capsule_tar(&ebpf_wasm_m, &valid_wasm).expect("tar");
+    let ebpf_wasm_path = tmp.path().join("ebpf-wasm.tar");
+    fs::write(&ebpf_wasm_path, &ebpf_wasm_tar).expect("write");
+    assert_fails(&[
+        "shield",
+        "verify",
+        "--capsule",
+        ebpf_wasm_path.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--allow-envoy-wasm",
+        "--now",
+        &now_s,
+        "--json",
+    ]);
+
+    // 5. Tampered `shield.wasm`, `ttl_days > 14`, and human terminal output mode
+    let mut tampered_wasm = valid_wasm.clone();
+    if let Some(last) = tampered_wasm.last_mut() {
+        *last ^= 0x55;
+    }
+    let tampered_tar =
+        bulkhead_kev::build_bee_capsule_tar(&valid_manifest, &tampered_wasm).expect("tar");
+    let tampered_path = tmp.path().join("tampered-envoy.tar");
+    fs::write(&tampered_path, &tampered_tar).expect("write");
+    assert_fails(&[
+        "shield",
+        "verify",
+        "--capsule",
+        tampered_path.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--allow-envoy-wasm",
+        "--now",
+        &now_s,
+    ]);
+
+    let ttl15_manifest = sign_cli_envoy_manifest(&sk, &valid_wasm, BeeBackend::EnvoyWasm, now, 15);
+    let ttl15_tar = bulkhead_kev::build_bee_capsule_tar(&ttl15_manifest, &valid_wasm).expect("tar");
+    let ttl15_path = tmp.path().join("ttl15-envoy.tar");
+    fs::write(&ttl15_path, &ttl15_tar).expect("write");
+    assert_fails(&[
+        "shield",
+        "verify",
+        "--capsule",
+        ttl15_path.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--allow-envoy-wasm",
+        "--now",
+        &now_s,
+    ]);
+
+    // Human-readable terminal output succeeds for valid EnvoyWasm capsule
+    let term_out = Command::new(env!("CARGO_BIN_EXE_bulkhead"))
+        .args([
+            "shield",
+            "verify",
+            "--capsule",
+            valid_tar_s,
+            "--pubkey",
+            &vk_hex,
+            "--allow-envoy-wasm",
+            "--now",
+            &now_s,
+        ])
+        .output()
+        .expect("spawn bulkhead");
+    assert!(term_out.status.success());
+    let term_stdout = String::from_utf8_lossy(&term_out.stdout);
+    assert!(term_stdout.contains("EnvoyWasm MVP Binary"));
+
+    // 6. Symlinked `--capsule` fails closed!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_tar = tmp.path().join("link-bee.tar");
+        symlink(&valid_tar_path, &link_tar).expect("symlink");
+        assert_fails(&[
+            "shield",
+            "verify",
+            "--capsule",
+            link_tar.to_str().expect("utf8"),
+            "--pubkey",
+            &vk_hex,
+            "--allow-envoy-wasm",
+            "--now",
+            &now_s,
+            "--json",
+        ]);
+    }
+}
+
+#[test]
+fn cli_v04_boresight_kev_catalog_loads_and_reports_provenance() {
+    let tmp = TempDir::new().expect("tempdir");
+    let boresight_cat = tmp.path().join("boresight-kev.json");
+    fs::write(
+        &boresight_cat,
+        r#"{
+            "schema": "xonoxitron.bulkhead.kev-catalog.v1",
+            "source_engine": "boresight/0.6.0",
+            "offline": true,
+            "generated_at": "2026-12-27T00:00:00Z",
+            "advisories": [
+                {
+                    "cve_id": "CVE-2024-2961",
+                    "kev_catalog_entry": true,
+                    "purl": "pkg:deb/ubuntu/glibc@2.39",
+                    "library_patterns": ["libc.so"],
+                    "vulnerable_symbols": ["iconv_open", "iconv"],
+                    "affected_build_ids": []
+                }
+            ],
+            "trusted_elf_build_ids": []
+        }"#,
+    )
+    .expect("write boresight catalog");
+
+    let out = run_json(&[
+        "ram-kev",
+        "--self",
+        "--catalog",
+        boresight_cat.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(out["catalog_schema"], "xonoxitron.bulkhead.kev-catalog.v1");
+    assert_eq!(out["catalog_source_engine"], "boresight/0.6.0");
+    assert_eq!(out["report"]["total_advisories_evaluated"], 1);
+}

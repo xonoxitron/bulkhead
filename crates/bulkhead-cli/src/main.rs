@@ -278,16 +278,24 @@ enum ForensicsCommands {
 
 #[derive(Debug, Subcommand)]
 enum ShieldCommands {
-    /// Cryptographically verify a post-disclosure `.bee` shield manifest + static-template payload.
+    /// Cryptographically verify a post-disclosure `.bee` shield manifest + static-template payload
+    /// or `.bee` OCI tar capsule (`--capsule`).
     Verify {
-        /// Path to signed `BeeShieldManifest` JSON file.
-        manifest: PathBuf,
+        /// Path to signed `BeeShieldManifest` JSON file (mutually exclusive with `--capsule`).
+        #[arg(conflicts_with = "capsule")]
+        manifest: Option<PathBuf>,
         /// Path to static-template payload file referenced by `manifest.artifact_path`.
-        #[arg(long)]
-        payload: PathBuf,
+        #[arg(long, conflicts_with = "capsule")]
+        payload: Option<PathBuf>,
+        /// Path to a `.bee` OCI tar capsule (`application/vnd.bulkhead.bee.v1+tar`).
+        #[arg(long, conflicts_with_all = ["manifest", "payload"])]
+        capsule: Option<PathBuf>,
         /// Publisher Ed25519 verifying public key (64-char hex or file path).
         #[arg(long)]
         pubkey: String,
+        /// Opt-in admission of `CAISSON`-compiled `EnvoyWasm` `.bee` shields (fails closed when omitted).
+        #[arg(long)]
+        allow_envoy_wasm: bool,
         /// Optional Unix timestamp override (seconds) for deterministic expiry verification.
         #[arg(long)]
         now: Option<u64>,
@@ -419,12 +427,16 @@ async fn main() -> anyhow::Result<()> {
             ShieldCommands::Verify {
                 manifest,
                 payload,
+                capsule,
                 pubkey,
+                allow_envoy_wasm,
                 now,
             } => cmd_shield_verify(ShieldVerifyOptions {
                 manifest,
                 payload,
+                capsule,
                 pubkey,
+                allow_envoy_wasm,
                 now,
                 json,
             }),
@@ -603,6 +615,32 @@ mod tests {
             "/sys",
         ])
         .expect("serve --ebpf-mode");
+        let _ = Cli::try_parse_from([
+            "bulkhead",
+            "shield",
+            "verify",
+            "--capsule",
+            "/tmp/bee-cve-2026-41022.tar",
+            "--pubkey",
+            "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+            "--allow-envoy-wasm",
+            "--json",
+        ])
+        .expect("shield verify --capsule --allow-envoy-wasm");
+        assert!(
+            Cli::try_parse_from([
+                "bulkhead",
+                "shield",
+                "verify",
+                "/tmp/manifest.json",
+                "--capsule",
+                "/tmp/bee.tar",
+                "--pubkey",
+                "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+            ])
+            .is_err(),
+            "--capsule must conflict with positional manifest"
+        );
     }
 
     #[test]
@@ -686,9 +724,11 @@ mod tests {
         .expect("write manifest");
 
         cmd_shield_verify(ShieldVerifyOptions {
-            manifest: manifest_path,
-            payload: payload_path,
+            manifest: Some(manifest_path),
+            payload: Some(payload_path),
+            capsule: None,
             pubkey: hex::encode(bee_sk.verifying_key().as_bytes()),
+            allow_envoy_wasm: false,
             now: Some(now),
             json: true,
         })

@@ -55,8 +55,13 @@ bulkhead watch --live-proc --ram-kev
 
 # Audit live running ELF processes and loaded shared objects for RAM-reachable KEVs & host drift
 bulkhead ram-kev --self --catalog examples/sample_kev_catalog.json
+boresight export --target bulkhead-kev-catalog > /tmp/boresight-kev.json && bulkhead ram-kev --all --catalog /tmp/boresight-kev.json
 bulkhead ram-kev --all --cache-file /tmp/bulkhead-kev.cache.json --save-baseline /tmp/host-base.json
 bulkhead ram-kev --all --cache-file /tmp/bulkhead-kev.cache.json --diff /tmp/host-base.json --json
+
+# Verify post-disclosure .bee shields (static eBPF template or opt-in CAISSON EnvoyWasm capsule)
+bulkhead shield shadow-test
+bulkhead shield verify --capsule dist/bee-cve-2026-41022.tar --pubkey <64-hex> --allow-envoy-wasm --json
 
 # Reconstruct chronological timeline / Mermaid blast-radius diagram or diff two forensic bundles
 bulkhead forensics timeline /tmp/incident.tar.gz --format mermaid
@@ -75,7 +80,7 @@ bulkhead doctor --json
 
 ---
 
-## 4. Kubernetes Helm Deployment (`v0.3.0`, Probes, `NetworkPolicy`, `PDB` & `ServiceMonitor`)
+## 4. Kubernetes Helm Deployment (`v0.4.0`, Probes, `NetworkPolicy`, `PDB` & `ServiceMonitor`)
 
 Install the least-privilege DaemonSet across EKS, AKS, GKE, or bare-metal Linux 5.7+ clusters (with built-in `/healthz` liveness, `/readyz` + `/readyz?detail=1` readiness, bounded `/events`, loopback `/metrics` on port `9464`, `--ebpf-mode`, and optional `NetworkPolicy`, `PodDisruptionBudget`, and Prometheus Operator `ServiceMonitor`):
 
@@ -100,9 +105,11 @@ helm lint deploy/helm/bulkhead
 helm template bulkhead deploy/helm/bulkhead
 ```
 
-### Graduating to Active Containment (`enforce` mode)
+### Graduating to Active Containment (`enforce` mode) & 5-Tool Suite Composition
 
 1. Run `--mode observe --shadow-sim` for 24–72 hours to verify `shared_daemon_profile` immutable pools and SIEM compression ratio (`60%–80%`).
-2. Load `IRONFORGE`'s signed `BuildTrustBundle/v1` to pre-seed expected service edges, ELF Build-IDs, and immutable shared pools.
-3. Connect `CAPLOCK`'s Unix sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`) so Shared-Daemon Split-Isolation dispatches `<50 ms` `KillSignal/v1` revocations.
-4. Upgrade Helm values to `daemon.mode=enforce` with `daemon.maxBlastPct=1.0`.
+2. Load **BORESIGHT**'s offline KEV catalog (`boresight export --target bulkhead-kev-catalog`) into `bulkhead ram-kev --all --catalog` to cut static CVE noise `80%–100%`.
+3. Load **IRONFORGE**'s signed `BuildTrustBundle/v1` to pre-seed expected service edges, ELF Build-IDs, and immutable shared pools.
+4. Connect **CAPLOCK**'s Unix sockets (`/run/bulkhead/trigger.sock`, `/run/caplock/control.sock`) so Shared-Daemon Split-Isolation dispatches `<50 ms` `KillSignal/v1` revocations.
+5. Verify **CAISSON**-compiled post-disclosure `EnvoyWasm` `.bee` shields (`ttl_days <= 14`) via `bulkhead shield verify --capsule <path.bee.tar> --pubkey <hex> --allow-envoy-wasm`.
+6. Upgrade Helm values to `daemon.mode=enforce` with `daemon.maxBlastPct=1.0`.
