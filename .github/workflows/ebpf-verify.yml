@@ -6,6 +6,7 @@ on:
     paths:
       - "bpf/**"
       - "crates/bulkhead-protocol/**"
+      - "crates/bulkhead-daemon/src/ebpf_bridge.rs"
       - "Makefile"
       - "Dockerfile"
       - ".github/workflows/ebpf-verify.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "bpf/**"
       - "crates/bulkhead-protocol/**"
+      - "crates/bulkhead-daemon/src/ebpf_bridge.rs"
       - "Makefile"
       - "Dockerfile"
       - ".github/workflows/ebpf-verify.yml"
@@ -26,7 +28,7 @@ jobs:
     name: Compile CO-RE BPF & Validate ELF/BTF
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install eBPF CO-RE Toolchain
         run: |

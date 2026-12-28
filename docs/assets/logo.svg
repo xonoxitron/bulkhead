@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-labelledby="bulkhead-title bulkhead-desc">
-  <title id="bulkhead-title">BULKHEAD — eBPF Causal Flight Recorder &amp; Sub-200ms Min-Cut Containment</title>
+  <title id="bulkhead-title">BULKHEAD - eBPF Causal Flight Recorder &amp; Sub-200ms Min-Cut Containment</title>
   <desc id="bulkhead-desc">Naval watertight bulkhead doors sealing a causal provenance DAG along a crimson min-cut boundary on a dark titanium slate background.</desc>
   <defs>
     <linearGradient id="bg-slate" x1="0%" y1="0%" x2="100%" y2="100%">

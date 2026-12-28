@@ -20,6 +20,7 @@ serde_json.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+wasmi.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0
-# BULKHEAD — Static Linux eBPF CO-RE Kernel Plane Build & Verification Makefile
+# BULKHEAD - Static Linux eBPF CO-RE Kernel Plane Build & Verification Makefile
 #
 # Aligns cleanly with:
 #   - .github/workflows/ebpf-verify.yml (CI Ubuntu 24.04 + vmlinux.h + <4096 insn cap)

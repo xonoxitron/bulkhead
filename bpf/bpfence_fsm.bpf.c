@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0 */
 /*
- * BULKHEAD — Deterministic BPFence LSM Automaton & Static `.bee` Shield Engine
+ * BULKHEAD - Deterministic BPFence LSM Automaton & Static `.bee` Shield Engine
  * (`bpfence_fsm.bpf.c`)
  *
  * Implements two zero-LLM, verifier-safe kernel enforcement layers:
@@ -13,7 +13,7 @@
  *        Hard Context Split violations (`taint_c != 0 && taint_i & UNTRUSTED`)
  *   2. Static-Template Post-Disclosure `.bee` Shield Evaluator:
  *      - Evaluates bounded typed parameter predicates from `BPF_MAP_TYPE_HASH`
- *        (`bulkhead_bee_shields`) — ZERO dynamic or JIT-synthesized BPF bytecode!
+ *        (`bulkhead_bee_shields`) - ZERO dynamic or JIT-synthesized BPF bytecode!
  *      - Enforces per-shield monotonic expiry (`<= 14d` TTL) and shadow-audit mode
  *      - Gated by instant atomic `<10ms` global disable & heartbeat staleness check
  *        (`bulkhead_bee_watchdog`) controlled by the authenticated-cohort watchdog

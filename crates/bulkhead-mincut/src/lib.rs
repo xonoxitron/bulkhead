@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(split.reason, SplitIsolationReason::ImmutablePoolProtected);
         assert!(split.preserved_pool_edges.contains(&pool_edge.edge_id));
         assert!(split.severed_client_edges.contains(&attacker_edge.edge_id));
-        // Only attacker's epoch is isolated — NEVER an innocent tenant's epoch!
+        // Only attacker's epoch is isolated - NEVER an innocent tenant's epoch!
         assert_eq!(
             split.isolated_epochs,
             vec![format!("{attacker_epoch:016x}")]
@@ -1686,7 +1686,7 @@ mod tests {
         )
         .expect("shadow simulation");
 
-        // Solve completes well inside <10 ms (10,000 us) — 18x faster than the 180 ms SLA!
+        // Solve completes well inside <10 ms (10,000 us) - 18x faster than the 180 ms SLA!
         assert!(
             report.airlock.eval_time_us < 10_000,
             "27s breakout 50+ node solve took {}us (limit <10,000us)",
@@ -1951,7 +1951,7 @@ mod tests {
         )
         .expect("sign trigger");
 
-        // Leave `compromised_sources` and `protected_sinks` empty — planner auto-resolves both!
+        // Leave `compromised_sources` and `protected_sinks` empty - planner auto-resolves both!
         let planner = AirlockPlanner::with_default_config();
         let plan = planner
             .plan_containment_verified(
@@ -4543,7 +4543,7 @@ mod tests {
             "level_epoch should have wrapped past u32::MAX, got {lvl_ep}"
         );
 
-        // Now solve `big` again right after wraparound — slots 4..16 MUST NOT carry stale stamp 1!
+        // Now solve `big` again right after wraparound - slots 4..16 MUST NOT carry stale stamp 1!
         let r_after = big
             .solve_with_workspace(0, 15, &mut ws)
             .expect("big after wrap");

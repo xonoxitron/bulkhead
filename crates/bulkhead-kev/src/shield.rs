@@ -249,7 +249,7 @@ const fn default_ipv4_prefix_len() -> u8 {
 pub struct BeeStaticTemplateSpec {
     /// Must equal [`BEE_TEMPLATE_VERSION_V1`].
     pub template_version: String,
-    /// MUST be `true` — dynamic/JIT bytecode synthesis is strictly forbidden.
+    /// MUST be `true` - dynamic/JIT bytecode synthesis is strictly forbidden.
     pub is_static_template: bool,
     /// Bounded list of static predicate rules (`1..=BEE_SCAN_SLOTS`).
     pub rules: Vec<BeeStaticPredicateRule>,
@@ -314,6 +314,12 @@ pub struct VerifiedWasmSummary {
     pub initial_memory_pages: Option<u32>,
     /// Declared maximum linear memory size in 64 KiB Wasm pages (if bounded).
     pub max_memory_pages: Option<u32>,
+    /// Lowest active Wasm data-segment byte offset (used for safe non-overlapping scratch placement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_data_segment_start: Option<u32>,
+    /// Highest exclusive active Wasm data-segment byte offset (`0` if no active data segments).
+    #[serde(default)]
+    pub max_data_segment_end: u32,
 }
 
 /// Cryptographically and structurally admitted post-disclosure `EnvoyWasm` `.bee` shield
@@ -324,6 +330,8 @@ pub struct AdmittedEnvoyWasmShield {
     pub manifest: BeeShieldManifest,
     /// Pre-admission pure-Rust Wasm MVP structural validation summary.
     pub wasm_summary: VerifiedWasmSummary,
+    /// Validated `<= 64 KiB` Wasm MVP bytecode ready for bounded `wasmi` execution.
+    pub wasm_bytes: Vec<u8>,
     /// Current lifecycle state (`Shadow` immediately after admission).
     pub lifecycle: BeeShieldLifecycle,
     /// Truncated 64-bit BLAKE3 shield ID hash (`compute_shield_id_hash(&manifest.shield_id)`).
@@ -331,6 +339,18 @@ pub struct AdmittedEnvoyWasmShield {
 }
 
 impl AdmittedEnvoyWasmShield {
+    /// Return the validated Wasm MVP bytecode slice (`<= 64 KiB`).
+    #[must_use]
+    pub fn wasm_bytes(&self) -> &[u8] {
+        &self.wasm_bytes
+    }
+
+    /// Compile this admitted `EnvoyWasm` `.bee` shield into a bounded deterministic `wasmi`
+    /// runtime ready for real payload execution.
+    pub fn compile_wasmi(&self) -> Result<crate::wasm_runtime::CompiledEnvoyWasmShield, KevError> {
+        crate::wasm_runtime::CompiledEnvoyWasmShield::from_admitted(self)
+    }
+
     /// Promote this `EnvoyWasm` shield into active `Enforcing` mode after passing shadow gating.
     pub fn promote_to_enforcing(&mut self) {
         self.lifecycle = BeeShieldLifecycle::Enforcing;
@@ -518,6 +538,7 @@ impl BeeAdmissionVerifier {
         Ok(AdmittedEnvoyWasmShield {
             manifest: manifest.clone(),
             wasm_summary,
+            wasm_bytes: wasm_bytes.to_vec(),
             lifecycle: BeeShieldLifecycle::Shadow,
             shield_id_hash: compute_shield_id_hash(&manifest.shield_id),
         })
@@ -899,11 +920,11 @@ pub struct BeeEvaluationInput {
 /// Deterministic verdict returned by [`BeePredicateEvaluator::evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BeeEvalVerdict {
-    /// No shield predicate matched — traffic/operation allowed.
+    /// No shield predicate matched - traffic/operation allowed.
     Allow,
-    /// Shield TTL has expired — fail-open allow.
+    /// Shield TTL has expired - fail-open allow.
     AllowExpired,
-    /// Shield has been detached — fail-open allow.
+    /// Shield has been detached - fail-open allow.
     AllowDetached,
     /// Shield matched in `Shadow` mode (would deny if promoted; no live block).
     ShadowMatch {
@@ -914,7 +935,7 @@ pub enum BeeEvalVerdict {
         /// Human-readable description of the matched rule.
         matched_rule: String,
     },
-    /// Shield matched in `Enforcing` mode — actively blocked (`-EACCES` / HTTP deny status).
+    /// Shield matched in `Enforcing` mode - actively blocked (`-EACCES` / HTTP deny status).
     Deny {
         /// Identifier of the blocking shield.
         shield_id: String,
@@ -1575,7 +1596,7 @@ pub fn validate_envoy_wasm_mvp(bytes: &[u8]) -> Result<VerifiedWasmSummary, KevE
 /// 3. Hard rejection of `start` section (`id == 8`), exception-handling `tag` section (`id == 13`),
 ///    and any unknown section ID (`> 12`)
 /// 4. Strict `Import` section (`id == 2`) allowlist: ZERO `wasi_snapshot_preview1` /
-///    `wasi_unstable` / non-`env` imports — ONLY allowlisted `env.proxy_*` functions and
+///    `wasi_unstable` / non-`env` imports - ONLY allowlisted `env.proxy_*` functions and
 ///    bounded `env.memory` (`<= 16` pages)
 /// 5. Bounded `Memory` section (`id == 5`): single MVP linear memory, no threads/memory64,
 ///    `initial <= 16` pages and bounded `max <= 16` pages (`1 MiB`)
@@ -1618,6 +1639,8 @@ pub fn validate_envoy_wasm_mvp_bytes(
     let mut has_imported_memory = false;
     let mut initial_memory_pages: Option<u32> = None;
     let mut max_memory_pages: Option<u32> = None;
+    let mut min_data_segment_start: Option<u32> = None;
+    let mut max_data_segment_end: u32 = 0;
 
     while pos < bytes.len() {
         section_count = section_count.saturating_add(1);
@@ -1706,6 +1729,13 @@ pub fn validate_envoy_wasm_mvp_bytes(
                     7 => {
                         parse_and_validate_export_section(sec, &mut exports)?;
                     }
+                    11 => {
+                        parse_and_validate_data_section(
+                            sec,
+                            &mut min_data_segment_start,
+                            &mut max_data_segment_end,
+                        )?;
+                    }
                     _ => {}
                 }
             }
@@ -1735,7 +1765,120 @@ pub fn validate_envoy_wasm_mvp_bytes(
         exports,
         initial_memory_pages,
         max_memory_pages,
+        min_data_segment_start,
+        max_data_segment_end,
     })
+}
+
+fn parse_and_validate_data_section(
+    sec: &[u8],
+    min_start: &mut Option<u32>,
+    max_end: &mut u32,
+) -> Result<(), KevError> {
+    let mut c = 0usize;
+    let count = read_wasm_leb_u32(sec, &mut c)?;
+    if count > MAX_WASM_IMPORTS_OR_EXPORTS {
+        return Err(KevError::ShieldRejected(format!(
+            "Wasm data segment count {count} exceeds cap {MAX_WASM_IMPORTS_OR_EXPORTS}"
+        )));
+    }
+    for _ in 0..count {
+        let mode = read_wasm_leb_u32(sec, &mut c)?;
+        match mode {
+            0 => {
+                // Active data segment for memory 0: offset init expr (i32.const <off> + end)
+                let offset = read_wasm_i32_const_expr(sec, &mut c)?;
+                let len = read_wasm_leb_u32(sec, &mut c)?;
+                let end_pos = c.checked_add(len as usize).ok_or_else(|| {
+                    KevError::ShieldRejected("Wasm data segment length overflow".to_owned())
+                })?;
+                if end_pos > sec.len() {
+                    return Err(KevError::ShieldRejected(
+                        "truncated Wasm data segment bytes".to_owned(),
+                    ));
+                }
+                c = end_pos;
+                if len > 0 {
+                    *min_start = Some(match *min_start {
+                        Some(cur) => cur.min(offset),
+                        None => offset,
+                    });
+                    *max_end = (*max_end).max(offset.saturating_add(len));
+                }
+            }
+            1 => {
+                // Passive data segment (no memory offset)
+                let len = read_wasm_leb_u32(sec, &mut c)?;
+                let end_pos = c.checked_add(len as usize).ok_or_else(|| {
+                    KevError::ShieldRejected("Wasm passive data segment length overflow".to_owned())
+                })?;
+                if end_pos > sec.len() {
+                    return Err(KevError::ShieldRejected(
+                        "truncated Wasm passive data segment bytes".to_owned(),
+                    ));
+                }
+                c = end_pos;
+            }
+            other => {
+                return Err(KevError::ShieldRejected(format!(
+                    "unsupported Wasm data segment mode {other} in EnvoyWasm MVP shield"
+                )));
+            }
+        }
+    }
+    if c != sec.len() {
+        return Err(KevError::ShieldRejected(
+            "trailing unparsed bytes inside Wasm Data section".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_wasm_i32_const_expr(buf: &[u8], pos: &mut usize) -> Result<u32, KevError> {
+    let op = read_wasm_u8(buf, pos)?;
+    if op != 0x41 {
+        return Err(KevError::ShieldRejected(format!(
+            "unsupported Wasm data segment offset opcode 0x{op:02x} (expected i32.const 0x41)"
+        )));
+    }
+    let val = read_wasm_leb_i32(buf, pos)?;
+    let end_op = read_wasm_u8(buf, pos)?;
+    if end_op != 0x0b {
+        return Err(KevError::ShieldRejected(format!(
+            "expected Wasm expr end opcode 0x0b, got 0x{end_op:02x}"
+        )));
+    }
+    u32::try_from(val).map_err(|_| {
+        KevError::ShieldRejected(format!("negative Wasm data segment offset {val} rejected"))
+    })
+}
+
+fn read_wasm_leb_i32(buf: &[u8], pos: &mut usize) -> Result<i32, KevError> {
+    let mut result: i32 = 0;
+    let mut shift: u32 = 0;
+    for byte_idx in 0..5u8 {
+        let byte = read_wasm_u8(buf, pos)?;
+        result |= i32::from(byte & 0x7f).wrapping_shl(shift);
+        shift += 7;
+        if (byte & 0x80) == 0 {
+            if shift < 32 && (byte & 0x40) != 0 {
+                result |= !0i32 << shift;
+            }
+            if byte_idx == 4 {
+                let sign_bits = byte & 0x70;
+                let neg = (byte & 0x08) != 0;
+                if (!neg && sign_bits != 0) || (neg && sign_bits != 0x70) {
+                    return Err(KevError::ShieldRejected(
+                        "overflow in i32 SLEB128 in Wasm binary".to_owned(),
+                    ));
+                }
+            }
+            return Ok(result);
+        }
+    }
+    Err(KevError::ShieldRejected(
+        "unterminated i32 SLEB128 in Wasm binary".to_owned(),
+    ))
 }
 
 fn parse_and_validate_import_section(

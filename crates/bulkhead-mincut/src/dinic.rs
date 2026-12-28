@@ -3,12 +3,12 @@
 //! generation-stamped, touch-logged [`DinicWorkspace`] scratch buffers.
 //!
 //! Features:
-//! - `#![forbid(unsafe_code)]`, zero recursion (explicit DFS stack — immune to stack overflow),
+//! - `#![forbid(unsafe_code)]`, zero recursion (explicit DFS stack - immune to stack overflow),
 //!   and zero panics on adversarial inputs.
 //! - Flat SoA CSR (`head`, `to`, `rev`, `initial_caps`, `edge_flags`, `tags`) keeping hot BFS/DFS
 //!   arrays tightly cache-packed and never touching or cloning edge metadata tags during solving.
 //! - Generation-stamped BFS level graph (`level_epoch`, `level_stamp`) initializing current-arc
-//!   pointers `cur[v] = head[v]` lazily on first discovery — eliminating O(V) `level.fill(-1)` and
+//!   pointers `cur[v] = head[v]` lazily on first discovery - eliminating O(V) `level.fill(-1)` and
 //!   `cur.copy_from_slice` clears.
 //! - Generation-stamped reachability (`reach_epoch`, `reach_stamp`) eliminating O(V) clears in
 //!   infinite-path pre-check and `(S, T)` cut recovery, plus O(1) infinite-path skip when

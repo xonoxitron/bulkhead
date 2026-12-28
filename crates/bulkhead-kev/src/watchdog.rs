@@ -247,7 +247,7 @@ pub enum WatchdogVerdict {
     IgnoredUnauthenticated,
     /// Observation was an expected `.bee` security denial (`403`/blocked) excluded from SLA budget.
     ExcludedSecurityDenial,
-    /// Authenticated benign cohort regressed — shield atomically detached in `<1 ms`!
+    /// Authenticated benign cohort regressed - shield atomically detached in `<1 ms`!
     Detached(Box<WatchdogDetachEvent>),
     /// Watchdog was already detached prior to this observation.
     AlreadyDetached,

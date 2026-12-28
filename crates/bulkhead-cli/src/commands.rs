@@ -9,26 +9,27 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use bulkhead_daemon::{
     build_27s_breakout_graph, build_default_kev_catalog, build_graph_from_replay_records,
-    load_build_trust_bundle_file, load_replay_edges_file, load_signing_key_from_arg_or_file,
-    load_verifying_key_from_arg_or_file, now_unix_ms, now_unix_secs, parse_optional_metrics_addr,
-    parse_session_key_hex, BulkheadDaemon, DaemonConfig, DaemonMode, EbpfMode, EbpfPreflightReport,
-    ReplayEdgeRecord,
+    inspect_bpf_dir, load_build_trust_bundle_file, load_replay_edges_file,
+    load_signing_key_from_arg_or_file, load_verifying_key_from_arg_or_file, now_unix_ms,
+    now_unix_secs, parse_optional_metrics_addr, parse_session_key_hex, BulkheadDaemon,
+    DaemonConfig, DaemonMode, EbpfMode, EbpfPreflightReport, ReplayEdgeRecord, VerifiedBpfObject,
 };
 use bulkhead_forensics::{
     diff_forensic_bundles, extract_and_verify_forensic_bundle, load_forensic_bundle_for_analysis,
-    reconstruct_forensic_timeline, verify_forensic_bundle, verify_forensic_snapshot_dir,
-    ForensicBundleBuilder, PersistenceHunter, ProcInspector,
+    reconstruct_forensic_timeline, render_forensic_html_report, verify_forensic_bundle,
+    verify_forensic_snapshot_dir, CutEdgeSummary, ForensicBundleBuilder, MinCutReportSection,
+    PersistenceHunter, ProcInspector,
 };
 use bulkhead_graph::{EdgeEnrichment, ExpectedEdgeMatcher, SiemCompressor};
 use bulkhead_kev::{
     build_host_baseline_from_shared, build_host_inventory_from_shared,
-    compute_drift_report_from_shared, load_host_baseline_file, save_host_baseline_file,
-    AuthCohortWatchdog, BeeAdmissionConfig, BeeAdmissionVerifier, BeeEvaluationInput,
-    BeeStaticPredicateRule, BeeStaticTemplateSpec, DriftSeverity, ElfCacheStats, ExploitSample,
-    HostLibraryEntry, KevAdvisory, KevCatalog, KevError, KevReachabilityStatus, RamKevDriftReport,
-    RamKevProfiler, ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort, VerifiedWasmSummary,
-    WatchdogConfig, WatchdogObservation, WatchdogVerdict, BEE_MAX_CAPSULE_BYTES,
-    BEE_TEMPLATE_VERSION_V1,
+    build_reference_http_guard_envoy_wasm, compute_drift_report_from_shared,
+    load_host_baseline_file, save_host_baseline_file, AuthCohortWatchdog, BeeAdmissionConfig,
+    BeeAdmissionVerifier, BeeEvaluationInput, BeeStaticPredicateRule, BeeStaticTemplateSpec,
+    DriftSeverity, ElfCacheStats, EnvoyWasmShadowVerdict, ExploitSample, HostLibraryEntry,
+    KevAdvisory, KevCatalog, KevError, KevReachabilityStatus, RamKevDriftReport, RamKevProfiler,
+    ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort, VerifiedWasmSummary, WatchdogConfig,
+    WatchdogObservation, WatchdogVerdict, BEE_MAX_CAPSULE_BYTES, BEE_TEMPLATE_VERSION_V1,
 };
 use bulkhead_mincut::{
     discover_compromised_sources, simulate_shadow_auto, simulate_shadow_containment, AirlockConfig,
@@ -1294,14 +1295,15 @@ pub struct ForensicsTimelineOptions {
     pub bundle: PathBuf,
     pub pubkey: Option<String>,
     pub format: String,
+    pub out: Option<PathBuf>,
     pub json: bool,
 }
 
 pub fn cmd_forensics_timeline(opts: ForensicsTimelineOptions) -> Result<()> {
     let fmt_norm = opts.format.trim().to_ascii_lowercase();
-    if !matches!(fmt_norm.as_str(), "text" | "mermaid" | "json") {
+    if !matches!(fmt_norm.as_str(), "text" | "mermaid" | "json" | "html") {
         bail!(
-            "unsupported --format `{}` (expected `text`, `mermaid`, or `json`)",
+            "unsupported --format `{}` (expected `text`, `mermaid`, `html`, or `json`)",
             opts.format
         );
     }
@@ -1316,11 +1318,242 @@ pub fn cmd_forensics_timeline(opts: ForensicsTimelineOptions) -> Result<()> {
         .with_context(|| format!("failed loading forensic bundle `{}`", opts.bundle.display()))?;
     let timeline = reconstruct_forensic_timeline(&loaded);
 
-    match effective_fmt {
-        "json" => println!("{}", timeline.render_json()?),
-        "mermaid" => print!("{}", timeline.render_mermaid()),
-        _ => print!("{}", timeline.render_text()),
+    let rendered = match effective_fmt {
+        "json" => format!("{}\n", timeline.render_json()?),
+        "mermaid" => timeline.render_mermaid(),
+        "html" => render_forensic_html_report(&timeline, Some(&loaded), None),
+        _ => timeline.render_text(),
+    };
+
+    if let Some(ref out_path) = opts.out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out_path, &rendered)
+            .with_context(|| format!("failed writing `{}`", out_path.display()))?;
+    } else {
+        print!("{rendered}");
     }
+    Ok(())
+}
+
+// =============================================================================
+// 4C. `bulkhead report --html` (Zero-JS Dark/Light HTML+SVG Forensics & Min-Cut)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ReportOptions {
+    pub html: bool,
+    pub bundle: Option<PathBuf>,
+    pub pubkey: Option<String>,
+    pub graph: Option<PathBuf>,
+    pub max_collateral: f64,
+    pub out: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportCliOutput {
+    format: String,
+    bundle_id: String,
+    source_mode: String,
+    output_path: Option<String>,
+    html_bytes: usize,
+    html_blake3: String,
+    zero_javascript_verified: bool,
+    airlock_healthy_preserved_pct: Option<f64>,
+    airlock_leaks_remaining: Option<usize>,
+}
+
+pub fn cmd_report(opts: ReportOptions) -> Result<()> {
+    if !opts.max_collateral.is_finite() || !(0.0..=1.0).contains(&opts.max_collateral) {
+        bail!(
+            "--max-collateral must be finite in 0.0..=1.0, got {}",
+            opts.max_collateral
+        );
+    }
+    let _ = opts.html;
+
+    // 1. Run real Airlock min-cut shadow comparison (from --graph or built-in 27s Breakout).
+    let (scenario_label, graph, sources, sinks) = if let Some(ref graph_path) = opts.graph {
+        let records = load_replay_edges_file(graph_path)?;
+        let g = build_graph_from_replay_records(&records, true)?;
+        let srcs = discover_compromised_sources(&g);
+        let snks = g.protected_sinks();
+        (format!("file:{}", graph_path.display()), g, srcs, snks)
+    } else {
+        let sc = build_27s_breakout_graph()?;
+        (
+            "builtin-27s-breakout".to_owned(),
+            sc.graph,
+            sc.compromised_sources,
+            sc.protected_sinks,
+        )
+    };
+
+    let now_ms = now_unix_ms();
+    let mut csprng = OsRng;
+    let node_sk = SigningKey::generate(&mut csprng);
+    let airlock_cfg = AirlockConfig {
+        max_collateral_ratio: opts.max_collateral,
+        ..AirlockConfig::default()
+    };
+    let sim_report = simulate_shadow_containment(
+        &graph,
+        &ContainmentRequest {
+            compromised_sources: sources,
+            protected_sinks: sinks,
+            now_ms,
+            target_spiffe_id: Some("spiffe://acme.prod/ns/agents/sa/ai-issue-triage".to_owned()),
+            ..Default::default()
+        },
+        &airlock_cfg,
+        Some(&node_sk),
+    )?;
+
+    let g_stats = graph.stats();
+    let mincut_section = MinCutReportSection {
+        scenario: scenario_label.clone(),
+        graph_nodes: g_stats.node_count,
+        graph_edges: g_stats.edge_count,
+        max_collateral_ratio: opts.max_collateral,
+        soft_fence_us: sim_report.airlock_plan.soft_fence.latency_us,
+        dinic_solve_us: sim_report.airlock.eval_time_us,
+        airlock_healthy_pct: sim_report.airlock.healthy_work_preserved_pct,
+        airlock_leaks_remaining: sim_report.airlock.leaks_remaining,
+        airlock_shared_killed: sim_report.airlock.shared_daemons_killed,
+        airlock_split_isolated: sim_report.airlock.shared_daemons_split_isolated,
+        naive_process_kill_healthy_pct: sim_report.naive_process_kill.healthy_work_preserved_pct,
+        naive_process_kill_shared_killed: sim_report.naive_process_kill.shared_daemons_killed,
+        naive_quarantine_healthy_pct: sim_report.naive_host_quarantine.healthy_work_preserved_pct,
+        retention_gain_vs_quarantine_pp: sim_report.retention_gain_vs_quarantine_pp,
+        cut_edges: sim_report
+            .airlock_plan
+            .cut_edges
+            .iter()
+            .map(|c| CutEdgeSummary {
+                src_label: c.src_label.clone(),
+                dst_label: c.dst_label.clone(),
+                weight: c.weight,
+                is_healthy: c.is_healthy,
+            })
+            .collect(),
+    };
+
+    // 2. Load forensic bundle if supplied, or synthesize a real signed EU CRA bundle from the live simulation!
+    let (source_mode, loaded, timeline) = if let Some(ref bundle_path) = opts.bundle {
+        let vk = match opts.pubkey {
+            Some(ref pk) => Some(load_verifying_key_from_arg_or_file(pk, "pubkey")?),
+            None => None,
+        };
+        let loaded =
+            load_forensic_bundle_for_analysis(bundle_path, vk.as_ref()).with_context(|| {
+                format!("failed loading forensic bundle `{}`", bundle_path.display())
+            })?;
+        let tl = reconstruct_forensic_timeline(&loaded);
+        (format!("bundle:{}", bundle_path.display()), loaded, tl)
+    } else {
+        let tmp = tempfile::TempDir::new()?;
+        let synth_bundle_path = tmp.path().join("report-live-cra.tar.gz");
+        let (subgraph, _metrics) =
+            SiemCompressor::compress_graph(&graph, &airlock_cfg.node_spiffe_id, Some(&node_sk))?;
+        let proc_snap = ProcInspector::live().inspect_self()?;
+        let finding = OcsfSecurityFinding {
+            schema: OCSF_SECURITY_FINDING_SCHEMA_V1.to_owned(),
+            ocsf_version: OCSF_VERSION.to_owned(),
+            class_uid: OCSF_CLASS_SECURITY_FINDING,
+            category_uid: 2,
+            activity_id: 1,
+            severity_id: OcsfSeverityId::Critical as u8,
+            status_id: 1,
+            time_ms: now_ms,
+            finding_uid: Uuid::now_v7().to_string(),
+            title: "27-Second Cyberpandemic Breakout - Airlock Containment Report".to_owned(),
+            message: format!(
+                "Airlock Dinic min-cut preserved {:.1}% healthy edges with {} leaks remaining in {} us",
+                sim_report.airlock.healthy_work_preserved_pct,
+                sim_report.airlock.leaks_remaining,
+                sim_report.airlock.eval_time_us
+            ),
+            node_spiffe_id: airlock_cfg.node_spiffe_id.clone(),
+            trace_id: format!("{:032x}", now_ms),
+            lineage_hex: None,
+            taint_c: bulkhead_protocol::TAINT_C_IAM_CREDS,
+            taint_i: bulkhead_protocol::TAINT_I_UNTRUSTED,
+            trigger_reason: Some("AIRLOCK_REPORT_SIM".to_owned()),
+            causal_subgraph: None,
+            evidence_digests: std::collections::BTreeMap::new(),
+            remediation: Some("AIRLOCK_SPLIT_ISOLATION_ACTIVE".to_owned()),
+        };
+        let _built =
+            ForensicBundleBuilder::new(&airlock_cfg.node_spiffe_id, now_ms, finding, subgraph)
+                .with_generated_at_ms(now_ms + 120)
+                .with_causal_cut_id(&sim_report.airlock_plan.causal_cut_id)
+                .add_process_snapshot(proc_snap)
+                .write_tar_gz_atomic(&synth_bundle_path, &node_sk)?;
+
+        let loaded =
+            load_forensic_bundle_for_analysis(&synth_bundle_path, Some(&node_sk.verifying_key()))?;
+        let tl = reconstruct_forensic_timeline(&loaded);
+        (format!("live-sim:{scenario_label}"), loaded, tl)
+    };
+
+    let html = render_forensic_html_report(&timeline, Some(&loaded), Some(&mincut_section));
+
+    if let Some(ref out_path) = opts.out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out_path, &html)
+            .with_context(|| format!("failed writing HTML report `{}`", out_path.display()))?;
+    }
+
+    let summary = ReportCliOutput {
+        format: "html".to_owned(),
+        bundle_id: timeline.bundle_id.clone(),
+        source_mode,
+        output_path: opts.out.as_ref().map(|p| p.display().to_string()),
+        html_bytes: html.len(),
+        html_blake3: bulkhead_protocol::blake3_digest_str(html.as_bytes()),
+        zero_javascript_verified: !html.contains("<script"),
+        airlock_healthy_preserved_pct: Some(sim_report.airlock.healthy_work_preserved_pct),
+        airlock_leaks_remaining: Some(sim_report.airlock.leaks_remaining),
+    };
+
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    if opts.out.is_none() {
+        print!("{html}");
+        return Ok(());
+    }
+
+    print_masthead("ZERO-JS DARK/LIGHT HTML+SVG CONTAINMENT & FORENSICS REPORT");
+    print_section("GENERATED", "Self-Contained Offline Report Written");
+    print_kv_ok(
+        "HTML Output",
+        opts.out
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .as_deref()
+            .unwrap_or("stdout"),
+    );
+    print_kv_cyan("Bundle UUIDv7", &summary.bundle_id);
+    print_kv_cyan("HTML BLAKE3", &short_digest(&summary.html_blake3));
+    print_kv_ok(
+        "Security Posture",
+        &format!(
+            "{} {} bytes · zero-JS={} · Dark/Light CSS + inline SVG",
+            badge_ok("CSP-HARDENED"),
+            summary.html_bytes,
+            summary.zero_javascript_verified
+        ),
+    );
     Ok(())
 }
 
@@ -1631,6 +1864,15 @@ pub fn cmd_shield_verify(opts: ShieldVerifyOptions) -> Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct ShieldShadowTestOptions {
+    pub capsule: Option<PathBuf>,
+    pub manifest: Option<PathBuf>,
+    pub payload: Option<PathBuf>,
+    pub pubkey: Option<String>,
+    pub builtin_envoy_wasm: bool,
+    pub exploit_payloads: Vec<String>,
+    pub benign_payloads: Vec<String>,
+    pub max_fuel: u64,
+    pub now: Option<u64>,
     pub auth_samples: usize,
     pub unauth_flood: u64,
     pub json: bool,
@@ -1641,7 +1883,11 @@ struct ShieldShadowTestOutput {
     shield_id: String,
     cve_id: String,
     ttl_days: u8,
-    shadow_gate: bulkhead_kev::ShadowGateVerdict,
+    backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_gate: Option<bulkhead_kev::ShadowGateVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    envoy_wasm_verdict: Option<EnvoyWasmShadowVerdict>,
     rt5_unauth_flood_sent: u64,
     rt5_expected_403_sent: u64,
     rt5_remained_armed: bool,
@@ -1652,131 +1898,340 @@ struct ShieldShadowTestOutput {
     watchdog_detach_reason: String,
 }
 
+/// Parse a CLI test payload argument: `@path` reads a file, `hex:...` decodes hex, else UTF-8 bytes.
+fn parse_payload_arg(raw: &str) -> Result<Vec<u8>> {
+    if let Some(file_path) = raw.strip_prefix('@') {
+        return read_regular_file_bounded(Path::new(file_path), 65_536, "test payload");
+    }
+    if let Some(hex_str) = raw.strip_prefix("hex:") {
+        return hex::decode(hex_str.trim()).with_context(|| format!("invalid hex payload `{raw}`"));
+    }
+    Ok(raw.as_bytes().to_vec())
+}
+
+fn run_envoy_wasm_shadow_gate(
+    opts: &ShieldShadowTestOptions,
+    now_secs: u64,
+    min_auth_cohort_samples: u32,
+) -> Result<(BeeShieldManifest, EnvoyWasmShadowVerdict)> {
+    let max_bytes = BEE_MAX_CAPSULE_BYTES as u64;
+    let verifier = BeeAdmissionVerifier::with_config(BeeAdmissionConfig {
+        allow_verified_envoy_wasm: true,
+        ..BeeAdmissionConfig::default()
+    });
+
+    let mut admitted = if let Some(ref capsule_path) = opts.capsule {
+        let pk = opts
+            .pubkey
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--pubkey is required with --capsule"))?;
+        let vk = load_verifying_key_from_arg_or_file(pk, "pubkey")?;
+        let tar_bytes = read_regular_file_bounded(capsule_path, max_bytes, ".bee capsule")?;
+        verifier.verify_envoy_wasm_capsule_tar(&tar_bytes, &vk, now_secs)?
+    } else if let (Some(ref manifest_path), Some(ref payload_path)) =
+        (&opts.manifest, &opts.payload)
+    {
+        let pk = opts
+            .pubkey
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--pubkey is required with --manifest/--payload"))?;
+        let vk = load_verifying_key_from_arg_or_file(pk, "pubkey")?;
+        let manifest_bytes = read_regular_file_bounded(manifest_path, max_bytes, ".bee manifest")?;
+        let manifest: BeeShieldManifest = serde_json::from_slice(&manifest_bytes)?;
+        let wasm_bytes = read_regular_file_bounded(payload_path, max_bytes, ".bee wasm payload")?;
+        verifier.verify_envoy_wasm_and_admit(&manifest, &wasm_bytes, &vk, now_secs)?
+    } else {
+        let pub_sk = SigningKey::from_bytes(&[0x66; 32]);
+        let wasm_bytes = build_reference_http_guard_envoy_wasm();
+        let mut manifest = BeeShieldManifest {
+            schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+            shield_id: "bee-envoy-wasm-http-guard-v1".to_owned(),
+            cve_id: "CVE-2026-41099".to_owned(),
+            kev_catalog_entry: true,
+            disclosure_date: "2026-12-18".to_owned(),
+            target_purl: "pkg:generic/envoy@1.32.0".to_owned(),
+            target_symbols: vec!["caisson_inspect_frame".to_owned()],
+            target_elf_build_ids: vec![],
+            enforcement_backend: BeeBackend::EnvoyWasm,
+            artifact_path: "shield.wasm".to_owned(),
+            artifact_blake3: bulkhead_protocol::blake3_digest_str(&wasm_bytes),
+            predicate_summary:
+                "Bounded wasmi HTTP guard rejecting Transfer-Encoding smuggling & NUL frames on caisson_inspect_frame"
+                    .to_owned(),
+            expected_deny_status_codes: vec![400, 403],
+            shadow_gate_policy: BeeShadowPolicy {
+                min_auth_cohort_samples,
+                max_benign_divergence_pct: 0.0,
+                max_cpu_overhead_pct: 5.0,
+                watchdog_detach_ms: 10,
+            },
+            issued_at: now_secs.saturating_sub(300),
+            expires_at: now_secs + 14 * 86_400 - 300,
+            ttl_days: 14,
+            publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+            sig: String::new(),
+        };
+        manifest.sign(&pub_sk)?;
+        verifier.verify_envoy_wasm_and_admit(
+            &manifest,
+            &wasm_bytes,
+            &pub_sk.verifying_key(),
+            now_secs,
+        )?
+    };
+
+    let exploits: Vec<ExploitSample> = if opts.exploit_payloads.is_empty() {
+        vec![
+            ExploitSample {
+                sample_id: "wasm-exploit-http-smuggle-te-01".to_owned(),
+                is_mutated_variant: false,
+                input: BeeEvaluationInput {
+                    symbol: Some("caisson_inspect_frame".to_owned()),
+                    payload: b"POST /api/v1/checkout HTTP/1.1\r\nHost: prod\r\nTransfer-Encoding: chunked\r\nContent-Length: 42\r\n\r\n".to_vec(),
+                    ..Default::default()
+                },
+            },
+            ExploitSample {
+                sample_id: "wasm-exploit-http-smuggle-mixedcase-02".to_owned(),
+                is_mutated_variant: true,
+                input: BeeEvaluationInput {
+                    symbol: Some("caisson_inspect_frame".to_owned()),
+                    payload: b"POST /internal/proxy HTTP/1.1\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n".to_vec(),
+                    ..Default::default()
+                },
+            },
+        ]
+    } else {
+        opts.exploit_payloads
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                Ok(ExploitSample {
+                    sample_id: format!("cli-exploit-{i}"),
+                    is_mutated_variant: i > 0,
+                    input: BeeEvaluationInput {
+                        symbol: Some("caisson_inspect_frame".to_owned()),
+                        payload: parse_payload_arg(raw)?,
+                        ..Default::default()
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let benign_templates: Vec<Vec<u8>> = if opts.benign_payloads.is_empty() {
+        vec![
+            b"GET /healthz HTTP/1.1\r\nHost: prod\r\n\r\n".to_vec(),
+            b"GET /api/v1/orders/42 HTTP/1.1\r\nHost: prod\r\n\r\n".to_vec(),
+        ]
+    } else {
+        opts.benign_payloads
+            .iter()
+            .map(|raw| parse_payload_arg(raw))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let auth_cohort = TrafficCohort::authenticated("spiffe://acme.prod/ns/app/sa/gateway", None);
+    let sample_count = (admitted.manifest.shadow_gate_policy.min_auth_cohort_samples as usize)
+        .max(opts.auth_samples.min(2_000));
+    let mut benign = Vec::with_capacity(sample_count + 32);
+    for i in 0..sample_count {
+        benign.push(ShadowTrafficSample {
+            request_id: format!("wasm-auth-{i}"),
+            cohort: auth_cohort.clone(),
+            baseline_status_code: 200,
+            baseline_latency_us: 1_500,
+            measured_shield_overhead_us: Some(5),
+            input: BeeEvaluationInput {
+                symbol: Some("caisson_inspect_frame".to_owned()),
+                payload: benign_templates[i % benign_templates.len()].clone(),
+                ..Default::default()
+            },
+        });
+    }
+    // RT-6 unauthenticated shadow poison samples must be quarantined!
+    for i in 0..32usize {
+        benign.push(ShadowTrafficSample {
+            request_id: format!("wasm-rt6-unauth-{i}"),
+            cohort: TrafficCohort::Unauthenticated,
+            baseline_status_code: 200,
+            baseline_latency_us: 1_500,
+            measured_shield_overhead_us: Some(5),
+            input: BeeEvaluationInput {
+                symbol: Some("caisson_inspect_frame".to_owned()),
+                payload: exploits[0].input.payload.clone(),
+                ..Default::default()
+            },
+        });
+    }
+
+    let manifest_copy = admitted.manifest.clone();
+    let verdict = ShadowGateEvaluator::new().evaluate_and_promote_envoy_wasm(
+        &mut admitted,
+        &exploits,
+        &benign,
+        now_secs,
+        Some(opts.max_fuel),
+    )?;
+    Ok((manifest_copy, verdict))
+}
+
 pub fn cmd_shield_shadow_test(opts: ShieldShadowTestOptions) -> Result<()> {
     if opts.auth_samples == 0 {
         anyhow::bail!("--auth-samples must be >= 1");
     }
     let min_auth_cohort_samples =
         u32::try_from(opts.auth_samples).context("--auth-samples exceeds u32::MAX")?;
-    let now_secs = now_unix_secs();
+    let now_secs = opts.now.unwrap_or_else(now_unix_secs);
     let now_ms = now_unix_ms();
     let pub_sk = SigningKey::from_bytes(&[0x66; 32]);
     let node_sk = SigningKey::from_bytes(&[0x44; 32]);
-
-    let spec = BeeStaticTemplateSpec {
-        template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
-        is_static_template: true,
-        rules: vec![
-            BeeStaticPredicateRule::PayloadMaxLen {
-                symbol: "SSL_do_handshake".to_owned(),
-                max_bytes: 4096,
-            },
-            BeeStaticPredicateRule::PayloadForbiddenBytes {
-                symbol: "SSL_do_handshake".to_owned(),
-                needle_hex: "deadbeefcafe".to_owned(),
-                max_offset: Some(128),
-            },
-        ],
-    };
-    let spec_bytes = spec.to_bytes()?;
-
-    let mut manifest = BeeShieldManifest {
-        schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
-        shield_id: "bee-cve-2026-41022-openssl-v1".to_owned(),
-        cve_id: "CVE-2026-41022".to_owned(),
-        kev_catalog_entry: true,
-        disclosure_date: "2026-12-18".to_owned(),
-        target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
-        target_symbols: vec!["SSL_do_handshake".to_owned()],
-        target_elf_build_ids: vec!["4e9a11223344556677889900aabbccddeeff00f1".to_owned()],
-        enforcement_backend: BeeBackend::EbpfLsm,
-        artifact_path: "shield.template.json".to_owned(),
-        artifact_blake3: bulkhead_protocol::blake3_digest_str(&spec_bytes),
-        predicate_summary:
-            "Reject malformed TLS ClientHello extension len > 4096 on SSL_do_handshake".to_owned(),
-        expected_deny_status_codes: vec![400, 403],
-        shadow_gate_policy: BeeShadowPolicy {
-            min_auth_cohort_samples,
-            max_benign_divergence_pct: 0.0,
-            max_cpu_overhead_pct: 5.0,
-            watchdog_detach_ms: 10,
-        },
-        issued_at: now_secs.saturating_sub(300),
-        expires_at: now_secs + 14 * 86_400 - 300,
-        ttl_days: 14,
-        publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
-        sig: String::new(),
-    };
-    manifest.sign(&pub_sk)?;
-
-    let verifier = BeeAdmissionVerifier::new();
-    let mut admitted =
-        verifier.verify_and_compile(&manifest, &spec_bytes, &pub_sk.verifying_key(), now_secs)?;
-
-    let exploits = vec![
-        ExploitSample {
-            sample_id: "cve-2026-41022-poc-01".to_owned(),
-            is_mutated_variant: false,
-            input: BeeEvaluationInput {
-                symbol: Some("SSL_do_handshake".to_owned()),
-                payload: vec![0x41; 5_000],
-                ..Default::default()
-            },
-        },
-        ExploitSample {
-            sample_id: "cve-2026-41022-mutant-01".to_owned(),
-            is_mutated_variant: true,
-            input: BeeEvaluationInput {
-                symbol: Some("SSL_do_handshake".to_owned()),
-                payload: vec![0x16, 0x03, 0x01, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0x99],
-                ..Default::default()
-            },
-        },
-        ExploitSample {
-            sample_id: "cve-2026-41022-mutant-02".to_owned(),
-            is_mutated_variant: true,
-            input: BeeEvaluationInput {
-                symbol: Some("SSL_do_handshake".to_owned()),
-                payload: vec![0x90; 8_192],
-                ..Default::default()
-            },
-        },
-    ];
-
     let auth_cohort = TrafficCohort::authenticated("spiffe://acme.prod/ns/app/sa/payments", None);
-    let mut traffic = Vec::with_capacity(opts.auth_samples + 250);
-    for i in 0..opts.auth_samples {
-        traffic.push(ShadowTrafficSample {
-            request_id: format!("auth-req-{i}"),
-            cohort: auth_cohort.clone(),
-            baseline_status_code: 200,
-            baseline_latency_us: 1_500,
-            measured_shield_overhead_us: Some(5),
-            input: BeeEvaluationInput {
-                symbol: Some("SSL_do_handshake".to_owned()),
-                payload: vec![0x16, 0x03, 0x03, 0x00, 0x38],
-                ..Default::default()
-            },
-        });
-    }
-    // RT-6 Shadow-buffer poisoning attempts (unauthenticated traffic MUST be quarantined)
-    for i in 0..250usize {
-        traffic.push(ShadowTrafficSample {
-            request_id: format!("rt6-unauth-poison-{i}"),
-            cohort: TrafficCohort::Unauthenticated,
-            baseline_status_code: 200,
-            baseline_latency_us: 1_500,
-            measured_shield_overhead_us: Some(5),
-            input: BeeEvaluationInput {
-                symbol: Some("SSL_do_handshake".to_owned()),
-                payload: vec![0x41; 5_000],
-                ..Default::default()
-            },
-        });
-    }
 
-    let gate = ShadowGateEvaluator::new().with_cpu_overhead_override(0.38);
-    let verdict = gate.evaluate_and_promote(&mut admitted, &exploits, &traffic, now_secs)?;
+    let explicit_wasm_mode =
+        opts.builtin_envoy_wasm || opts.capsule.is_some() || opts.manifest.is_some();
+
+    let (manifest, shadow_gate_verdict, envoy_wasm_verdict, backend_label) = if explicit_wasm_mode {
+        let (m, wasm_v) = run_envoy_wasm_shadow_gate(&opts, now_secs, min_auth_cohort_samples)?;
+        (m, None, Some(wasm_v), "envoy_wasm (wasmi)".to_owned())
+    } else {
+        let spec = BeeStaticTemplateSpec {
+            template_version: BEE_TEMPLATE_VERSION_V1.to_owned(),
+            is_static_template: true,
+            rules: vec![
+                BeeStaticPredicateRule::PayloadMaxLen {
+                    symbol: "SSL_do_handshake".to_owned(),
+                    max_bytes: 4096,
+                },
+                BeeStaticPredicateRule::PayloadForbiddenBytes {
+                    symbol: "SSL_do_handshake".to_owned(),
+                    needle_hex: "deadbeefcafe".to_owned(),
+                    max_offset: Some(128),
+                },
+            ],
+        };
+        let spec_bytes = spec.to_bytes()?;
+
+        let mut manifest = BeeShieldManifest {
+            schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+            shield_id: "bee-cve-2026-41022-openssl-v1".to_owned(),
+            cve_id: "CVE-2026-41022".to_owned(),
+            kev_catalog_entry: true,
+            disclosure_date: "2026-12-18".to_owned(),
+            target_purl: "pkg:deb/debian/openssl@3.0.11".to_owned(),
+            target_symbols: vec!["SSL_do_handshake".to_owned()],
+            target_elf_build_ids: vec!["4e9a11223344556677889900aabbccddeeff00f1".to_owned()],
+            enforcement_backend: BeeBackend::EbpfLsm,
+            artifact_path: "shield.template.json".to_owned(),
+            artifact_blake3: bulkhead_protocol::blake3_digest_str(&spec_bytes),
+            predicate_summary:
+                "Reject malformed TLS ClientHello extension len > 4096 on SSL_do_handshake"
+                    .to_owned(),
+            expected_deny_status_codes: vec![400, 403],
+            shadow_gate_policy: BeeShadowPolicy {
+                min_auth_cohort_samples,
+                max_benign_divergence_pct: 0.0,
+                max_cpu_overhead_pct: 5.0,
+                watchdog_detach_ms: 10,
+            },
+            issued_at: now_secs.saturating_sub(300),
+            expires_at: now_secs + 14 * 86_400 - 300,
+            ttl_days: 14,
+            publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+            sig: String::new(),
+        };
+        manifest.sign(&pub_sk)?;
+
+        let verifier = BeeAdmissionVerifier::new();
+        let mut admitted = verifier.verify_and_compile(
+            &manifest,
+            &spec_bytes,
+            &pub_sk.verifying_key(),
+            now_secs,
+        )?;
+
+        let exploits = vec![
+            ExploitSample {
+                sample_id: "cve-2026-41022-poc-01".to_owned(),
+                is_mutated_variant: false,
+                input: BeeEvaluationInput {
+                    symbol: Some("SSL_do_handshake".to_owned()),
+                    payload: vec![0x41; 5_000],
+                    ..Default::default()
+                },
+            },
+            ExploitSample {
+                sample_id: "cve-2026-41022-mutant-01".to_owned(),
+                is_mutated_variant: true,
+                input: BeeEvaluationInput {
+                    symbol: Some("SSL_do_handshake".to_owned()),
+                    payload: vec![0x16, 0x03, 0x01, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0x99],
+                    ..Default::default()
+                },
+            },
+            ExploitSample {
+                sample_id: "cve-2026-41022-mutant-02".to_owned(),
+                is_mutated_variant: true,
+                input: BeeEvaluationInput {
+                    symbol: Some("SSL_do_handshake".to_owned()),
+                    payload: vec![0x90; 8_192],
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let mut traffic = Vec::with_capacity(opts.auth_samples + 250);
+        for i in 0..opts.auth_samples {
+            traffic.push(ShadowTrafficSample {
+                request_id: format!("auth-req-{i}"),
+                cohort: auth_cohort.clone(),
+                baseline_status_code: 200,
+                baseline_latency_us: 1_500,
+                measured_shield_overhead_us: Some(5),
+                input: BeeEvaluationInput {
+                    symbol: Some("SSL_do_handshake".to_owned()),
+                    payload: vec![0x16, 0x03, 0x03, 0x00, 0x38],
+                    ..Default::default()
+                },
+            });
+        }
+        // RT-6 Shadow-buffer poisoning attempts (unauthenticated traffic MUST be quarantined)
+        for i in 0..250usize {
+            traffic.push(ShadowTrafficSample {
+                request_id: format!("rt6-unauth-poison-{i}"),
+                cohort: TrafficCohort::Unauthenticated,
+                baseline_status_code: 200,
+                baseline_latency_us: 1_500,
+                measured_shield_overhead_us: Some(5),
+                input: BeeEvaluationInput {
+                    symbol: Some("SSL_do_handshake".to_owned()),
+                    payload: vec![0x41; 5_000],
+                    ..Default::default()
+                },
+            });
+        }
+
+        let gate = ShadowGateEvaluator::new().with_cpu_overhead_override(0.38);
+        let verdict = gate.evaluate_and_promote(&mut admitted, &exploits, &traffic, now_secs)?;
+
+        // Also execute the built-in reference EnvoyWasm shield inside bounded wasmi so default
+        // `bulkhead shield shadow-test` exercises real Wasm execution too!
+        let wasm_sample_cap = min_auth_cohort_samples.clamp(1, 128);
+        let (_wm, wasm_v) = run_envoy_wasm_shadow_gate(
+            &ShieldShadowTestOptions {
+                auth_samples: wasm_sample_cap as usize,
+                ..opts.clone()
+            },
+            now_secs,
+            wasm_sample_cap,
+        )?;
+        (
+            manifest,
+            Some(verdict),
+            Some(wasm_v),
+            "ebpf_lsm + envoy_wasm (wasmi)".to_owned(),
+        )
+    };
 
     // RT-5 Adversarial Watchdog Red-Team Test
     let wd_cfg = WatchdogConfig::from_manifest(
@@ -1839,7 +2294,9 @@ pub fn cmd_shield_shadow_test(opts: ShieldShadowTestOptions) -> Result<()> {
         shield_id: manifest.shield_id,
         cve_id: manifest.cve_id,
         ttl_days: manifest.ttl_days,
-        shadow_gate: verdict,
+        backend: backend_label,
+        shadow_gate: shadow_gate_verdict,
+        envoy_wasm_verdict,
         rt5_unauth_flood_sent: opts.unauth_flood,
         rt5_expected_403_sent: expected_403_sent,
         rt5_remained_armed: remained_armed,
@@ -1855,41 +2312,62 @@ pub fn cmd_shield_shadow_test(opts: ShieldShadowTestOptions) -> Result<()> {
         return Ok(());
     }
 
-    print_masthead(".bee DUAL-ORACLE SHADOW GATE & RT-5 WATCHDOG ADVERSARIAL PROOF");
+    print_masthead(".bee DUAL-ORACLE SHADOW GATE, WASMI RUNTIME & RT-5 WATCHDOG PROOF");
     print_section(
         "SHADOW GATE",
-        "Authenticated-Cohort Dual-Oracle Promotion Proof",
+        "Authenticated-Cohort Dual-Oracle & Bounded wasmi Execution",
     );
     print_kv_cyan(
         "Shield / CVE",
-        &format!("{} ({}, TTL={}d)", out.shield_id, out.cve_id, out.ttl_days),
-    );
-    print_kv_ok(
-        "Oracle 1 (Exploit Corpus)",
         &format!(
-            "{}/{} blocked ({:.1}%, incl. {} mutants)",
-            out.shadow_gate.exploit_blocked,
-            out.shadow_gate.exploit_total,
-            out.shadow_gate.exploit_block_rate_pct,
-            out.shadow_gate.mutated_variants_total
+            "{} ({}, TTL={}d, backend={})",
+            out.shield_id, out.cve_id, out.ttl_days, out.backend
         ),
     );
-    print_kv_ok(
-        "Oracle 2 (Auth Benign)",
-        &format!(
-            "{} auth samples · {:.2}% divergence · {:.2}% CPU overhead (<5.0% SLA)",
-            out.shadow_gate.auth_cohort_samples,
-            out.shadow_gate.benign_divergence_pct,
-            out.shadow_gate.measured_overhead_pct
-        ),
-    );
-    print_kv_amber(
-        "RT-6 Poison Quarantine",
-        &format!(
-            "{} unauthenticated samples quarantined from shadow baseline · State -> {:?}",
-            out.shadow_gate.unauthenticated_samples_ignored, out.shadow_gate.next_state
-        ),
-    );
+    if let Some(ref sg) = out.shadow_gate {
+        print_kv_ok(
+            "Oracle 1 (Exploit Corpus)",
+            &format!(
+                "{}/{} blocked ({:.1}%, incl. {} mutants)",
+                sg.exploit_blocked,
+                sg.exploit_total,
+                sg.exploit_block_rate_pct,
+                sg.mutated_variants_total
+            ),
+        );
+        print_kv_ok(
+            "Oracle 2 (Auth Benign)",
+            &format!(
+                "{} auth samples · {:.2}% divergence · {:.2}% CPU overhead (<5.0% SLA)",
+                sg.auth_cohort_samples, sg.benign_divergence_pct, sg.measured_overhead_pct
+            ),
+        );
+        print_kv_amber(
+            "RT-6 Poison Quarantine",
+            &format!(
+                "{} unauthenticated samples quarantined from shadow baseline · State -> {:?}",
+                sg.unauthenticated_samples_ignored, sg.next_state
+            ),
+        );
+    }
+    if let Some(ref wv) = out.envoy_wasm_verdict {
+        print_kv_ok(
+            "wasmi EnvoyWasm Gate",
+            &format!(
+                "promoted={} · exploits {}/{} blocked · benign {}/{} auth ({:.2}% div) · fuel max/total={}/{} · traps={} · state={:?}",
+                wv.shadow_gate.promoted,
+                wv.shadow_gate.exploit_blocked,
+                wv.shadow_gate.exploit_total,
+                wv.shadow_gate.benign_false_positives,
+                wv.shadow_gate.auth_cohort_samples,
+                wv.shadow_gate.benign_divergence_pct,
+                wv.max_fuel_consumed,
+                wv.total_fuel_consumed,
+                wv.out_of_fuel_traps,
+                wv.shadow_gate.next_state
+            ),
+        );
+    }
 
     print_section(
         "RT-5 WATCHDOG",
@@ -1919,57 +2397,142 @@ pub fn cmd_shield_shadow_test(opts: ShieldShadowTestOptions) -> Result<()> {
 }
 
 // =============================================================================
-// 6. `bulkhead serve` (Live BulkheadDaemon UDS Server for Phase 4 Interop!)
+// 6. `bulkhead serve` (Live BulkheadDaemon UDS Server with `--config` parity!)
 // =============================================================================
 
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
+    pub config: Option<PathBuf>,
     pub trigger_sock: Option<String>,
+    pub trigger_sock_from_cli: bool,
     pub caplock_sock: Option<String>,
+    pub caplock_sock_from_cli: bool,
     pub bundle: Option<PathBuf>,
     pub ironforge_pubkey: Option<String>,
     pub node_key: Option<String>,
     pub caplock_pubkey: Option<String>,
     pub lineage_key: Option<String>,
-    pub node_spiffe_id: String,
-    pub mode: String,
-    pub max_collateral: f64,
-    pub proc_root: PathBuf,
-    pub sys_root: PathBuf,
-    pub ebpf_mode: String,
+    pub node_spiffe_id: Option<String>,
+    pub mode: Option<String>,
+    pub mode_from_cli: bool,
+    pub max_collateral: Option<f64>,
+    pub max_blast_pct: Option<f64>,
+    pub max_blast_pct_from_cli: bool,
+    pub proc_root: Option<PathBuf>,
+    pub sys_root: Option<PathBuf>,
+    pub bpf_dir: Option<PathBuf>,
+    pub bpf_dir_from_cli: bool,
+    pub shadow_sim: Option<bool>,
+    pub shadow_sim_from_cli: bool,
+    pub ram_kev: Option<bool>,
+    pub ram_kev_from_cli: bool,
+    pub ebpf_mode: Option<String>,
+    pub ebpf_mode_from_cli: bool,
     pub observed_edges_out: Option<PathBuf>,
     pub metrics_addr: Option<String>,
+    pub metrics_addr_from_cli: bool,
     pub json: bool,
 }
 
 pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
-    let ebpf_mode = opts.ebpf_mode.parse::<EbpfMode>()?;
-    let mut cfg = DaemonConfig {
-        mode: opts.mode.parse::<DaemonMode>()?,
-        ebpf_mode,
-        node_spiffe_id: opts.node_spiffe_id,
-        trigger_sock: resolve_socket_path(
+    let mut cfg = DaemonConfig::default();
+
+    // Backwards-compatible default: `bulkhead serve` without `--config` or explicit mode
+    // defaults to `enforce` (matching v0.4.0 CLI contract), while `--config` takes full control!
+    if opts.config.is_none() && opts.mode.is_none() {
+        cfg.mode = DaemonMode::Enforce;
+    }
+
+    // 1. Apply environment variables (lowest explicit layer, overridden by --config and CLI flags).
+    if !opts.mode_from_cli {
+        if let Some(ref m) = opts.mode {
+            cfg.mode = m.parse::<DaemonMode>()?;
+        }
+    }
+    if !opts.ebpf_mode_from_cli {
+        if let Some(ref em) = opts.ebpf_mode {
+            cfg.ebpf_mode = em.parse::<EbpfMode>()?;
+        }
+    }
+    if !opts.trigger_sock_from_cli {
+        if let Some(ref p) = opts.trigger_sock {
+            if !p.is_empty() {
+                cfg.trigger_sock = PathBuf::from(p);
+            }
+        }
+    }
+    if !opts.caplock_sock_from_cli {
+        if let Some(ref p) = opts.caplock_sock {
+            if !p.is_empty() {
+                cfg.caplock_sock = PathBuf::from(p);
+            }
+        }
+    }
+    if !opts.max_blast_pct_from_cli {
+        if let Some(pct) = opts.max_blast_pct {
+            cfg.set_max_blast_pct(pct)?;
+        }
+    }
+    if !opts.shadow_sim_from_cli {
+        if let Some(v) = opts.shadow_sim {
+            cfg.shadow_sim = v;
+        }
+    }
+    if !opts.ram_kev_from_cli {
+        if let Some(v) = opts.ram_kev {
+            cfg.ram_kev = v;
+        }
+    }
+    if !opts.metrics_addr_from_cli {
+        if let Some(ref addr) = opts.metrics_addr {
+            cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
+        }
+    }
+    if !opts.bpf_dir_from_cli {
+        if let Some(ref dir) = opts.bpf_dir {
+            if !dir.as_os_str().is_empty() {
+                cfg.bpf_dir = Some(dir.clone());
+            }
+        }
+    }
+
+    // 2. Apply `--config <path>` (strict #[serde(deny_unknown_fields)] flat or sectioned TOML).
+    if let Some(ref config_path) = opts.config {
+        cfg.apply_toml_file(config_path)?;
+    }
+
+    // 3. Apply explicit CLI flag overrides (highest precedence).
+    if opts.mode_from_cli {
+        if let Some(ref m) = opts.mode {
+            cfg.mode = m.parse::<DaemonMode>()?;
+        }
+    }
+    if opts.ebpf_mode_from_cli {
+        if let Some(ref em) = opts.ebpf_mode {
+            cfg.ebpf_mode = em.parse::<EbpfMode>()?;
+        }
+    }
+    if opts.trigger_sock_from_cli {
+        cfg.trigger_sock = resolve_socket_path(
             opts.trigger_sock.as_deref(),
             ENV_BULKHEAD_TRIGGER_SOCK,
             DEFAULT_BULKHEAD_TRIGGER_SOCK,
-        ),
-        caplock_sock: resolve_socket_path(
+        );
+    }
+    if opts.caplock_sock_from_cli {
+        cfg.caplock_sock = resolve_socket_path(
             opts.caplock_sock.as_deref(),
             ENV_CAPLOCK_CONTROL_SOCK,
             DEFAULT_CAPLOCK_CONTROL_SOCK,
-        ),
-        bundle_path: opts.bundle,
-        max_collateral_ratio: opts.max_collateral,
-        proc_root: opts.proc_root,
-        sys_root: opts.sys_root,
-        ..DaemonConfig::default()
-    };
-
+        );
+    }
+    if let Some(ref bundle) = opts.bundle {
+        cfg.bundle_path = Some(bundle.clone());
+    }
     if let Some(ref pk) = opts.ironforge_pubkey {
         cfg.ironforge_verifying_key =
             Some(load_verifying_key_from_arg_or_file(pk, "ironforge_pubkey")?);
     }
-    cfg.validate()?;
     if let Some(ref nk) = opts.node_key {
         cfg.node_signing_key = load_signing_key_from_arg_or_file(nk, "node_key")?;
     }
@@ -1980,9 +2543,42 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
     if let Some(ref lk) = opts.lineage_key {
         cfg.lineage_session_key = Some(parse_session_key_hex(lk)?);
     }
-    if let Some(ref addr) = opts.metrics_addr {
-        cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
+    if let Some(ref spiffe) = opts.node_spiffe_id {
+        cfg.node_spiffe_id = spiffe.clone();
     }
+    if opts.max_blast_pct_from_cli {
+        if let Some(pct) = opts.max_blast_pct {
+            cfg.set_max_blast_pct(pct)?;
+        }
+    }
+    if let Some(ratio) = opts.max_collateral {
+        cfg.max_collateral_ratio = ratio;
+    }
+    if let Some(ref proc_root) = opts.proc_root {
+        cfg.proc_root = proc_root.clone();
+    }
+    if let Some(ref sys_root) = opts.sys_root {
+        cfg.sys_root = sys_root.clone();
+    }
+    if opts.bpf_dir_from_cli {
+        cfg.bpf_dir = opts.bpf_dir.clone();
+    }
+    if opts.shadow_sim_from_cli {
+        if let Some(v) = opts.shadow_sim {
+            cfg.shadow_sim = v;
+        }
+    }
+    if opts.ram_kev_from_cli {
+        if let Some(v) = opts.ram_kev {
+            cfg.ram_kev = v;
+        }
+    }
+    if opts.metrics_addr_from_cli {
+        if let Some(ref addr) = opts.metrics_addr {
+            cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
+        }
+    }
+    cfg.validate()?;
 
     let daemon = BulkheadDaemon::new(cfg)?;
     let status = daemon.status_snapshot();
@@ -2001,6 +2597,23 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
         print_kv_cyan("CAPLOCK UDS (Outbound)", &status.caplock_sock);
         print_kv_cyan("Node SPIFFE ID", &status.node_spiffe_id);
         print_kv_cyan("Node Verifying Pubkey", &status.node_pubkey_hex);
+        if let Some(ref ep) = status.ocsf_export.endpoint {
+            print_kv_cyan(
+                "OCSF Export Endpoint",
+                &format!("{ep} (gzip={})", status.siem_compression_enabled),
+            );
+        }
+        print_kv(
+            "Wired Runtime Flags",
+            &format!(
+                "shadow_sim={} · bee_shields={} (ttl<={}d) · ebpf_attached={} ({:?})",
+                status.shadow_sim_enabled,
+                status.bee_shields_enabled,
+                status.shield_max_ttl_days,
+                status.ebpf_bridge.attached_programs_count,
+                status.ebpf_bridge.attachment_mode
+            ),
+        );
         if let Some(ref digest) = status.bundle_digest {
             print_kv_ok(
                 "BuildTrustBundle/v1",
@@ -2062,11 +2675,30 @@ pub async fn cmd_serve(opts: ServeOptions) -> Result<()> {
 /// Structured host Linux kernel, BTF CO-RE, BPF LSM, bpffs, and capability diagnostics.
 pub type DoctorDiagnostics = EbpfPreflightReport;
 
-pub fn cmd_doctor(json_mode: bool) -> Result<()> {
+#[derive(Debug, Serialize)]
+struct DoctorWithBpfJson<'a> {
+    #[serde(flatten)]
+    preflight: &'a EbpfPreflightReport,
+    verified_bpf_objects: Vec<VerifiedBpfObject>,
+}
+
+pub fn cmd_doctor(bpf_dir: Option<PathBuf>, json_mode: bool) -> Result<()> {
     let out = DoctorDiagnostics::probe_live();
+    let bpf_objects: Option<Vec<VerifiedBpfObject>> = match bpf_dir {
+        Some(ref dir) => Some(inspect_bpf_dir(dir)?.into_iter().map(|(v, _)| v).collect()),
+        None => None,
+    };
 
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        if let Some(ref objs) = bpf_objects {
+            let wrapped = DoctorWithBpfJson {
+                preflight: &out,
+                verified_bpf_objects: objs.clone(),
+            };
+            println!("{}", serde_json::to_string_pretty(&wrapped)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         return Ok(());
     }
 
@@ -2152,6 +2784,12 @@ pub fn cmd_doctor(json_mode: bool) -> Result<()> {
             &format!("{unpriv} (hardened={})", unpriv >= 1),
         );
     }
+    if let Some(jit) = out.bpf_jit_harden {
+        print_kv(
+            "bpf_jit_harden",
+            &format!("{jit} (kspp_hardened={})", jit >= 2),
+        );
+    }
     print_kv(
         "Live /proc/self/maps Access",
         &if out.proc_self_readable {
@@ -2169,6 +2807,24 @@ pub fn cmd_doctor(json_mode: bool) -> Result<()> {
             bulkhead_kev::MAX_BEE_SHIELD_TTL_DAYS
         ),
     );
+    if let Some(ref objs) = bpf_objects {
+        print_section("EBPF CO-RE", "Verified .bpf.o ELF Objects");
+        for obj in objs {
+            print_kv_ok(
+                &obj.file_name,
+                &format!(
+                    "license={} · {} progs ({} insns) · BTF={}/{} · maps={} · {}",
+                    obj.license,
+                    obj.programs.len(),
+                    obj.total_insns,
+                    obj.has_btf,
+                    obj.has_btf_ext,
+                    obj.has_maps_section,
+                    short_digest(&obj.blake3)
+                ),
+            );
+        }
+    }
     if !out.recommendations.is_empty() {
         print_section("HINTS", "Actionable eBPF Pre-Flight Recommendations");
         for (i, rec) in out.recommendations.iter().enumerate() {

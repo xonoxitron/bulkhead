@@ -2000,7 +2000,7 @@ fn parse_elf_record_from_open_fd(
 }
 
 /// Parse raw ELF bytes via surgical dynamic-only `goblin` parsing (`Header`, `ProgramHeader`,
-/// `PT_NOTE`, `PT_DYNAMIC`, and `SHT_DYNSYM`/`SHT_NOTE` only — skipping static `SHT_SYMTAB`,
+/// `PT_NOTE`, `PT_DYNAMIC`, and `SHT_DYNSYM`/`SHT_NOTE` only - skipping static `SHT_SYMTAB`,
 /// relocations, and `.debug_*`), extracting `NT_GNU_BUILD_ID`, `DT_NEEDED`, `DT_SONAME`,
 /// `DT_RPATH`/`DT_RUNPATH`, and exported/imported dynamic symbols (`dynsym`) with full-file
 /// BLAKE3 hashing (`selective_digest = false`).

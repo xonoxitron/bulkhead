@@ -1,36 +1,44 @@
-//! Binary entrypoint for `bulkhead` — the BULKHEAD enterprise operator CLI.
+//! Binary entrypoint for `bulkhead` - the BULKHEAD enterprise operator CLI.
 
 #![forbid(unsafe_code)]
 
 mod bench;
 mod commands;
 mod demo;
+mod init;
+mod mcp;
 mod theme;
 
 use std::path::PathBuf;
 
 use bulkhead_daemon::{DEFAULT_METRICS_ADDR, DEFAULT_NODE_SPIFFE_ID};
+use bulkhead_kev::DEFAULT_ENVOY_WASM_MAX_FUEL;
 use bulkhead_protocol::{ENV_BULKHEAD_TRIGGER_SOCK, ENV_CAPLOCK_CONTROL_SOCK};
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::bench::{cmd_bench, BenchOptions};
 use crate::commands::{
     cmd_doctor, cmd_forensics_diff, cmd_forensics_snap, cmd_forensics_timeline,
-    cmd_forensics_verify, cmd_mincut_sim, cmd_ram_kev, cmd_serve, cmd_shield_shadow_test,
-    cmd_shield_verify, cmd_watch, ForensicsDiffOptions, ForensicsSnapOptions,
-    ForensicsTimelineOptions, ForensicsVerifyOptions, MincutSimOptions, RamKevOptions,
-    ServeOptions, ShieldShadowTestOptions, ShieldVerifyOptions, WatchOptions,
+    cmd_forensics_verify, cmd_mincut_sim, cmd_ram_kev, cmd_report, cmd_serve,
+    cmd_shield_shadow_test, cmd_shield_verify, cmd_watch, ForensicsDiffOptions,
+    ForensicsSnapOptions, ForensicsTimelineOptions, ForensicsVerifyOptions, MincutSimOptions,
+    RamKevOptions, ReportOptions, ServeOptions, ShieldShadowTestOptions, ShieldVerifyOptions,
+    WatchOptions,
 };
+use crate::init::{cmd_config_validate, cmd_init, InitOptions};
+use crate::mcp::{cmd_mcp, McpOptions};
 
-/// BULKHEAD — eBPF Causal Flight Recorder & Sub-200ms Airlock Min-Cut Containment CLI.
+/// BULKHEAD - eBPF Causal Flight Recorder & Sub-200ms Airlock Min-Cut Containment CLI.
 #[derive(Debug, Parser)]
 #[command(
     name = "bulkhead",
     version,
-    about = "BULKHEAD — Watertight Compartments for Machine-Speed Execution",
+    about = "BULKHEAD - Watertight Compartments for Machine-Speed Execution",
     long_about = "Single verifier-safe eBPF CO-RE + Rust containment CLI for live causal observation, \
                   RAM-KEV ELF reachability auditing, collateral-capped Airlock Dinic min-cut simulation, \
-                  atomic EU CRA <24h forensics, post-disclosure .bee shield verification, and live UDS daemon serving."
+                  atomic EU CRA <24h forensics, post-disclosure .bee wasmi shield verification, \
+                  zero-dep stdio MCP server, zero-JS HTML reports, and live UDS daemon serving."
 )]
 struct Cli {
     /// Emit machine-readable JSON output across any subcommand.
@@ -168,64 +176,67 @@ enum Commands {
     },
 
     /// Run the live async `BulkheadDaemon` Unix Domain Socket server (`ContainmentTriggerV1` <-> `KillSignalV1`).
-    Serve {
-        /// Inbound Unix socket for `CAPLOCK` → `BULKHEAD` `ContainmentTriggerV1`.
-        #[arg(long, env = ENV_BULKHEAD_TRIGGER_SOCK)]
-        trigger_sock: Option<String>,
-        /// Outbound Unix socket for `BULKHEAD` → `CAPLOCK` `KillSignalV1`.
-        #[arg(long, env = ENV_CAPLOCK_CONTROL_SOCK)]
-        caplock_sock: Option<String>,
-        /// Optional `BuildTrustBundle/v1` DSSE JSON file to load on startup.
+    Serve(Box<ServeCliArgs>),
+
+    /// Generate a ready-to-run, strictly validated `bulkhead.toml` preset configuration.
+    Init {
+        /// Deployment preset: `linux-server`, `k8s-node`, `ai-host`, or `gpu-farm`.
+        #[arg(long, default_value = "linux-server")]
+        preset: String,
+        /// Destination file path (default `bulkhead.toml`).
+        #[arg(long, default_value = "bulkhead.toml")]
+        out: PathBuf,
+        /// Overwrite destination file if it already exists.
+        #[arg(long)]
+        force: bool,
+        /// Print generated TOML to stdout instead of writing a file.
+        #[arg(long)]
+        stdout: bool,
+    },
+
+    /// Validate `bulkhead.toml` configurations strictly under `#[serde(deny_unknown_fields)]`.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
+    },
+
+    /// Generate a zero-JS Dark/Light HTML+SVG Containment & Forensics Report.
+    Report {
+        /// Render self-contained zero-JS Dark/Light HTML+SVG report (default output format).
+        #[arg(long, default_value_t = true)]
+        html: bool,
+        /// Optional existing `.tar.gz` forensic bundle or snapshot dir (synthesizes live 27s Breakout if omitted).
         #[arg(long)]
         bundle: Option<PathBuf>,
-        /// Optional `IRONFORGE` Plane B Ed25519 verifying key (64-char hex or file path).
+        /// Optional Ed25519 verifying public key when `--bundle` is provided.
         #[arg(long)]
-        ironforge_pubkey: Option<String>,
-        /// Node Ed25519 signing seed (64-char hex or file path).
+        pubkey: Option<String>,
+        /// Optional causal graph NDJSON/JSON trace for the Airlock min-cut benchmark panel.
         #[arg(long)]
-        node_key: Option<String>,
-        /// `CAPLOCK` Ed25519 verifying public key (64-char hex or file path) for authenticating triggers.
-        #[arg(long)]
-        caplock_pubkey: Option<String>,
-        /// Optional 16-byte SipHash-2-4 `X-Caplock-Lineage` session key (32-char hex).
-        #[arg(long)]
-        lineage_key: Option<String>,
-        /// Node SPIFFE ID stamped into emitted `KillSignalV1` & OCSF records.
-        #[arg(long, default_value = DEFAULT_NODE_SPIFFE_ID)]
-        node_spiffe_id: String,
-        /// Daemon mode (`enforce` or `observe`, default `enforce`).
-        #[arg(long, default_value = "enforce")]
-        mode: String,
+        graph: Option<PathBuf>,
         /// Hard collateral blast cap ratio (`0.0..=1.0`, default `0.05`).
         #[arg(long, default_value_t = 0.05)]
         max_collateral: f64,
-        /// Linux `/proc` mount root.
-        #[arg(long, default_value = "/proc")]
-        proc_root: PathBuf,
-        /// Linux `/sys` mount root (for eBPF pre-flight diagnostics).
-        #[arg(long, default_value = "/sys")]
-        sys_root: PathBuf,
-        /// eBPF kernel enforcement mode (`auto`, `strict`, or `userspace`).
-        #[arg(long, env = "BULKHEAD_EBPF_MODE", default_value = "auto")]
-        ebpf_mode: String,
-        /// Optional path to write collected `ObservedEdgeV1` NDJSON upon graceful shutdown.
+        /// Optional destination HTML file path (writes to stdout when omitted).
         #[arg(long)]
-        observed_edges_out: Option<PathBuf>,
-        /// Optional Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` HTTP bind address.
-        #[arg(
-            long,
-            env = "BULKHEAD_METRICS_ADDR",
-            num_args = 0..=1,
-            default_missing_value = DEFAULT_METRICS_ADDR
-        )]
-        metrics_addr: Option<String>,
+        out: Option<PathBuf>,
     },
 
-    /// Run a self-contained, live 27-Second Cyberpandemic Breakout Replay across all 7 containment layers.
+    /// Run the zero-dependency stdio JSON-RPC 2.0 MCP server (`inspect_config`, `simulate_mincut`, `verify_bee_shield`, `shadow_test_shield`, `check_ram_kev`, `inspect_forensic_bundle`, `init_config`).
+    Mcp {
+        /// Workspace root directory for strict path confinement (defaults to current directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+
+    /// Run a self-contained, live 27-Second Cyberpandemic Breakout Replay across all 7 containment layers (< 1s).
     Demo {
         /// Optional path to persist the signed EU CRA `<24h` `.tar.gz` bundle generated during the demo.
         #[arg(long)]
         out_bundle: Option<PathBuf>,
+        /// Optional path to emit a zero-JS Dark/Light HTML+SVG report from the live demo.
+        #[arg(long)]
+        html_out: Option<PathBuf>,
     },
 
     /// Run built-in hot-path throughput, latency, and RAM-KEV cache speedup benchmarks.
@@ -245,7 +256,99 @@ enum Commands {
     },
 
     /// Run host Linux kernel, BTF CO-RE, BPF LSM, bpffs, capabilities, and cgroup v2 diagnostics.
-    Doctor,
+    Doctor {
+        /// Optional directory containing compiled `*.bpf.o` CO-RE ELF objects to verify.
+        #[arg(long)]
+        bpf_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ServeCliArgs {
+    /// Path to optional strict TOML configuration file (parity with `bulkheadd --config`).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Inbound Unix socket for `CAPLOCK` -> `BULKHEAD` `ContainmentTriggerV1`.
+    #[arg(long, env = ENV_BULKHEAD_TRIGGER_SOCK)]
+    trigger_sock: Option<String>,
+    /// Outbound Unix socket for `BULKHEAD` -> `CAPLOCK` `KillSignalV1`.
+    #[arg(long, env = ENV_CAPLOCK_CONTROL_SOCK)]
+    caplock_sock: Option<String>,
+    /// Optional `BuildTrustBundle/v1` DSSE JSON file to load on startup.
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    /// Optional `IRONFORGE` Plane B Ed25519 verifying key (64-char hex or file path).
+    #[arg(long)]
+    ironforge_pubkey: Option<String>,
+    /// Node Ed25519 signing seed (64-char hex or file path).
+    #[arg(long)]
+    node_key: Option<String>,
+    /// `CAPLOCK` Ed25519 verifying public key (64-char hex or file path) for authenticating triggers.
+    #[arg(long)]
+    caplock_pubkey: Option<String>,
+    /// Optional 16-byte SipHash-2-4 `X-Caplock-Lineage` session key (32-char hex).
+    #[arg(long)]
+    lineage_key: Option<String>,
+    /// Node SPIFFE ID stamped into emitted `KillSignalV1` & OCSF records.
+    #[arg(long)]
+    node_spiffe_id: Option<String>,
+    /// Daemon mode (`enforce` or `observe`, default `enforce` unless set in `--config`).
+    #[arg(long, env = "BULKHEAD_MODE")]
+    mode: Option<String>,
+    /// Hard collateral blast cap ratio (`0.0..=1.0`, default `0.05`).
+    #[arg(long)]
+    max_collateral: Option<f64>,
+    /// Hard collateral blast cap percentage (`0.0..=100.0`).
+    #[arg(long, env = "BULKHEAD_MAX_BLAST_PCT")]
+    max_blast_pct: Option<f64>,
+    /// Linux `/proc` mount root.
+    #[arg(long)]
+    proc_root: Option<PathBuf>,
+    /// Linux `/sys` mount root (for eBPF pre-flight diagnostics).
+    #[arg(long)]
+    sys_root: Option<PathBuf>,
+    /// Optional directory containing compiled `*.bpf.o` CO-RE eBPF objects.
+    #[arg(long, env = "BULKHEAD_BPF_DIR")]
+    bpf_dir: Option<PathBuf>,
+    /// Enable zero-disruption shadow min-cut simulation (`--shadow-sim` or `--shadow-sim=false`).
+    #[arg(
+        long,
+        env = "BULKHEAD_SHADOW_SIM",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    shadow_sim: Option<bool>,
+    /// Enable live read-only RAM-KEV ELF reachability profiling (`--ram-kev` or `--ram-kev=false`).
+    #[arg(
+        long,
+        env = "BULKHEAD_RAM_KEV",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    ram_kev: Option<bool>,
+    /// eBPF kernel enforcement mode (`auto`, `strict`, or `userspace`).
+    #[arg(long, env = "BULKHEAD_EBPF_MODE")]
+    ebpf_mode: Option<String>,
+    /// Optional path to write collected `ObservedEdgeV1` NDJSON upon graceful shutdown.
+    #[arg(long)]
+    observed_edges_out: Option<PathBuf>,
+    /// Optional Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` HTTP bind address.
+    #[arg(
+        long,
+        env = "BULKHEAD_METRICS_ADDR",
+        num_args = 0..=1,
+        default_missing_value = DEFAULT_METRICS_ADDR
+    )]
+    metrics_addr: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommands {
+    /// Strictly validate a `bulkhead.toml` file (rejects unknown keys and invalid guardrails).
+    Validate {
+        /// Path to the `bulkhead.toml` file to validate.
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -257,9 +360,12 @@ enum ForensicsCommands {
         /// Optional Ed25519 verifying public key (64-char hex or file path) to require DSSE verification.
         #[arg(long)]
         pubkey: Option<String>,
-        /// Output format: `text`, `mermaid`, or `json` (global `--json` overrides to `json`).
+        /// Output format: `text`, `mermaid`, `html`, or `json` (global `--json` overrides to `json`).
         #[arg(long, default_value = "text")]
         format: String,
+        /// Optional output file path (writes to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Compute deterministic blast-radius, node/edge, taint, and persistence diff between two bundles.
     Diff {
@@ -300,8 +406,35 @@ enum ShieldCommands {
         #[arg(long)]
         now: Option<u64>,
     },
-    /// Run authenticated-cohort dual-oracle shadow gate + 10,000-unauth-flood vs `<1 ms` watchdog proof.
+    /// Run real bounded `wasmi` `EnvoyWasm` execution / dual-oracle shadow gate + RT-5 watchdog proof.
     ShadowTest {
+        /// Optional `.bee` OCI tar capsule (`EnvoyWasm`) to verify and execute inside bounded `wasmi`.
+        #[arg(long, conflicts_with_all = ["manifest", "payload"])]
+        capsule: Option<PathBuf>,
+        /// Optional signed `EnvoyWasm` `BeeShieldManifest` JSON file (paired with `--payload`).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Optional `.wasm` payload file paired with `--manifest`.
+        #[arg(long)]
+        payload: Option<PathBuf>,
+        /// Publisher Ed25519 verifying public key (required with `--capsule` or `--manifest`).
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Execute the built-in real Wasm MVP HTTP guard inside bounded `wasmi`.
+        #[arg(long)]
+        builtin_envoy_wasm: bool,
+        /// Repeatable exploit test payload (`@file`, `hex:<hex>`, or raw UTF-8) asserted to be DENIED.
+        #[arg(long = "exploit-payload")]
+        exploit_payloads: Vec<String>,
+        /// Repeatable benign test payload (`@file`, `hex:<hex>`, or raw UTF-8) asserted to be ALLOWED.
+        #[arg(long = "benign-payload")]
+        benign_payloads: Vec<String>,
+        /// Deterministic `wasmi` instruction fuel cap per invocation (`1..=50000`, default `10000`).
+        #[arg(long, default_value_t = DEFAULT_ENVOY_WASM_MAX_FUEL)]
+        max_fuel: u64,
+        /// Optional Unix timestamp override (seconds) for deterministic expiry verification.
+        #[arg(long)]
+        now: Option<u64>,
         /// Number of authenticated benign baseline samples for the shadow gate (default `10000`).
         #[arg(long, default_value_t = 10_000)]
         auth_samples: usize,
@@ -311,9 +444,16 @@ enum ShieldCommands {
     },
 }
 
+fn is_subcommand_cli_arg(matches: &clap::ArgMatches, subcmd: &str, arg_id: &str) -> bool {
+    matches
+        .subcommand_matches(subcmd)
+        .is_some_and(|sub| sub.value_source(arg_id) == Some(ValueSource::CommandLine))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     let json = cli.json;
 
     match cli.command {
@@ -404,10 +544,12 @@ async fn main() -> anyhow::Result<()> {
                 bundle,
                 pubkey,
                 format,
+                out,
             } => cmd_forensics_timeline(ForensicsTimelineOptions {
                 bundle,
                 pubkey,
                 format,
+                out,
                 json,
             }),
             ForensicsCommands::Diff {
@@ -441,32 +583,35 @@ async fn main() -> anyhow::Result<()> {
                 json,
             }),
             ShieldCommands::ShadowTest {
+                capsule,
+                manifest,
+                payload,
+                pubkey,
+                builtin_envoy_wasm,
+                exploit_payloads,
+                benign_payloads,
+                max_fuel,
+                now,
                 auth_samples,
                 unauth_flood,
             } => cmd_shield_shadow_test(ShieldShadowTestOptions {
+                capsule,
+                manifest,
+                payload,
+                pubkey,
+                builtin_envoy_wasm,
+                exploit_payloads,
+                benign_payloads,
+                max_fuel,
+                now,
                 auth_samples,
                 unauth_flood,
                 json,
             }),
         },
-        Commands::Serve {
-            trigger_sock,
-            caplock_sock,
-            bundle,
-            ironforge_pubkey,
-            node_key,
-            caplock_pubkey,
-            lineage_key,
-            node_spiffe_id,
-            mode,
-            max_collateral,
-            proc_root,
-            sys_root,
-            ebpf_mode,
-            observed_edges_out,
-            metrics_addr,
-        } => {
-            cmd_serve(ServeOptions {
+        Commands::Serve(args) => {
+            let ServeCliArgs {
+                config,
                 trigger_sock,
                 caplock_sock,
                 bundle,
@@ -477,16 +622,86 @@ async fn main() -> anyhow::Result<()> {
                 node_spiffe_id,
                 mode,
                 max_collateral,
+                max_blast_pct,
                 proc_root,
                 sys_root,
+                bpf_dir,
+                shadow_sim,
+                ram_kev,
                 ebpf_mode,
                 observed_edges_out,
                 metrics_addr,
+            } = *args;
+            cmd_serve(ServeOptions {
+                config,
+                trigger_sock,
+                trigger_sock_from_cli: is_subcommand_cli_arg(&matches, "serve", "trigger_sock"),
+                caplock_sock,
+                caplock_sock_from_cli: is_subcommand_cli_arg(&matches, "serve", "caplock_sock"),
+                bundle,
+                ironforge_pubkey,
+                node_key,
+                caplock_pubkey,
+                lineage_key,
+                node_spiffe_id,
+                mode,
+                mode_from_cli: is_subcommand_cli_arg(&matches, "serve", "mode"),
+                max_collateral,
+                max_blast_pct,
+                max_blast_pct_from_cli: is_subcommand_cli_arg(&matches, "serve", "max_blast_pct"),
+                proc_root,
+                sys_root,
+                bpf_dir,
+                bpf_dir_from_cli: is_subcommand_cli_arg(&matches, "serve", "bpf_dir"),
+                shadow_sim,
+                shadow_sim_from_cli: is_subcommand_cli_arg(&matches, "serve", "shadow_sim"),
+                ram_kev,
+                ram_kev_from_cli: is_subcommand_cli_arg(&matches, "serve", "ram_kev"),
+                ebpf_mode,
+                ebpf_mode_from_cli: is_subcommand_cli_arg(&matches, "serve", "ebpf_mode"),
+                observed_edges_out,
+                metrics_addr,
+                metrics_addr_from_cli: is_subcommand_cli_arg(&matches, "serve", "metrics_addr"),
                 json,
             })
             .await
         }
-        Commands::Demo { out_bundle } => demo::run_demo(out_bundle, json),
+        Commands::Init {
+            preset,
+            out,
+            force,
+            stdout,
+        } => cmd_init(InitOptions {
+            preset,
+            out,
+            force,
+            stdout,
+            json,
+        }),
+        Commands::Config { action } => match action {
+            ConfigCommands::Validate { path } => cmd_config_validate(path, json),
+        },
+        Commands::Report {
+            html,
+            bundle,
+            pubkey,
+            graph,
+            max_collateral,
+            out,
+        } => cmd_report(ReportOptions {
+            html,
+            bundle,
+            pubkey,
+            graph,
+            max_collateral,
+            out,
+            json,
+        }),
+        Commands::Mcp { workspace } => cmd_mcp(McpOptions { workspace }),
+        Commands::Demo {
+            out_bundle,
+            html_out,
+        } => demo::run_demo(out_bundle, html_out, json),
         Commands::Bench {
             suite,
             iterations,
@@ -499,7 +714,7 @@ async fn main() -> anyhow::Result<()> {
             ram_kev_all,
             json,
         }),
-        Commands::Doctor => cmd_doctor(json),
+        Commands::Doctor { bpf_dir } => cmd_doctor(bpf_dir, json),
     }
 }
 
@@ -762,13 +977,22 @@ mod tests {
         .expect("mincut-sim --builtin-27s-breakout");
 
         cmd_shield_shadow_test(ShieldShadowTestOptions {
+            capsule: None,
+            manifest: None,
+            payload: None,
+            pubkey: None,
+            builtin_envoy_wasm: false,
+            exploit_payloads: Vec::new(),
+            benign_payloads: Vec::new(),
+            max_fuel: DEFAULT_ENVOY_WASM_MAX_FUEL,
+            now: None,
             auth_samples: 1_000,
             unauth_flood: 1_000,
             json: true,
         })
         .expect("shield shadow-test");
 
-        demo::run_demo(None, true).expect("bulkhead demo --json");
+        demo::run_demo(None, None, true).expect("bulkhead demo --json");
 
         // Verify shipped repository fixtures (`examples/`) parse and execute cleanly!
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -877,6 +1101,15 @@ mod tests {
 
         // --auth-samples 0 rejected cleanly
         assert!(cmd_shield_shadow_test(ShieldShadowTestOptions {
+            capsule: None,
+            manifest: None,
+            payload: None,
+            pubkey: None,
+            builtin_envoy_wasm: false,
+            exploit_payloads: Vec::new(),
+            benign_payloads: Vec::new(),
+            max_fuel: DEFAULT_ENVOY_WASM_MAX_FUEL,
+            now: None,
             auth_samples: 0,
             unauth_flood: 10,
             json: true,
@@ -963,7 +1196,7 @@ mod tests {
         ] {
             assert!(json_val.get(key).is_some(), "missing doctor key `{key}`");
         }
-        cmd_doctor(true).expect("cmd_doctor json");
+        cmd_doctor(None, true).expect("cmd_doctor json");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1203,11 +1436,12 @@ mod tests {
         })
         .expect("snap b2");
 
-        for fmt in ["text", "mermaid", "json"] {
+        for fmt in ["text", "mermaid", "html", "json"] {
             cmd_forensics_timeline(ForensicsTimelineOptions {
                 bundle: b1.clone(),
                 pubkey: Some(vk_hex.clone()),
                 format: fmt.to_owned(),
+                out: None,
                 json: false,
             })
             .expect("timeline format");
@@ -1216,6 +1450,7 @@ mod tests {
             bundle: b1.clone(),
             pubkey: None,
             format: "xml".to_owned(),
+            out: None,
             json: false,
         })
         .is_err());

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0 */
 /*
- * BULKHEAD — Shared Linux eBPF CO-RE Kernel Plane ABI & Helper Definitions
+ * BULKHEAD - Shared Linux eBPF CO-RE Kernel Plane ABI & Helper Definitions
  *
  * Single Source of Truth matching docs/protocols/AIRLOCK_MINCUT_AND_BEE.md and
  * crates/bulkhead-protocol:

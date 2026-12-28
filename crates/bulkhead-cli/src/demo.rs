@@ -19,16 +19,20 @@ use bulkhead_daemon::{
     now_unix_ms, now_unix_secs, pack_pid_tgid, BREAKOUT_ATTACK_EPOCH,
 };
 use bulkhead_forensics::{
-    verify_forensic_bundle, ForensicBundleBuilder, PersistenceHunter, ProcInspector,
+    load_forensic_bundle_for_analysis, reconstruct_forensic_timeline, render_forensic_html_report,
+    verify_forensic_bundle, CutEdgeSummary, ForensicBundleBuilder, MinCutReportSection,
+    PersistenceHunter, ProcInspector,
 };
 use bulkhead_graph::{
     BackpressureConfig, BackpressureController, BackpressureDecision, ExpectedEdgeMatcher,
     ObservationInput, SiemCompressor,
 };
 use bulkhead_kev::{
-    AuthCohortWatchdog, BeeAdmissionVerifier, BeeEvaluationInput, BeeStaticPredicateRule,
-    BeeStaticTemplateSpec, ExploitSample, RamKevProfiler, ShadowGateEvaluator, ShadowTrafficSample,
-    TrafficCohort, WatchdogConfig, WatchdogObservation, WatchdogVerdict, BEE_TEMPLATE_VERSION_V1,
+    build_reference_http_guard_envoy_wasm, AuthCohortWatchdog, BeeAdmissionConfig,
+    BeeAdmissionVerifier, BeeEvaluationInput, BeeStaticPredicateRule, BeeStaticTemplateSpec,
+    ExploitSample, RamKevProfiler, ShadowGateEvaluator, ShadowTrafficSample, TrafficCohort,
+    WatchdogConfig, WatchdogObservation, WatchdogVerdict, BEE_TEMPLATE_VERSION_V1,
+    DEFAULT_ENVOY_WASM_MAX_FUEL,
 };
 use bulkhead_mincut::{simulate_shadow_containment, AirlockConfig, ContainmentRequest};
 use bulkhead_protocol::{
@@ -147,6 +151,9 @@ pub struct DemoKevBeePhase {
     pub rt5_remained_armed: bool,
     pub auth_regression_detach_us: u64,
     pub watchdog_detach_sig_verified: bool,
+    pub envoy_wasm_shield_verified: bool,
+    pub envoy_wasm_exploit_blocked: usize,
+    pub envoy_wasm_max_fuel_consumed: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,10 +166,16 @@ pub struct DemoForensicsPhase {
     pub verified_entry_count: usize,
     pub archive_size_bytes: usize,
     pub cryptographically_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_report_path: Option<String>,
 }
 
 /// Execute the full 7-phase 27-Second Cyberpandemic Breakout Replay live.
-pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
+pub fn run_demo(
+    out_bundle: Option<PathBuf>,
+    html_out: Option<PathBuf>,
+    json_mode: bool,
+) -> Result<()> {
     let total_start = Instant::now();
     let now_ms = now_unix_ms();
     let now_secs = now_unix_secs();
@@ -925,6 +938,78 @@ pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("watchdog did not detach on auth cohort regression"))?;
     detach_ev.verify(&node_sk.verifying_key())?;
 
+    // Real bounded wasmi EnvoyWasm .bee shield verification + execution proof (< 2 ms)
+    let wasm_bytes = build_reference_http_guard_envoy_wasm();
+    let mut wasm_manifest = BeeShieldManifest {
+        schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+        shield_id: "bee-envoy-wasm-http-guard-demo".to_owned(),
+        cve_id: "CVE-2026-41099".to_owned(),
+        kev_catalog_entry: true,
+        disclosure_date: "2026-12-18".to_owned(),
+        target_purl: "pkg:generic/envoy@1.32.0".to_owned(),
+        target_symbols: vec!["caisson_inspect_frame".to_owned()],
+        target_elf_build_ids: vec![],
+        enforcement_backend: BeeBackend::EnvoyWasm,
+        artifact_path: "shield.wasm".to_owned(),
+        artifact_blake3: bulkhead_protocol::blake3_digest_str(&wasm_bytes),
+        predicate_summary: "Reject HTTP Transfer-Encoding smuggling inside bounded wasmi sandbox"
+            .to_owned(),
+        expected_deny_status_codes: vec![400, 403],
+        shadow_gate_policy: BeeShadowPolicy {
+            min_auth_cohort_samples: 16,
+            max_benign_divergence_pct: 0.0,
+            max_cpu_overhead_pct: 5.0,
+            watchdog_detach_ms: 10,
+        },
+        issued_at: now_secs.saturating_sub(300),
+        expires_at: now_secs + 14 * 86_400 - 300,
+        ttl_days: 14,
+        publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+        sig: String::new(),
+    };
+    wasm_manifest.sign(&bee_sk)?;
+    let wasm_verifier = BeeAdmissionVerifier::with_config(BeeAdmissionConfig {
+        allow_verified_envoy_wasm: true,
+        ..BeeAdmissionConfig::default()
+    });
+    let mut admitted_wasm = wasm_verifier.verify_envoy_wasm_and_admit(
+        &wasm_manifest,
+        &wasm_bytes,
+        &bee_sk.verifying_key(),
+        now_secs,
+    )?;
+    let wasm_exploits = vec![ExploitSample {
+        sample_id: "demo-wasm-exploit".to_owned(),
+        is_mutated_variant: false,
+        input: BeeEvaluationInput {
+            symbol: Some("caisson_inspect_frame".to_owned()),
+            payload: b"POST /checkout HTTP/1.1\r\nHost: prod\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec(),
+            ..Default::default()
+        },
+    }];
+    let wasm_benign: Vec<ShadowTrafficSample> = (0..16)
+        .map(|i| ShadowTrafficSample {
+            request_id: format!("demo-wasm-benign-{i}"),
+            cohort: auth_cohort.clone(),
+            baseline_status_code: 200,
+            baseline_latency_us: 1_200,
+            measured_shield_overhead_us: Some(4),
+            input: BeeEvaluationInput {
+                symbol: Some("caisson_inspect_frame".to_owned()),
+                payload: b"GET /healthz HTTP/1.1\r\n\r\n".to_vec(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    let wasm_verdict = shadow_gate.evaluate_and_promote_envoy_wasm(
+        &mut admitted_wasm,
+        &wasm_exploits,
+        &wasm_benign,
+        now_secs,
+        Some(DEFAULT_ENVOY_WASM_MAX_FUEL),
+    )?;
+
     let phase6 = DemoKevBeePhase {
         live_pid: self_snap.pid,
         live_mapped_elfs: self_snap.mapped_elfs.len(),
@@ -943,6 +1028,9 @@ pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
         rt5_remained_armed: remained_armed,
         auth_regression_detach_us: detach_ev.detach_latency_us,
         watchdog_detach_sig_verified: true,
+        envoy_wasm_shield_verified: wasm_verdict.shadow_gate.promoted,
+        envoy_wasm_exploit_blocked: wasm_verdict.shadow_gate.exploit_blocked,
+        envoy_wasm_max_fuel_consumed: wasm_verdict.max_fuel_consumed,
     };
 
     if !json_mode {
@@ -1020,6 +1108,49 @@ pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
 
     let verified_forensics = verify_forensic_bundle(&target_bundle_path, &node_sk.verifying_key())?;
 
+    let html_report_path = if let Some(ref html_dest) = html_out {
+        let loaded =
+            load_forensic_bundle_for_analysis(&target_bundle_path, Some(&node_sk.verifying_key()))?;
+        let tl = reconstruct_forensic_timeline(&loaded);
+        let mincut_section = MinCutReportSection {
+            scenario: "builtin-27s-breakout".to_owned(),
+            graph_nodes: phase4.graph_nodes,
+            graph_edges: phase4.graph_edges,
+            max_collateral_ratio: airlock_cfg.max_collateral_ratio,
+            soft_fence_us: phase4.stage1_soft_fence_us,
+            dinic_solve_us: phase4.stage2_dinic_solve_us,
+            airlock_healthy_pct: phase4.airlock_healthy_preserved_pct,
+            airlock_leaks_remaining: phase4.airlock_leaks_remaining,
+            airlock_shared_killed: phase4.airlock_shared_daemons_killed,
+            airlock_split_isolated: phase4.airlock_split_isolated_daemons,
+            naive_process_kill_healthy_pct: phase4.naive_process_kill_healthy_pct,
+            naive_process_kill_shared_killed: phase4.naive_process_kill_shared_daemons_killed,
+            naive_quarantine_healthy_pct: phase4.naive_quarantine_healthy_pct,
+            retention_gain_vs_quarantine_pp: phase4.retention_gain_vs_quarantine_pp,
+            cut_edges: sim_report
+                .airlock_plan
+                .cut_edges
+                .iter()
+                .map(|c| CutEdgeSummary {
+                    src_label: c.src_label.clone(),
+                    dst_label: c.dst_label.clone(),
+                    weight: c.weight,
+                    is_healthy: c.is_healthy,
+                })
+                .collect(),
+        };
+        let html = render_forensic_html_report(&tl, Some(&loaded), Some(&mincut_section));
+        if let Some(parent) = html_dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(html_dest, html)?;
+        Some(html_dest.display().to_string())
+    } else {
+        None
+    };
+
     let phase7 = DemoForensicsPhase {
         bundle_path: target_bundle_path.display().to_string(),
         bundle_id: verified_forensics.eu_cra_bundle.bundle_id.clone(),
@@ -1029,6 +1160,7 @@ pub fn run_demo(out_bundle: Option<PathBuf>, json_mode: bool) -> Result<()> {
         verified_entry_count: verified_forensics.verified_entry_count,
         archive_size_bytes: built.tar_gz_bytes.len(),
         cryptographically_verified: true,
+        html_report_path,
     };
 
     let total_elapsed_ms = u64::try_from(total_start.elapsed().as_millis()).unwrap_or(u64::MAX);

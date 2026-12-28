@@ -1,6 +1,6 @@
 # Contributing to BULKHEAD
 
-Thank you for your interest in contributing to **BULKHEAD** — the verifier-safe Linux eBPF CO-RE Causal Flight Recorder and Sub-200ms Min-Cut Containment plane.
+Thank you for your interest in contributing to **BULKHEAD** - the verifier-safe Linux eBPF CO-RE Causal Flight Recorder and Sub-200ms Min-Cut Containment plane.
 
 ## Architectural Non-Negotiables
 

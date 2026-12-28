@@ -3206,7 +3206,7 @@ mod tests {
         let diff = diff_forensic_bundles(&a, &b);
 
         assert!(diff.has_differences);
-        // Keyed by (kind, label) — `/app/api` matches despite different node_id (1 vs 10)!
+        // Keyed by (kind, label) - `/app/api` matches despite different node_id (1 vs 10)!
         assert_eq!(diff.added_nodes.len(), 1);
         assert_eq!(diff.added_nodes[0].label, "/memfd:shellcode");
         assert_eq!(diff.removed_nodes.len(), 1);

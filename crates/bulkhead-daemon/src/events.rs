@@ -31,6 +31,12 @@ pub enum ContainmentEventKind {
     KillSignalEmitted,
     /// Authenticated-cohort `.bee` shield watchdog triggered atomic `<10 ms` detach.
     WatchdogDetached,
+    /// Zero-disruption Airlock shadow min-cut comparison completed in Observe mode.
+    ShadowSimulation,
+    /// Post-disclosure `.bee` shield expired past its TTL ceiling and was automatically revoked.
+    ShieldExpired,
+    /// Active `.bee` shield matched/blocked a live runtime edge.
+    BeeShieldHit,
 }
 
 /// Structured containment event recorded in the bounded ring buffer and broadcast to subscribers.

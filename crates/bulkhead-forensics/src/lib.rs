@@ -19,6 +19,7 @@
 
 pub mod bundle;
 pub mod error;
+pub mod html_report;
 pub mod persistence;
 pub mod proc_inspector;
 pub mod timeline;
@@ -40,6 +41,9 @@ pub use bundle::{
     FORENSIC_MANIFEST_SCHEMA_V1, OCSF_FINDING_DSSE_PREDICATE_V1,
 };
 pub use error::ForensicsError;
+pub use html_report::{
+    escape_html, render_forensic_html_report, CutEdgeSummary, MinCutReportSection,
+};
 pub use persistence::{
     BaselineEntry, PersistenceArtifact, PersistenceBaseline, PersistenceChangeKind,
     PersistenceFinding, PersistenceHunter, PersistenceHunterConfig, PersistenceScanReport,
@@ -1092,7 +1096,7 @@ not-a-valid-line
     }
 
     // =========================================================================
-    // Test 17: Tamper rejection — 1-byte flip in archived artifact, extra file, missing file, wrong key
+    // Test 17: Tamper rejection - 1-byte flip in archived artifact, extra file, missing file, wrong key
     // =========================================================================
     #[test]
     fn tamper_rejection_catches_modified_injected_deleted_entries_and_wrong_key() {

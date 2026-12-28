@@ -77,6 +77,10 @@ pub enum KevError {
     #[error("watchdog configuration error: {0}")]
     WatchdogConfig(String),
 
+    /// Bounded `wasmi` `EnvoyWasm` `.bee` runtime compilation or execution error.
+    #[error("EnvoyWasm runtime error: {0}")]
+    WasmRuntime(String),
+
     /// JSON encoding or decoding failure.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),

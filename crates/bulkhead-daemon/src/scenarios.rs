@@ -684,7 +684,7 @@ pub fn build_27s_breakout_records() -> Vec<ReplayEdgeRecord> {
         weight: Some(1.0),
     });
 
-    // T+26s: Shared-Daemon Self-DoS Trap — tainted agent pivots through shared Envoy Gateway (PID 500)
+    // T+26s: Shared-Daemon Self-DoS Trap - tainted agent pivots through shared Envoy Gateway (PID 500)
     // trying to force naïve EDRs to kill Envoy and take down all healthy production traffic!
     ts_ms += 1_000;
     records.push(ReplayEdgeRecord {
@@ -768,7 +768,7 @@ pub fn build_27s_breakout_graph() -> Result<BreakoutScenario, DaemonError> {
 
 /// Build a realistic 10-advisory CISA KEV + CVE symbol reachability catalog for live Linux hosts.
 ///
-/// Includes `glibc` (`libc.so` — mapped in every standard Linux process) plus `openssl`
+/// Includes `glibc` (`libc.so` - mapped in every standard Linux process) plus `openssl`
 /// (`libssl.so`) and 8 widely-installed libraries that are typically unmapped in static-binary
 /// or microservice RAM, demonstrating real 80%–90% static CVE noise reduction on live hosts!
 #[must_use]

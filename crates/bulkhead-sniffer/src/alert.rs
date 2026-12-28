@@ -23,7 +23,7 @@ pub enum AlertKind {
     #[serde(rename = "JIT_LLM_BEACON")]
     JitLlmBeacon,
     /// Multi-signal unauthorized LLM inference correlated with post-inference dynamic execution
-    /// (`memfd`, `PROT_EXEC`, shell/compiler spawn — `HONESTCUE`/`PROMPTSTEAL`/`PROMPTFLUX`).
+    /// (`memfd`, `PROT_EXEC`, shell/compiler spawn - `HONESTCUE`/`PROMPTSTEAL`/`PROMPTFLUX`).
     #[serde(rename = "JIT_LLM_EXEC_CHAIN")]
     JitLlmExecChain,
     /// Instant 100%-confidence, 0%-FPR passive `CHeaT` honeytoken read, connect, or exfiltration.

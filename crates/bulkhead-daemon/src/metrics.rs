@@ -155,6 +155,18 @@ pub struct DaemonMetricsSnapshot {
     pub active_shields: u64,
     /// `true` if any registered `.bee` shield watchdog has tripped atomic detach.
     pub watchdog_disabled: bool,
+    /// Cumulative expired `.bee` shields revoked by the active TTL expiry watchdog.
+    pub shields_expired_revoked: u64,
+    /// Cumulative zero-disruption shadow min-cut simulations executed.
+    pub shadow_sim_runs: u64,
+    /// Most recent shadow min-cut healthy-work retention gain vs naive host quarantine (pp).
+    pub shadow_sim_retention_gain_pp: f64,
+    /// Cumulative OCSF exports succeeded.
+    pub ocsf_exports_succeeded: u64,
+    /// Cumulative OCSF exports failed.
+    pub ocsf_exports_failed: u64,
+    /// Number of Linux kernel eBPF programs actively attached via `bpf(2)`.
+    pub ebpf_attached_programs: usize,
     /// Daemon process uptime in seconds.
     pub uptime_seconds: u64,
 }
@@ -331,6 +343,67 @@ impl DaemonMetricsSnapshot {
 
         let _ = writeln!(
             out,
+            "# HELP bulkhead_shields_expired_revoked_total Cumulative post-disclosure .bee shields automatically revoked upon TTL expiry."
+        );
+        let _ = writeln!(out, "# TYPE bulkhead_shields_expired_revoked_total counter");
+        let _ = writeln!(
+            out,
+            "bulkhead_shields_expired_revoked_total {}",
+            self.shields_expired_revoked
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP bulkhead_shadow_sim_runs_total Cumulative shadow-mode Airlock min-cut simulations executed."
+        );
+        let _ = writeln!(out, "# TYPE bulkhead_shadow_sim_runs_total counter");
+        let _ = writeln!(
+            out,
+            "bulkhead_shadow_sim_runs_total {}",
+            self.shadow_sim_runs
+        );
+
+        let gain_pp = if self.shadow_sim_retention_gain_pp.is_finite() {
+            self.shadow_sim_retention_gain_pp
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "# HELP bulkhead_shadow_sim_retention_gain_pp Latest shadow min-cut healthy retention advantage over naive quarantine in percentage points."
+        );
+        let _ = writeln!(out, "# TYPE bulkhead_shadow_sim_retention_gain_pp gauge");
+        let _ = writeln!(out, "bulkhead_shadow_sim_retention_gain_pp {gain_pp:.3}");
+
+        let _ = writeln!(
+            out,
+            "# HELP bulkhead_ocsf_exports_total Cumulative OCSF JSON export dispatches by status."
+        );
+        let _ = writeln!(out, "# TYPE bulkhead_ocsf_exports_total counter");
+        let _ = writeln!(
+            out,
+            "bulkhead_ocsf_exports_total{{status=\"ok\"}} {}",
+            self.ocsf_exports_succeeded
+        );
+        let _ = writeln!(
+            out,
+            "bulkhead_ocsf_exports_total{{status=\"error\"}} {}",
+            self.ocsf_exports_failed
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP bulkhead_ebpf_attached_programs Active Linux kernel eBPF programs attached via bpf(2)."
+        );
+        let _ = writeln!(out, "# TYPE bulkhead_ebpf_attached_programs gauge");
+        let _ = writeln!(
+            out,
+            "bulkhead_ebpf_attached_programs {}",
+            self.ebpf_attached_programs
+        );
+
+        let _ = writeln!(
+            out,
             "# HELP bulkhead_process_uptime_seconds Elapsed uptime of bulkheadd in seconds."
         );
         let _ = writeln!(out, "# TYPE bulkhead_process_uptime_seconds gauge");
@@ -406,7 +479,7 @@ pub async fn run_metrics_accept_loop(
     if local_addr.is_some_and(|addr| !addr.ip().is_loopback()) {
         warn!(
             metrics_addr = ?local_addr,
-            "bulkhead HTTP observability server bound to non-loopback address; unauthenticated /metrics, /readyz?detail=1, and /events are exposed off-host — restrict access via Kubernetes NetworkPolicy or host firewall"
+            "bulkhead HTTP observability server bound to non-loopback address; unauthenticated /metrics, /readyz?detail=1, and /events are exposed off-host - restrict access via Kubernetes NetworkPolicy or host firewall"
         );
     }
     info!(
@@ -990,6 +1063,12 @@ mod tests {
                 kill_signals_delivered: 0,
                 active_shields: 0,
                 watchdog_disabled: false,
+                shields_expired_revoked: 0,
+                shadow_sim_runs: 0,
+                shadow_sim_retention_gain_pp: 0.0,
+                ocsf_exports_succeeded: 0,
+                ocsf_exports_failed: 0,
+                ebpf_attached_programs: 0,
                 uptime_seconds: 0,
             };
             let rendered = snap.render_prometheus();

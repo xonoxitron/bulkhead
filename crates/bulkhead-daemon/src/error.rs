@@ -79,6 +79,22 @@ pub enum DaemonError {
     #[error("no active watchdog registered for shield `{0}`")]
     UnknownWatchdog(String),
 
+    /// Post-disclosure `.bee` shield operations rejected because `shields.post_disclosure_bee_enabled` is false.
+    #[error("post-disclosure .bee shields are disabled by configuration (`shields.post_disclosure_bee_enabled = false`)")]
+    ShieldsDisabled,
+
+    /// Post-disclosure `.bee` shield violated configured daemon policy (e.g., `shields.max_ttl_days`).
+    #[error("post-disclosure .bee shield policy violation: {0}")]
+    ShieldPolicyViolation(String),
+
+    /// OCSF telemetry export configuration or dispatch error.
+    #[error("OCSF export error: {0}")]
+    OcsfExport(String),
+
+    /// Linux eBPF `.bpf.o` CO-RE verification or kernel `bpf(2)` load/attach failure.
+    #[error("eBPF CO-RE load/verify failed: {0}")]
+    EbpfLoadFailed(String),
+
     /// Strict eBPF CO-RE / LSM pre-flight check failed on host startup.
     #[error(
         "eBPF strict pre-flight failed ({} unmet prerequisites): {}",

@@ -570,7 +570,7 @@ mod tests {
         });
 
         // RT-9: Attacker hides behind a custom Cloudflare Worker domain, generic path `/sync`,
-        // zero OpenAI/Anthropic headers — ONLY SSE Anthropic delta structure + 45ms cadence!
+        // zero OpenAI/Anthropic headers - ONLY SSE Anthropic delta structure + 45ms cadence!
         let anthropic_chunks: Vec<SseChunkObservation> = (0..5u64)
             .map(|i| SseChunkObservation {
                 ts_ms: 50_000 + i * 45,
@@ -1919,7 +1919,7 @@ mod tests {
         use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
         let mut monitor = CanaryMonitor::with_key(TEST_NODE_SPIFFE, [0x42u8; 32]);
-        let tok = "AKIA1234567890ABCDEF"; // 20 bytes (20 % 3 == 2 — classic unaligned tail!)
+        let tok = "AKIA1234567890ABCDEF"; // 20 bytes (20 % 3 == 2 - classic unaligned tail!)
         monitor
             .plant_canary(CanarySpec {
                 canary_id: "aws-nearmiss".to_owned(),

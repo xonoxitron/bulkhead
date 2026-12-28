@@ -26,6 +26,7 @@ pub mod ram_kev;
 pub mod selective_elf;
 pub mod shadow_gate;
 pub mod shield;
+pub mod wasm_runtime;
 pub mod watchdog;
 
 /// Mandatory maximum TTL in days for any post-disclosure `.bee` OCI shield.
@@ -62,8 +63,8 @@ pub use selective_elf::{
     MAX_SELECTIVE_ELF_FILE_SIZE, SELECTIVE_ELF_META_DOMAIN_SEP, SELECTIVE_ELF_THRESHOLD_BYTES,
 };
 pub use shadow_gate::{
-    ExploitSample, ShadowGateEvaluator, ShadowGateVerdict, ShadowRejectionReason,
-    ShadowTrafficSample, TrafficCohort,
+    EnvoyWasmShadowVerdict, ExploitSample, ShadowGateEvaluator, ShadowGateVerdict,
+    ShadowRejectionReason, ShadowTrafficSample, TrafficCohort,
 };
 pub use shield::{
     build_bee_capsule_tar, compute_shield_id_hash, validate_envoy_wasm_mvp,
@@ -74,6 +75,10 @@ pub use shield::{
     ALLOWED_ENVOY_WASM_ENV_IMPORTS, BEE_MAX_CAPSULE_BYTES, BEE_MAX_ENVOY_WASM_BYTES,
     BEE_MAX_ENVOY_WASM_MEMORY_PAGES, BEE_MAX_MAP_ENTRIES, BEE_SCAN_SLOTS, BEE_TEMPLATE_VERSION_V1,
     DEFAULT_BEE_DENY_STATUS_CODE, REQUIRED_ENVOY_WASM_ABI_EXPORTS,
+};
+pub use wasm_runtime::{
+    build_reference_http_guard_envoy_wasm, CompiledEnvoyWasmShield, WasmExecVerdict,
+    DEFAULT_ENVOY_WASM_MAX_FUEL, ENVOY_WASM_INSPECT_EXPORT, MAX_ENVOY_WASM_FUEL_BUDGET,
 };
 pub use watchdog::{
     AuthCohortWatchdog, BeeWatchdogCtrl, WatchdogConfig, WatchdogDetachEvent, WatchdogDetachReason,
@@ -1787,7 +1792,7 @@ mod tests {
             assert_eq!(v, WatchdogVerdict::Armed);
         }
 
-        // Phase 2: RED-TEAM ATTACK — Unauthenticated attacker floods 10,000 malformed/500/high-latency
+        // Phase 2: RED-TEAM ATTACK - Unauthenticated attacker floods 10,000 malformed/500/high-latency
         // requests trying to trip the <10 ms watchdog and disarm the .bee shield!
         for i in 0..10_000u64 {
             let v = watchdog
@@ -5990,7 +5995,7 @@ mod tests {
     ) -> Vec<u8> {
         let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
 
-        // Section 1: Type — 1 empty function signature `() -> ()`
+        // Section 1: Type - 1 empty function signature `() -> ()`
         let type_sec = [0x01, 0x60, 0x00, 0x00];
         push_wasm_section(&mut wasm, 1, &type_sec);
 
@@ -6020,7 +6025,7 @@ mod tests {
             push_wasm_section(&mut wasm, 2, &imp);
         }
 
-        // Section 3: Function — 1 local function using type 0
+        // Section 3: Function - 1 local function using type 0
         let func_sec = [0x01, 0x00];
         push_wasm_section(&mut wasm, 3, &func_sec);
 
@@ -6060,7 +6065,7 @@ mod tests {
             push_wasm_section(&mut wasm, 8, &start_sec);
         }
 
-        // Section 10: Code — 1 trivial function body `end`
+        // Section 10: Code - 1 trivial function body `end`
         let code_sec = [0x01, 0x02, 0x00, 0x0b];
         push_wasm_section(&mut wasm, 10, &code_sec);
 

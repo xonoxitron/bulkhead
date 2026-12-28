@@ -1,6 +1,6 @@
 # BULKHEAD Architecture
 
-**BULKHEAD** (*Watertight Compartments for Machine-Speed Execution*) is a single, verifier-safe Linux eBPF CO-RE + Rust user-space containment daemon designed to arrest sub-30-second autonomous intrusions, fileless JIT-LLM malware, and silent host persistence—with **zero Ring-0 kernel modules**, **zero runtime LLMs in any blocking fast path**, **`<5%` steady-state CPU**, and **`<150 MB` cgroup-capped RAM**.
+**BULKHEAD** (*Watertight Compartments for Machine-Speed Execution*) is a single, verifier-safe Linux eBPF CO-RE + Rust user-space containment daemon designed to arrest sub-30-second autonomous intrusions, fileless JIT-LLM malware, and silent host persistence-with **zero Ring-0 kernel modules**, **zero runtime LLMs in any blocking fast path**, **`<5%` steady-state CPU**, and **`<150 MB` cgroup-capped RAM**.
 
 ---
 
@@ -130,7 +130,7 @@ flowchart TB
 - **`BPFence` Stateful LSM & `ActPlane` Taint (`962` / `885` insns, `48B` peak stack):** Attaches static loop-free LSM hooks (`bprm_check_security`, `task_alloc`, `file_open`, `mmap_file`, `socket_connect`, `bpf`) to propagate `(C, I)` taint across forks, pipes, and per-task CoW overlays, enforce `<5 ms` soft-fencing (`EACCES`/`EPERM`), defend IPv4 (`169.254.169.254`), IPv4-mapped IPv6 (`::ffff:169.254.169.254`), and native IPv6 AWS IMDS (`fd00:ec2::254`), track ringbuf/backpressure drops via per-CPU `bulkhead_ringbuf_stats`, and apply deterministic per-cgroup pacing when `BPF_MAP_TYPE_RINGBUF` fill exceeds **70%** (zero silent event drops).
 - **Kernel Compatibility & Fallback:** Primary enforcement targets Linux `5.7+` with `CONFIG_BPF_LSM=y` and BTF CO-RE (verified via `46/46` `bpf/verifier_audit.py` checks across `no-vmlinux` & `vmlinux.h` builds, including `.BTF.ext` relocation audits). Controlled via `--ebpf-mode auto|strict|userspace` (`strict` fails closed on missing kernel prerequisites; `auto` degrades cleanly to userspace `/proc` + UDS).
 
-### 3.2 `bulkhead-protocol` — Canonical Open Wire Contracts
+### 3.2 `bulkhead-protocol` - Canonical Open Wire Contracts
 Defines zero-copy and canonical JSON types shared across the Unified 8-Pillar suite:
 - Fixed **64-byte `#[repr(C, align(8))] CausalEdge`** mapping 1:1 to kernel ringbuf output and `X-Caplock-Lineage` bytes `0..13`.
 - **16-byte `X-Caplock-Lineage` (`LineageTaint/v1`)** parser/serializer with SipHash-2-4 `MAC12` tag validation (`flags[b4..15]`).
@@ -139,31 +139,31 @@ Defines zero-copy and canonical JSON types shared across the Unified 8-Pillar su
 - **`BuildTrustBundle/v1`** `bulkhead_handoff` parser (`elf_build_ids`, `shared_daemon_profile`, `expected_service_edges`, `kev_symbol_map`).
 - **OCSF `CausalSubgraph` / `ObservedEdge`** and **`.bee` OCI shield manifest** (`application/vnd.bulkhead.bee.v1+tar`, `ttl_days <= 14`).
 
-### 3.3 `bulkhead-graph` — Dense Slot-Arena Causal Provenance DAG & Flat-Hash SIEM Compressor
+### 3.3 `bulkhead-graph` - Dense Slot-Arena Causal Provenance DAG & Flat-Hash SIEM Compressor
 - Maintains a dense 1-based slot-arena causal graph (`Vec<Option<_>>` + free-list reuse, `3.55M edges/s` ingest) strictly bounded to **`<= 80 MB`** RAM.
 - Implements **Ancestor-Pinning**: untrusted ingress roots and tainted lineage epochs remain pinned for the full lifetime of every descendant PID, file descriptor, socket, or `memfd`, preventing sliding-window eviction blinding.
 - Compresses 10,000+ raw syscall/socket edges via a collision-safe flat `u64`-hash `SiemCompressor` (`10.12M events/s`) into compact, Sigstore/Ed25519-signed **OCSF `CausalSubgraph`** records (delivering **60%–80%+** SIEM ingestion cost savings) and computes live SIEM savings telemetry.
 
-### 3.4 `bulkhead-sniffer` — 3-Signal Host JIT-LLM Sniffer & Passive `CHeaT` Canaries
+### 3.4 `bulkhead-sniffer` - 3-Signal Host JIT-LLM Sniffer & Passive `CHeaT` Canaries
 - Detects wild fileless JIT-LLM malware (`HONESTCUE`, `PROMPTSTEAL`, `PROMPTFLUX`) and linked local model implants via a **3-signal behavioral invariant** that survives CDN proxies, process injection, and statically linked `llama.cpp`:
   1. Non-allowlisted LLM TLS/loopback egress **OR** multi-hundred-MB weight-blob `mmap` / `ptrace` / `process_vm_writev`;
   2. Anonymous executable creation (`memfd_create` + `PROT_EXEC`) **OR** dynamic compiler/interpreter spawn (`python -c`, `CSharpCodeProvider`, JIT shellcode);
   3. Sensitive boundary touch (credential stores, IMDS, mass file traversal, or novel egress).
 - Embeds a **~200-LoC passive `CHeaT` host canary sensor** (zero fake state, zero benign workflow mutation) that fires instant containment on unauthorized canary reads.
 
-### 3.5 `bulkhead-mincut` — Collateral-Capped Sub-200ms Airlock Containment
+### 3.5 `bulkhead-mincut` - Collateral-Capped Sub-200ms Airlock Containment
 - **Phase A (`<5 ms`):** Immediate `TASK_STORAGE` / `SOCK_OPS` soft-fence blocking sensitive egress and exec on triggered lineages.
 - **Phase B (`~180 ms` p50 / `550 ms` p90):** Deterministic Dinic max-flow / min-cut over $G = (V, E, w)$ separating triggered sources $S$ from protected sinks $T$ (IMDS `169.254.169.254`, K8s service tokens, KMS, secrets, lateral subnets):
   $$\min_{C \subseteq E} \sum_{e \in C} w(e) \quad \text{s.t.}\quad S \not\leadsto_{G \setminus C} T,\quad \text{BlastRadius}(C) \le B_{\max},\quad C \cap E_{\text{shared-immutable}} = \emptyset$$
 - **Shared-Daemon Split-Isolation:** Multi-tenant servers (NGINX, Envoy, JVM, Node.js, Redis, Postgres) declared in `shared_daemon_profile` carry $w(e) = \infty$ on shared ingress/DB pools. If a cut touches a shared daemon or exceeds $B_{\max}$ (default `1%` of healthy node streams), `bulkhead-mincut` resets *only* the offending `BPF_SOCK_OPS`/L7 stream and dispatches `<50 ms` `KillSignal/v1` to `CAPLOCK`.
 
-### 3.6 `bulkhead-forensics` — Atomic Pre-Prune Persistence Forensics, Timeline & Bundle Diff
+### 3.6 `bulkhead-forensics` - Atomic Pre-Prune Persistence Forensics, Timeline & Bundle Diff
 - Runs **synchronously prior to container reaping / process termination** to close ephemeral `<60s` container blind spots and `SecRespond`'s `0/23` silent-persistence gap:
   - Captures overlayfs CoW upperdir diffs, anonymous `memfd` & `PROT_EXEC` memory regions, and `/proc/<pid>/maps`.
   - Diffs host persistence surfaces (`cron`, `systemd` unit/drop-in dirs, `/etc/ld.so.preload`, SSH authorized keys, loaded BPF progs/links).
   - Packages signed OCSF + `<24h` **EU CRA (Reg. 2024/2847)** evidence bundles, reconstructs chronological timelines + injection-safe Mermaid blast-radius diagrams (`bulkhead forensics timeline`), computes deterministic bundle diffs (`bulkhead forensics diff`), and emits sanitized `ObservedEdge` / reproducer artifacts back to `IRONFORGE`.
 
-### 3.7 `bulkhead-kev` — Selective-Read Live RAM-KEV Profiler, Host Drift & Opt-In `.bee` Loader
+### 3.7 `bulkhead-kev` - Selective-Read Live RAM-KEV Profiler, Host Drift & Opt-In `.bee` Loader
 - **Selective-Read RAM-KEV Reachability, `BORESIGHT` KEV Catalog Interop & Drift:** Uses a pure safe Rust (`#![forbid(unsafe_code)]`) bounded `Seek+Read` ELF64/32 parser (`98.4%` disk I/O reduction, supporting binaries up to `2 GiB`), parallel zero-alloc byte `/proc/<pid>/maps` scanning, atomic BLAKE3-verified `--cache-file` persistence, optional `BORESIGHT` `KevCatalog` provenance (`schema` / `source_engine`), and `--save-baseline` / `--diff` host library drift detection (`NT_GNU_BUILD_ID`, `DT_NEEDED`, `(deleted)` & `/memfd:` execs) to prove live RAM reachability and eliminate **80%–100%** of static CVE noise.
 - **Opt-In Post-Disclosure `.bee` Shield Loader (Static eBPF Templates + `CAISSON` `EnvoyWasm`):** Loads signed OCI shields (`application/vnd.bulkhead.bee.v1+tar`, strictly public CVE/KEV, `ttl_days <= 14`) while keeping RT-10 static-template-only eBPF admission 100% fail-closed by default (unconditionally rejecting raw `\x7fELF` / `\x00asm` on kernel backends). When explicitly opted in (`allow_verified_envoy_wasm = true` / `bulkhead shield verify --capsule <PATH> --allow-envoy-wasm`), verifies exact 2-entry regular-file `CAISSON` `EnvoyWasm` `.bee` tarballs (`manifest.json` + `shield.wasm`) through a pure-Rust zero-dependency Wasm MVP pre-admission validator (`\x00asm\x01\x00\x00\x00`, `<= 64 KiB`, zero `wasi_snapshot_preview1`/arbitrary host imports, allowlisted `env.proxy_*`/`env.memory` only, `<= 16` pages linear memory, no `start` section, no exception-handling `tag` section `id=13`). Admitted shields always begin in `Shadow` mode and still require:
   1. Cryptographic signature (`verify_strict` over `b"bulkhead.bee.manifest/v1\0" || JCS(manifest)`) & BLAKE3 artifact commitment;

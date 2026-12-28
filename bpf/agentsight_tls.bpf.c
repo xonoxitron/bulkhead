@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0 */
 /*
- * BULKHEAD — AgentSight TLS Boundary Uprobes (`agentsight_tls.bpf.c`)
+ * BULKHEAD - AgentSight TLS Boundary Uprobes (`agentsight_tls.bpf.c`)
  *
  * Authentic CO-RE uprobe/uretprobe hooks on OpenSSL/BoringSSL SSL_write & SSL_read
  * plaintext boundaries:

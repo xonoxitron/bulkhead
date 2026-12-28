@@ -177,7 +177,7 @@ impl LineageTaintV1 {
     pub fn compute_siphash64(&self, session_key: &[u8; 16]) -> u64 {
         let mac_input = self.mac_input();
         // SipHasher24::new_with_key splits session_key as little-endian (k0, k1) per SipHash spec.
-        // CRITICAL: Call `Hasher::write(&mut h, &mac_input)` — NEVER `Hash::hash`, which appends 0xFF.
+        // CRITICAL: Call `Hasher::write(&mut h, &mac_input)` - NEVER `Hash::hash`, which appends 0xFF.
         let mut h = SipHasher24::new_with_key(session_key);
         h.write(&mac_input);
         h.finish()

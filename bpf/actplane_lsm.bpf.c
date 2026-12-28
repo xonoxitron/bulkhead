@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0 */
 /*
- * BULKHEAD — ActPlane Kernel Taint Propagation & 70% RingBuf Backpressure LSM
+ * BULKHEAD - ActPlane Kernel Taint Propagation & 70% RingBuf Backpressure LSM
  * (`actplane_lsm.bpf.c`)
  *
  * Authentic CO-RE Linux 5.7+ BPF LSM hooks closing 74% user-space guardrail

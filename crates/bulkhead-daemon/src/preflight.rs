@@ -126,6 +126,9 @@ pub struct EbpfPreflightReport {
     pub has_cap_sys_admin: bool,
     /// Parsed integer value of `/proc/sys/kernel/unprivileged_bpf_disabled`, if readable.
     pub unprivileged_bpf_disabled: Option<u8>,
+    /// Parsed integer value of `/proc/sys/net/core/bpf_jit_harden`, if readable.
+    #[serde(default)]
+    pub bpf_jit_harden: Option<u8>,
     /// Computed host readiness tier (`FULL_EBPF_LSM_ENFORCE`, `OBSERVE_AND_USERSPACE_READY`,
     /// or `DEGRADED_LEGACY_FALLBACK`).
     pub readiness_tier: String,
@@ -240,6 +243,9 @@ impl EbpfPreflightReport {
             fs::read_to_string(proc_root.join("sys/kernel/unprivileged_bpf_disabled"))
                 .ok()
                 .and_then(|s| s.trim().parse::<u8>().ok());
+        let bpf_jit_harden = fs::read_to_string(proc_root.join("sys/net/core/bpf_jit_harden"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
 
         let mut recommendations = Vec::new();
         if !kernel_version_ok {
@@ -336,6 +342,7 @@ impl EbpfPreflightReport {
             has_cap_sys_ptrace,
             has_cap_sys_admin,
             unprivileged_bpf_disabled,
+            bpf_jit_harden,
             readiness_tier,
             recommendations,
         }
@@ -554,6 +561,7 @@ mod tests {
             "has_cap_sys_ptrace",
             "has_cap_sys_admin",
             "unprivileged_bpf_disabled",
+            "bpf_jit_harden",
             "readiness_tier",
             "recommendations",
         ];

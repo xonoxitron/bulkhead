@@ -294,7 +294,7 @@ pub struct EndpointFingerprint {
     pub matched_llm_path: Option<String>,
     /// Matched LLM-specific HTTP headers (normalized signal names).
     pub matched_llm_headers: Vec<String>,
-    /// Matched known cloud LLM host (via `dst_addr` or `sni` — corroborating only).
+    /// Matched known cloud LLM host (via `dst_addr` or `sni` - corroborating only).
     pub matched_llm_host: Option<String>,
     /// Matched known local inference port `(port, label)` (e.g. `(11434, "ollama")`).
     pub matched_local_port: Option<(u16, String)>,

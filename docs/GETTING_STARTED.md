@@ -6,7 +6,7 @@ This guide covers building and testing **BULKHEAD** natively in Rust, compiling 
 
 ## 1. Local Native Development (Zero `clang` Required)
 
-All 8 Rust crates—including live Linux `/proc` & ELF RAM-KEV inspection, Dinic min-cut, 3-signal JIT-LLM sniffer, atomic persistence forensics, `.bee` shadow-replay verifier, daemon IPC, and CLI—compile and run natively on Linux:
+All 8 Rust crates-including live Linux `/proc` & ELF RAM-KEV inspection, Dinic min-cut, 3-signal JIT-LLM sniffer, atomic persistence forensics, `.bee` shadow-replay verifier, daemon IPC, and CLI-compile and run natively on Linux:
 
 ```bash
 # Clone the repository

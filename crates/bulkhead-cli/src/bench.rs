@@ -1,12 +1,12 @@
 //! Built-in hot-path microbenchmark suite for `bulkhead bench [--json]`.
 //!
 //! Benchmarks six core BULKHEAD subsystems end-to-end:
-//! 1. `causal_graph_ingest` — 10,000 edges/iter (90% steady-state dedup + 10% fresh nodes)
-//! 2. `airlock_mincut_99`   — 99-node 27-Second Breakout Dinic min-cut via `DinicWorkspace`
-//! 3. `airlock_mincut_500`  — 500-node / 1,500-edge multi-tier enterprise Dinic min-cut
-//! 4. `siem_compressor`     — 10,000 raw kernel edges -> OCSF `CausalSubgraph` collapse
-//! 5. `cheat_canary_scan`   — 256 KiB TLS/HTTP payload SIMD `AhoCorasick` canary scan
-//! 6. `ram_kev_live_scan`   — Live `RamKevProfiler` cold vs warm inode/mtime cache speedup
+//! 1. `causal_graph_ingest` - 10,000 edges/iter (90% steady-state dedup + 10% fresh nodes)
+//! 2. `airlock_mincut_99`   - 99-node 27-Second Breakout Dinic min-cut via `DinicWorkspace`
+//! 3. `airlock_mincut_500`  - 500-node / 1,500-edge multi-tier enterprise Dinic min-cut
+//! 4. `siem_compressor`     - 10,000 raw kernel edges -> OCSF `CausalSubgraph` collapse
+//! 5. `cheat_canary_scan`   - 256 KiB TLS/HTTP payload SIMD `AhoCorasick` canary scan
+//! 6. `ram_kev_live_scan`   - Live `RamKevProfiler` cold vs warm inode/mtime cache speedup
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -1122,7 +1122,7 @@ fn bench_cheat_canary_scan(warmup: usize, iterations: usize) -> Result<CanarySca
     let planted = monitor.plant_default_suite()?;
     let canaries_planted = planted.len();
 
-    // Realistic 256 KiB HTTP/JSON TLS buffer (benign miss path — worst-case full buffer scan).
+    // Realistic 256 KiB HTTP/JSON TLS buffer (benign miss path - worst-case full buffer scan).
     let chunk = br#"{"event":"order.settled","tenant":"acme-eu","amount_cents":4299,"currency":"EUR","trace":"0194b8f27c417e20","status":"ok"},"#;
     let mut payload = Vec::with_capacity(PAYLOAD_BYTES);
     while payload.len() < PAYLOAD_BYTES {

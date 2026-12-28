@@ -1,4 +1,4 @@
-//! Binary entrypoint for `bulkheadd` — the BULKHEAD host containment daemon.
+//! Binary entrypoint for `bulkheadd` - the BULKHEAD host containment daemon.
 
 #![forbid(unsafe_code)]
 
@@ -86,6 +86,10 @@ struct DaemonArgs {
     /// Linux `/sys` mount root (for hermetic eBPF CO-RE pre-flight probing).
     #[arg(long)]
     sys_root: Option<PathBuf>,
+
+    /// Optional directory containing compiled `*.bpf.o` eBPF CO-RE objects.
+    #[arg(long, env = "BULKHEAD_BPF_DIR")]
+    bpf_dir: Option<PathBuf>,
 
     /// Enable zero-disruption shadow min-cut simulation (`--shadow-sim` or `--shadow-sim=false`).
     #[arg(
@@ -175,13 +179,20 @@ fn build_daemon_config(
             cfg.metrics_addr = parse_optional_metrics_addr(addr)?;
         }
     }
+    if !is_cli_arg(matches, "bpf_dir") {
+        if let Some(ref dir) = args.bpf_dir {
+            if !dir.as_os_str().is_empty() {
+                cfg.bpf_dir = Some(dir.clone());
+            }
+        }
+    }
 
     // 2. Apply `--config <path>` (flat OR sectioned Helm ConfigMap TOML).
     if let Some(ref path) = args.config {
         cfg.apply_toml_file(path)?;
     }
 
-    // 3. Apply explicit command-line overrides (highest priority — never clobbers --config with defaults).
+    // 3. Apply explicit command-line overrides (highest priority - never clobbers --config with defaults).
     if is_cli_arg(matches, "mode") {
         if let Some(ref m) = args.mode {
             cfg.mode = m.parse::<DaemonMode>()?;
@@ -241,6 +252,11 @@ fn build_daemon_config(
     }
     if let Some(ref sys_root) = args.sys_root {
         cfg.sys_root = sys_root.clone();
+    }
+    if is_cli_arg(matches, "bpf_dir") {
+        if let Some(ref dir) = args.bpf_dir {
+            cfg.bpf_dir = Some(dir.clone());
+        }
     }
     if is_cli_arg(matches, "shadow_sim") {
         if let Some(v) = args.shadow_sim {

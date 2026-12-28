@@ -76,8 +76,10 @@ impl FromStr for DaemonMode {
     }
 }
 
-/// `[daemon]` section matching `deploy/helm/bulkhead/templates/configmap.yaml`.
+/// `[daemon]` section matching `deploy/helm/bulkhead/templates/configmap.yaml` and
+/// `SHEARWALL v0.2.0` `bulkhead-hardening.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelmDaemonSection {
     /// Operating mode (`observe` or `enforce`).
     pub mode: Option<DaemonMode>,
@@ -105,60 +107,114 @@ pub struct HelmDaemonSection {
     pub sys_root: Option<PathBuf>,
     /// Host rootfs path for persistence hunting.
     pub rootfs_root: Option<PathBuf>,
+    /// Optional directory containing compiled `*.bpf.o` eBPF CO-RE objects.
+    pub bpf_dir: Option<PathBuf>,
     /// Kernel eBPF enforcement mode (`auto`, `strict`, or `userspace`).
     pub ebpf_mode: Option<EbpfMode>,
 }
 
 /// `[ipc]` section matching `deploy/helm/bulkhead/templates/configmap.yaml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelmIpcSection {
-    /// Inbound `CAPLOCK` → `BULKHEAD` trigger Unix socket path (Helm key: `trigger_socket`).
+    /// Inbound `CAPLOCK` -> `BULKHEAD` trigger Unix socket path (Helm key: `trigger_socket`).
     #[serde(alias = "trigger_sock")]
     pub trigger_socket: Option<PathBuf>,
-    /// Outbound `BULKHEAD` → `CAPLOCK` control Unix socket path (Helm key: `caplock_control_socket`).
+    /// Outbound `BULKHEAD` -> `CAPLOCK` control Unix socket path (Helm key: `caplock_control_socket`).
     #[serde(alias = "caplock_sock")]
     pub caplock_control_socket: Option<PathBuf>,
 }
 
 /// `[shields]` section matching `deploy/helm/bulkhead/templates/configmap.yaml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelmShieldsSection {
     /// Whether opt-in post-disclosure `.bee` shields are enabled.
     pub post_disclosure_bee_enabled: Option<bool>,
-    /// Maximum `.bee` shield TTL in days (`<= 14`).
+    /// Maximum `.bee` shield TTL in days (`1..=14`).
     pub max_ttl_days: Option<u8>,
     /// Require authenticated-cohort shadow replay before promotion.
     pub require_auth_cohort_shadow: Option<bool>,
-    /// Maximum authenticated-cohort auto-detach latency in ms (`<= 10`).
+    /// Maximum authenticated-cohort auto-detach latency in ms (`1..=10`).
     pub auth_cohort_watchdog_ms: Option<u32>,
 }
 
 /// `[telemetry]` section matching `deploy/helm/bulkhead/templates/configmap.yaml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelmTelemetrySection {
-    /// Optional OCSF / OTel export endpoint URI.
+    /// Optional OCSF / OTel export endpoint URI (`file://`, `http://`, `https://`, or path).
     pub ocsf_export_endpoint: Option<String>,
-    /// Enable Day-1 60%–80% SIEM causal compression.
+    /// Enable Day-1 60%-80% SIEM causal compression & deterministic gzip export framing.
     pub siem_compression_enabled: Option<bool>,
     /// Optional Prometheus `/metrics` & Kubernetes `/healthz`/`/readyz` bind address
     /// (e.g., `"127.0.0.1:9464"`).
     pub metrics_addr: Option<String>,
 }
 
-/// TOML configuration file format for `bulkheadd --config <path>`.
+/// Optional additive `[kspp_alignment]` section emitted by `SHEARWALL` for host kernel
+/// KSPP sysctl and least-privilege capability verification at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KsppAlignmentSection {
+    /// Expected minimum `kernel.unprivileged_bpf_disabled` value (`1` or `2`).
+    pub unprivileged_bpf_disabled: Option<u8>,
+    /// Expected minimum `net.core.bpf_jit_harden` value (`1` or `2`).
+    pub bpf_jit_harden: Option<u8>,
+    /// Expected least-privilege Linux capability set (e.g., `["CAP_BPF", "CAP_PERFMON"]`).
+    pub scoped_capabilities: Option<Vec<String>>,
+    /// Human-readable `SHEARWALL` Conflict-DAG preservation note.
+    pub conflict_dag_note: Option<String>,
+}
+
+/// Optional additive `[frontier_vault]` section wiring RT-9 model weight `mmap` monitoring
+/// and unauthorized checkpoint egress protection into `bulkhead-sniffer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontierVaultSection {
+    /// Enable monitoring of `.gguf` / `.safetensors` model weight `mmap` reads.
+    pub monitor_weight_mmap_reads: Option<bool>,
+    /// Block & emit `KillSignalV1` on unauthorized checkpoint egress in `Enforce` mode.
+    pub block_unauthorized_checkpoint_egress: Option<bool>,
+    /// Require GPU HBM epilog verification telemetry on frontier nodes.
+    pub enforce_gpu_hbm_epilog_verification: Option<bool>,
+    /// Optional RAND Security Level tier label (e.g., `"SL4"`, `"SL5"`).
+    pub rand_sl_tier: Option<String>,
+}
+
+/// Validated runtime RT-9 frontier weight vault monitoring settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontierVaultConfig {
+    /// Monitor `.gguf` / `.safetensors` model weight `mmap` reads.
+    pub monitor_weight_mmap_reads: bool,
+    /// Block unauthorized checkpoint egress (emits alerts + `KillSignalV1` in `Enforce` mode).
+    pub block_unauthorized_checkpoint_egress: bool,
+    /// Require GPU HBM epilog verification metadata.
+    pub enforce_gpu_hbm_epilog_verification: bool,
+    /// Optional RAND SL tier label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rand_sl_tier: Option<String>,
+}
+
+/// TOML configuration file format for `bulkheadd --config <path>` and `bulkhead serve --config <path>`.
 ///
-/// Supports BOTH the sectioned Kubernetes Helm ConfigMap format
-/// (`[daemon]`, `[ipc]`, `[shields]`, `[telemetry]`) and flat top-level fields.
+/// Enforces `#[serde(deny_unknown_fields)]` across the root document and every nested section so
+/// misspelled keys or incompatible schemas fail closed immediately (zero silent drops).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfigFile {
-    /// Optional sectioned `[daemon]` table (Helm ConfigMap format).
+    /// Optional sectioned `[daemon]` table (Helm ConfigMap & `SHEARWALL` format).
     pub daemon: Option<HelmDaemonSection>,
-    /// Optional sectioned `[ipc]` table (Helm ConfigMap format).
+    /// Optional sectioned `[ipc]` table (Helm ConfigMap & `SHEARWALL` format).
     pub ipc: Option<HelmIpcSection>,
-    /// Optional sectioned `[shields]` table (Helm ConfigMap format).
+    /// Optional sectioned `[shields]` table (Helm ConfigMap & `SHEARWALL` format).
     pub shields: Option<HelmShieldsSection>,
-    /// Optional sectioned `[telemetry]` table (Helm ConfigMap format).
+    /// Optional sectioned `[telemetry]` table (Helm ConfigMap & `SHEARWALL` format).
     pub telemetry: Option<HelmTelemetrySection>,
+    /// Optional additive `[kspp_alignment]` table (`SHEARWALL` host KSPP alignment).
+    pub kspp_alignment: Option<KsppAlignmentSection>,
+    /// Optional additive `[frontier_vault]` table (`SHEARWALL` RT-9 weight vault protection).
+    pub frontier_vault: Option<FrontierVaultSection>,
 
     /// Flat operating mode (`observe` or `enforce`).
     pub mode: Option<DaemonMode>,
@@ -166,10 +222,10 @@ pub struct DaemonConfigFile {
     pub node_spiffe_id: Option<String>,
     /// Flat default target workload SPIFFE ID for `KillSignalV1`.
     pub default_target_spiffe_id: Option<String>,
-    /// Flat inbound `CAPLOCK` → `BULKHEAD` trigger Unix socket path.
+    /// Flat inbound `CAPLOCK` -> `BULKHEAD` trigger Unix socket path.
     #[serde(alias = "trigger_socket")]
     pub trigger_sock: Option<PathBuf>,
-    /// Flat outbound `BULKHEAD` → `CAPLOCK` control Unix socket path.
+    /// Flat outbound `BULKHEAD` -> `CAPLOCK` control Unix socket path.
     #[serde(alias = "caplock_control_socket")]
     pub caplock_sock: Option<PathBuf>,
     /// Optional `BuildTrustBundle/v1` DSSE JSON path.
@@ -198,12 +254,24 @@ pub struct DaemonConfigFile {
     pub sys_root: Option<PathBuf>,
     /// Flat host rootfs path for persistence hunting (default `/`).
     pub rootfs_root: Option<PathBuf>,
+    /// Flat directory containing compiled `*.bpf.o` eBPF CO-RE objects.
+    pub bpf_dir: Option<PathBuf>,
     /// Flat kernel eBPF enforcement mode (`auto`, `strict`, or `userspace`).
     pub ebpf_mode: Option<EbpfMode>,
     /// Flat enable zero-disruption shadow min-cut simulation.
     pub shadow_sim: Option<bool>,
     /// Flat enable live read-only RAM-KEV profiling.
     pub ram_kev: Option<bool>,
+    /// Flat enable post-disclosure `.bee` shield registry.
+    pub bee_shields_enabled: Option<bool>,
+    /// Flat maximum `.bee` shield TTL in days (`1..=14`).
+    pub shield_max_ttl_days: Option<u8>,
+    /// Flat maximum `.bee` auth-cohort watchdog detach SLA in ms (`1..=10`).
+    pub auth_cohort_watchdog_ms: Option<u32>,
+    /// Flat OCSF export endpoint URI.
+    pub ocsf_export_endpoint: Option<String>,
+    /// Flat enable SIEM causal compression & deterministic gzip export framing.
+    pub siem_compression_enabled: Option<bool>,
     /// Flat optional Prometheus/K8s HTTP observability bind address (e.g., `"127.0.0.1:9464"`).
     pub metrics_addr: Option<String>,
 }
@@ -245,6 +313,8 @@ pub struct DaemonConfig {
     pub sys_root: PathBuf,
     /// Host rootfs path for `SecRespond` persistence hunting (configurable for hermetic tests).
     pub rootfs_root: PathBuf,
+    /// Optional directory containing compiled `*.bpf.o` eBPF CO-RE objects.
+    pub bpf_dir: Option<PathBuf>,
     /// Kernel eBPF enforcement mode (`Auto`, `Strict`, or `Userspace`).
     pub ebpf_mode: EbpfMode,
     /// Whether shadow min-cut simulation is active in observe mode.
@@ -253,8 +323,18 @@ pub struct DaemonConfig {
     pub ram_kev: bool,
     /// Whether opt-in post-disclosure `.bee` shields are enabled.
     pub bee_shields_enabled: bool,
-    /// Optional OCSF telemetry export endpoint URI.
+    /// Enforced maximum `.bee` shield TTL in days (`1..=14`, active TTL expiry watchdog bound).
+    pub shield_max_ttl_days: u8,
+    /// Enforced maximum authenticated-cohort watchdog detach SLA in ms (`1..=10`).
+    pub auth_cohort_watchdog_ms: u32,
+    /// Optional OCSF telemetry export endpoint URI (`file://`, `http://`, `https://`, or path).
     pub ocsf_export_endpoint: Option<String>,
+    /// Enable Day-1 SIEM causal compression & deterministic gzip OCSF export framing.
+    pub siem_compression_enabled: bool,
+    /// Optional `SHEARWALL` host KSPP sysctl/capability alignment policy checked at startup.
+    pub kspp_alignment: Option<KsppAlignmentSection>,
+    /// RT-9 frontier model weight vault protection settings.
+    pub frontier_vault: FrontierVaultConfig,
     /// Optional Prometheus `/metrics` + Kubernetes `/healthz` & `/readyz` HTTP bind address.
     ///
     /// When `None`, no TCP listener is bound; when enabled, loopback (`127.0.0.1:9464`) is recommended.
@@ -296,11 +376,17 @@ impl Default for DaemonConfig {
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
             rootfs_root: PathBuf::from("/"),
+            bpf_dir: None,
             ebpf_mode: EbpfMode::Auto,
             shadow_sim: false,
             ram_kev: false,
             bee_shields_enabled: false,
+            shield_max_ttl_days: bulkhead_protocol::BEE_MAX_TTL_DAYS,
+            auth_cohort_watchdog_ms: bulkhead_protocol::BEE_MAX_WATCHDOG_DETACH_MS,
             ocsf_export_endpoint: None,
+            siem_compression_enabled: true,
+            kspp_alignment: None,
+            frontier_vault: FrontierVaultConfig::default(),
             metrics_addr: None,
             uds_timeout_ms: DEFAULT_UDS_TIMEOUT_MS,
             uds_idle_timeout_secs: DEFAULT_UDS_IDLE_TIMEOUT_SECS,
@@ -391,6 +477,9 @@ impl DaemonConfig {
         if let Some(p) = file_cfg.rootfs_root {
             self.rootfs_root = p;
         }
+        if let Some(p) = file_cfg.bpf_dir {
+            self.bpf_dir = Some(p);
+        }
         if let Some(m) = file_cfg.ebpf_mode {
             self.ebpf_mode = m;
         }
@@ -400,11 +489,31 @@ impl DaemonConfig {
         if let Some(v) = file_cfg.ram_kev {
             self.ram_kev = v;
         }
+        if let Some(v) = file_cfg.bee_shields_enabled {
+            self.bee_shields_enabled = v;
+        }
+        if let Some(ttl) = file_cfg.shield_max_ttl_days {
+            self.shield_max_ttl_days = ttl;
+        }
+        if let Some(wd_ms) = file_cfg.auth_cohort_watchdog_ms {
+            self.auth_cohort_watchdog_ms = wd_ms;
+        }
+        if let Some(ep) = file_cfg.ocsf_export_endpoint {
+            let trimmed = ep.trim();
+            if trimmed.is_empty() {
+                self.ocsf_export_endpoint = None;
+            } else {
+                self.ocsf_export_endpoint = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(v) = file_cfg.siem_compression_enabled {
+            self.siem_compression_enabled = v;
+        }
         if let Some(ref addr) = file_cfg.metrics_addr {
             self.metrics_addr = parse_optional_metrics_addr(addr)?;
         }
 
-        // 2. Apply sectioned Helm ConfigMap tables (`[daemon]`, `[ipc]`, `[shields]`, `[telemetry]`).
+        // 2. Apply sectioned Helm ConfigMap & SHEARWALL tables.
         if let Some(d) = file_cfg.daemon {
             if let Some(m) = d.mode {
                 self.mode = m;
@@ -445,6 +554,9 @@ impl DaemonConfig {
             if let Some(p) = d.rootfs_root {
                 self.rootfs_root = p;
             }
+            if let Some(p) = d.bpf_dir {
+                self.bpf_dir = Some(p);
+            }
             if let Some(m) = d.ebpf_mode {
                 self.ebpf_mode = m;
             }
@@ -468,30 +580,43 @@ impl DaemonConfig {
                 ));
             }
             if let Some(ttl) = shields.max_ttl_days {
-                if ttl == 0 || ttl > bulkhead_protocol::BEE_MAX_TTL_DAYS {
-                    return Err(DaemonError::InvalidConfig(format!(
-                        "shields.max_ttl_days ({ttl}) violates hard post-disclosure bound 1..={}",
-                        bulkhead_protocol::BEE_MAX_TTL_DAYS
-                    )));
-                }
+                self.shield_max_ttl_days = ttl;
             }
             if let Some(wd_ms) = shields.auth_cohort_watchdog_ms {
-                if wd_ms == 0 || wd_ms > bulkhead_protocol::BEE_MAX_WATCHDOG_DETACH_MS {
-                    return Err(DaemonError::InvalidConfig(format!(
-                        "shields.auth_cohort_watchdog_ms ({wd_ms}) exceeds hard ceiling 1..={}",
-                        bulkhead_protocol::BEE_MAX_WATCHDOG_DETACH_MS
-                    )));
-                }
+                self.auth_cohort_watchdog_ms = wd_ms;
             }
         }
         if let Some(telemetry) = file_cfg.telemetry {
             if let Some(ep) = telemetry.ocsf_export_endpoint {
-                if !ep.trim().is_empty() {
-                    self.ocsf_export_endpoint = Some(ep);
+                let trimmed = ep.trim();
+                if trimmed.is_empty() {
+                    self.ocsf_export_endpoint = None;
+                } else {
+                    self.ocsf_export_endpoint = Some(trimmed.to_owned());
                 }
+            }
+            if let Some(comp) = telemetry.siem_compression_enabled {
+                self.siem_compression_enabled = comp;
             }
             if let Some(ref addr) = telemetry.metrics_addr {
                 self.metrics_addr = parse_optional_metrics_addr(addr)?;
+            }
+        }
+        if let Some(kspp) = file_cfg.kspp_alignment {
+            self.kspp_alignment = Some(kspp);
+        }
+        if let Some(fv) = file_cfg.frontier_vault {
+            if let Some(v) = fv.monitor_weight_mmap_reads {
+                self.frontier_vault.monitor_weight_mmap_reads = v;
+            }
+            if let Some(v) = fv.block_unauthorized_checkpoint_egress {
+                self.frontier_vault.block_unauthorized_checkpoint_egress = v;
+            }
+            if let Some(v) = fv.enforce_gpu_hbm_epilog_verification {
+                self.frontier_vault.enforce_gpu_hbm_epilog_verification = v;
+            }
+            if let Some(tier) = fv.rand_sl_tier {
+                self.frontier_vault.rand_sl_tier = Some(tier);
             }
         }
 
@@ -551,6 +676,27 @@ impl DaemonConfig {
                 "arena_max_mb must be in 1..=512, got {}",
                 self.arena_max_mb
             )));
+        }
+        if self.shield_max_ttl_days == 0
+            || self.shield_max_ttl_days > bulkhead_protocol::BEE_MAX_TTL_DAYS
+        {
+            return Err(DaemonError::InvalidConfig(format!(
+                "shields.max_ttl_days ({}) violates hard post-disclosure bound 1..={}",
+                self.shield_max_ttl_days,
+                bulkhead_protocol::BEE_MAX_TTL_DAYS
+            )));
+        }
+        if self.auth_cohort_watchdog_ms == 0
+            || self.auth_cohort_watchdog_ms > bulkhead_protocol::BEE_MAX_WATCHDOG_DETACH_MS
+        {
+            return Err(DaemonError::InvalidConfig(format!(
+                "shields.auth_cohort_watchdog_ms ({}) exceeds hard ceiling 1..={}",
+                self.auth_cohort_watchdog_ms,
+                bulkhead_protocol::BEE_MAX_WATCHDOG_DETACH_MS
+            )));
+        }
+        if let Some(ref ep) = self.ocsf_export_endpoint {
+            let _ = crate::ocsf_export::parse_ocsf_export_endpoint(ep)?;
         }
         if self.max_uds_connections == 0 {
             return Err(DaemonError::InvalidConfig(

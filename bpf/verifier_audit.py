@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0
 """
-BULKHEAD — Automated eBPF CO-RE Static Verifier & 64-Byte Wire ABI Auditor
+BULKHEAD - Automated eBPF CO-RE Static Verifier & 64-Byte Wire ABI Auditor
 
 Audits all files under `bpf/` (`include/*.h` and `*.bpf.c`) for strict
 Linux 5.7+ BPF verifier invariants and exact BULKHEAD wire-protocol compliance:

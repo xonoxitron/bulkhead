@@ -134,4 +134,4 @@ Whenever any path $S \leadsto T$ requires cutting an edge in $E_{\text{shared-im
 3. **Authenticated-Cohort Shadow Replay:** Replayed locally against `10,000–50,000` recorded baseline requests strictly from **authenticated internal SPIFFE cohorts** (never raw unauthenticated internet ingress). Admission requires:
    - `benign_divergence_rate == 0.00%`
    - `delta_cpu_pct < 5.0%` (combined node CPU stays `<5%` SLA)
-4. **Authenticated-Cohort `<10 ms` Local Watchdog:** Once active, monitors 5xx rate, p99 latency, and OOM pressure **exclusively across authenticated internal/canary cohorts** while excluding expected `.bee` security-denial codes from SLA counters—detaching locally in `<10 ms` on legitimate regression while neutralizing remote unauthenticated shield-off attacks.
+4. **Authenticated-Cohort `<10 ms` Local Watchdog:** Once active, monitors 5xx rate, p99 latency, and OOM pressure **exclusively across authenticated internal/canary cohorts** while excluding expected `.bee` security-denial codes from SLA counters-detaching locally in `<10 ms` on legitimate regression while neutralizing remote unauthenticated shield-off attacks.

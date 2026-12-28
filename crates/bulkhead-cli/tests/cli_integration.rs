@@ -849,7 +849,7 @@ fn build_cli_test_wasm(
     include_tag: bool,
 ) -> Vec<u8> {
     let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
-    // Section 1: Type — 1 empty signature `() -> ()`
+    // Section 1: Type - 1 empty signature `() -> ()`
     wasm.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
 
     // Section 2: Import
@@ -870,15 +870,15 @@ fn build_cli_test_wasm(
     wasm.push(imp.len() as u8);
     wasm.extend_from_slice(&imp);
 
-    // Section 3: Function — 1 local func
+    // Section 3: Function - 1 local func
     wasm.extend_from_slice(&[3, 2, 1, 0]);
-    // Section 5: Memory — 1 memory, bounded [1..=8] pages
+    // Section 5: Memory - 1 memory, bounded [1..=8] pages
     wasm.extend_from_slice(&[5, 4, 1, 1, 1, 8]);
     // Optional Section 13: Tag (EH)
     if include_tag {
         wasm.extend_from_slice(&[13, 3, 1, 0, 0]);
     }
-    // Section 7: Export — `proxy_abi_version_0_2_1`
+    // Section 7: Export - `proxy_abi_version_0_2_1`
     let exp_name = b"proxy_abi_version_0_2_1";
     wasm.push(7);
     wasm.push((1 + 1 + exp_name.len() + 2) as u8);
@@ -891,7 +891,7 @@ fn build_cli_test_wasm(
     if include_start {
         wasm.extend_from_slice(&[8, 1, 1]);
     }
-    // Section 10: Code — 1 empty function body
+    // Section 10: Code - 1 empty function body
     wasm.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]);
     wasm
 }
@@ -1202,4 +1202,346 @@ fn cli_v04_boresight_kev_catalog_loads_and_reports_provenance() {
     assert_eq!(out["catalog_schema"], "xonoxitron.bulkhead.kev-catalog.v1");
     assert_eq!(out["catalog_source_engine"], "boresight/0.6.0");
     assert_eq!(out["report"]["total_advisories_evaluated"], 1);
+}
+
+#[test]
+fn cli_v05_init_presets_and_strict_config_validate() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    for preset in ["linux-server", "k8s-node", "ai-host", "gpu-farm"] {
+        let out_path = tmp.path().join(format!("{preset}.toml"));
+        let res = run_json(&[
+            "init",
+            "--preset",
+            preset,
+            "--out",
+            out_path.to_str().expect("utf8"),
+            "--json",
+        ]);
+        assert_eq!(res["preset"], preset);
+        assert_eq!(res["written"], true);
+        assert_eq!(res["validated_strict"], true);
+        assert!(out_path.is_file());
+
+        let val = run_json(&[
+            "config",
+            "validate",
+            out_path.to_str().expect("utf8"),
+            "--json",
+        ]);
+        assert_eq!(val["valid"], true);
+        assert!(val["shield_max_ttl_days"].as_u64().unwrap_or(99) <= 14);
+    }
+
+    // Overwriting without --force must fail cleanly.
+    let existing = tmp.path().join("linux-server.toml");
+    assert_fails(&[
+        "init",
+        "--preset",
+        "linux-server",
+        "--out",
+        existing.to_str().expect("utf8"),
+    ]);
+
+    // Unknown config key MUST fail closed under `bulkhead config validate`!
+    let bad_cfg = tmp.path().join("bad.toml");
+    fs::write(&bad_cfg, "[daemon]\nmode = \"observe\"\ntypo_field = 1\n").expect("write bad");
+    assert_fails(&["config", "validate", bad_cfg.to_str().expect("utf8")]);
+}
+
+#[test]
+fn cli_v05_shield_shadow_test_executes_real_wasmi_envoy_wasm_capsule() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pub_sk = SigningKey::from_bytes(&[0x66; 32]);
+    let vk_hex = hex::encode(pub_sk.verifying_key().as_bytes());
+    let now = now_unix_secs();
+    let now_s = now.to_string();
+
+    // Build a real signed EnvoyWasm .bee OCI tar capsule using the real compiled Wasm MVP bytecode.
+    let wasm_bytes = bulkhead_kev::build_reference_http_guard_envoy_wasm();
+    let mut manifest = BeeShieldManifest {
+        schema: BEE_MANIFEST_SCHEMA_V1.to_owned(),
+        shield_id: "bee-v05-wasmi-capsule-it".to_owned(),
+        cve_id: "CVE-2026-41099".to_owned(),
+        kev_catalog_entry: true,
+        disclosure_date: "2026-12-18".to_owned(),
+        target_purl: "pkg:generic/envoy@1.32.0".to_owned(),
+        target_symbols: vec!["caisson_inspect_frame".to_owned()],
+        target_elf_build_ids: vec![],
+        enforcement_backend: BeeBackend::EnvoyWasm,
+        artifact_path: "shield.wasm".to_owned(),
+        artifact_blake3: bulkhead_protocol::blake3_digest_str(&wasm_bytes),
+        predicate_summary: "Reject HTTP Transfer-Encoding smuggling via bounded wasmi".to_owned(),
+        expected_deny_status_codes: vec![400, 403],
+        shadow_gate_policy: BeeShadowPolicy {
+            min_auth_cohort_samples: 32,
+            max_benign_divergence_pct: 0.0,
+            max_cpu_overhead_pct: 5.0,
+            watchdog_detach_ms: 10,
+        },
+        issued_at: now.saturating_sub(60),
+        expires_at: now + 7 * 86_400 - 60,
+        ttl_days: 7,
+        publisher_id: "https://shields.bulkhead.dev/kev-feed".to_owned(),
+        sig: String::new(),
+    };
+    manifest.sign(&pub_sk).expect("sign wasm manifest");
+
+    let capsule_bytes =
+        bulkhead_kev::build_bee_capsule_tar(&manifest, &wasm_bytes).expect("build capsule tar");
+    let capsule_path = tmp.path().join("envoy-guard.bee.tar");
+    fs::write(&capsule_path, &capsule_bytes).expect("write capsule");
+
+    let res = run_json(&[
+        "shield",
+        "shadow-test",
+        "--capsule",
+        capsule_path.to_str().expect("utf8"),
+        "--pubkey",
+        &vk_hex,
+        "--exploit-payload",
+        "POST /checkout HTTP/1.1\r\nHost: prod\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "--benign-payload",
+        "GET /api/v1/health HTTP/1.1\r\n\r\n",
+        "--auth-samples",
+        "32",
+        "--unauth-flood",
+        "100",
+        "--now",
+        &now_s,
+        "--json",
+    ]);
+    assert_eq!(res["shield_id"], "bee-v05-wasmi-capsule-it");
+    assert_eq!(res["envoy_wasm_verdict"]["shadow_gate"]["promoted"], true);
+    assert_eq!(
+        res["envoy_wasm_verdict"]["shadow_gate"]["exploit_blocked"],
+        1
+    );
+    assert_eq!(
+        res["envoy_wasm_verdict"]["shadow_gate"]["benign_false_positives"],
+        0
+    );
+    assert!(
+        res["envoy_wasm_verdict"]["max_fuel_consumed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "must execute real wasmi instructions with measurable fuel consumption"
+    );
+
+    // Passing a benign payload as `--exploit-payload` MUST fail promotion (proves real execution, not a stub!).
+    let bad_res = run_json(&[
+        "shield",
+        "shadow-test",
+        "--builtin-envoy-wasm",
+        "--exploit-payload",
+        "GET /totally-benign HTTP/1.1\r\n\r\n",
+        "--benign-payload",
+        "GET /healthz HTTP/1.1\r\n\r\n",
+        "--auth-samples",
+        "16",
+        "--unauth-flood",
+        "50",
+        "--json",
+    ]);
+    assert_eq!(
+        bad_res["envoy_wasm_verdict"]["shadow_gate"]["promoted"],
+        false
+    );
+    assert_eq!(
+        bad_res["envoy_wasm_verdict"]["shadow_gate"]["exploit_blocked"],
+        0
+    );
+}
+
+#[test]
+fn cli_v05_report_html_and_demo_html_out_emit_zero_js_dark_light_svg() {
+    let tmp = TempDir::new().expect("tempdir");
+    let report_path = tmp.path().join("containment_report.html");
+
+    let meta = run_json(&[
+        "report",
+        "--html",
+        "--out",
+        report_path.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(meta["format"], "html");
+    assert_eq!(meta["zero_javascript_verified"], true);
+    assert_eq!(meta["airlock_leaks_remaining"], 0);
+
+    let html = fs::read_to_string(&report_path).expect("read html");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("<svg"));
+    assert!(html.contains("prefers-color-scheme: dark"));
+    assert!(!html.contains("<script"));
+
+    // Live `bulkhead demo --html-out` also emits HTML + executes wasmi EnvoyWasm in < 1s!
+    let demo_html = tmp.path().join("demo_report.html");
+    let demo = run_json(&[
+        "demo",
+        "--html-out",
+        demo_html.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(
+        demo["phase6_ram_kev_and_bee"]["envoy_wasm_shield_verified"],
+        true
+    );
+    assert!(
+        demo["phase6_ram_kev_and_bee"]["envoy_wasm_max_fuel_consumed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(demo_html.is_file());
+    assert!(demo["total_demo_elapsed_ms"].is_u64());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_v05_serve_config_parity_and_cli_override_precedence() {
+    let bin = env!("CARGO_BIN_EXE_bulkhead");
+    let tmp = TempDir::new().expect("tempdir");
+    let trigger_sock = tmp.path().join("cfg_trigger.sock");
+    let caplock_sock = tmp.path().join("cfg_caplock.sock");
+    let ocsf_out = tmp.path().join("ocsf/out.ndjson.gz");
+    let cfg_path = tmp.path().join("bulkhead.toml");
+
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[daemon]
+mode = "observe"
+ebpf_mode = "userspace"
+shadow_sim = true
+ram_kev = true
+max_blast_pct = 2.5
+
+[ipc]
+trigger_socket = "{}"
+caplock_control_socket = "{}"
+
+[shields]
+post_disclosure_bee_enabled = true
+max_ttl_days = 7
+require_auth_cohort_shadow = true
+auth_cohort_watchdog_ms = 5
+
+[telemetry]
+ocsf_export_endpoint = "file://{}"
+siem_compression_enabled = true
+"#,
+            trigger_sock.display(),
+            caplock_sock.display(),
+            ocsf_out.display(),
+        ),
+    )
+    .expect("write bulkhead.toml");
+
+    let child = Command::new(bin)
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bulkhead serve --config");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !trigger_sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(trigger_sock.exists(), "serve --config did not bind socket");
+
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success());
+
+    let output = child.wait_with_output().expect("wait serve");
+    assert!(
+        output.status.success(),
+        "serve --config failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let banner: Value =
+        serde_json::from_slice(&output.stdout).expect("parse serve --config JSON banner");
+    assert_eq!(banner["mode"], "observe");
+    assert_eq!(banner["ebpf_mode"], "userspace");
+    assert_eq!(banner["shadow_sim_enabled"], true);
+    assert_eq!(banner["bee_shields_enabled"], true);
+    assert_eq!(banner["shield_max_ttl_days"], 7);
+    assert_eq!(banner["siem_compression_enabled"], true);
+    assert_eq!(
+        banner["ocsf_export"]["endpoint"],
+        format!("file://{}", ocsf_out.display())
+    );
+}
+
+#[test]
+fn cli_v05_mcp_stdio_server_live_end_to_end_and_confinement() {
+    use std::io::Write as _;
+
+    let bin = env!("CARGO_BIN_EXE_bulkhead");
+    let tmp = TempDir::new().expect("tempdir");
+
+    let mut child = Command::new(bin)
+        .args(["mcp", "--workspace", tmp.path().to_str().expect("utf8")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bulkhead mcp");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"it","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"init_config","arguments":{"preset":"ai-host","out_path":"bulkhead.toml"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect_config","arguments":{"path":"bulkhead.toml"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inspect_config","arguments":{"path":"/etc/passwd"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"shadow_test_shield","arguments":{"mode":"envoy_wasm","auth_samples":32}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"bulkhead://protocol/abi"}}"#,
+        ];
+        for req in requests {
+            writeln!(stdin, "{req}").expect("write mcp line");
+        }
+        stdin.flush().expect("flush");
+    }
+
+    let output = child.wait_with_output().expect("wait bulkhead mcp");
+    assert!(
+        output.status.success(),
+        "bulkhead mcp exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse mcp json response"))
+        .collect();
+    assert_eq!(lines.len(), 7, "notification must not emit a response");
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["structuredContent"]["valid"], true);
+    assert_eq!(
+        lines[4]["result"]["isError"], true,
+        "/etc/passwd must be rejected by workspace confinement"
+    );
+    assert_eq!(lines[5]["result"]["isError"], false);
+    assert_eq!(
+        lines[5]["result"]["structuredContent"]["verdict"]["shadow_gate"]["promoted"],
+        true
+    );
+    assert!(lines[6]["result"]["contents"][0]["text"].is_string());
 }
