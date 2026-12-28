@@ -4,7 +4,8 @@
 
 | Version | Supported | Security & eBPF Verifier Fixes |
 |---|---|---|
-| `0.1.x` (Active Development) | Yes | Full support |
+| `0.5.x` (`main`) | Yes | Full support (`v0.5.0`) |
+| `< 0.5.0` | No | Upgrade to `v0.5.0` |
 
 ## Scope of High-Priority Security Reports
 
